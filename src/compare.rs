@@ -256,7 +256,7 @@ pub fn run<O: Source>(
             let solved = match fault {
                 None => Some(true),
                 // Nothing of ours counts against a model, but it had the same time as the others.
-                Some(Fault::Ours(_)) if !work.as_ref().is_some_and(slow) => None,
+                Some(Fault::Ours(ours)) if ours == Ours::Disk || !work.as_ref().is_some_and(slow) => None,
                 Some(_) => Some(false),
             };
             if solved.is_none() {
