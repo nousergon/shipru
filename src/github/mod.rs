@@ -1201,10 +1201,10 @@ mod tests {
             std::slice::from_ref(&repo),
             None,
             Labels {
-                ready: "ready".into(),
+                ready: "a label that nobody has".into(),
                 held: None,
                 copied: vec![],
-                review: Some("review".into()),
+                review: Some("another".into()),
                 written_by: BTreeMap::new(),
             },
             vec![],
