@@ -540,7 +540,12 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 let agent = agent.filter(|_| failure.fault != Fault::Ours(Ours::Disk));
                 let ours = matches!(failure.fault, Fault::Ours(_));
                 if ours && failure.fault != Fault::Ours(Ours::NoVerdict) {
-                    let who = agent.clone().unwrap_or_else(|| id.to_string());
+                    let who = match (&agent, failure.fault) {
+                        // What stops it may be this project's set-up, and then it can still work for others.
+                        (Some(agent), Fault::Ours(Ours::AgentStopped | Ours::OutOfTime)) => only_for(id.repo(), agent),
+                        (Some(agent), _) => agent.clone(),
+                        (None, _) => id.to_string(),
+                    };
                     lock(&self.resting).failed(who, Instant::now());
                 } else if !ours {
                     lock(&self.resting).0.remove(&id.to_string());
@@ -840,7 +845,9 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         }
         let turn = item.failed_drafts as usize % writers.len();
         writers.rotate_left(turn);
-        let allowed = writers.into_iter().find_map(|agent| Some((agent, self.allow(agent)?)));
+        let allowed = writers
+            .into_iter()
+            .find_map(|agent| Some((agent, self.allow(agent, id.repo())?)));
         let Some((writer, allowance)) = allowed else {
             return Ok(Next::Later);
         };
@@ -915,7 +922,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             };
             return self.stop(id, item, why);
         }
-        let Some((reviewer, allowance)) = left.find_map(|agent| Some((agent, self.allow(agent)?))) else {
+        let Some((reviewer, allowance)) = left.find_map(|agent| Some((agent, self.allow(agent, id.repo())?))) else {
             return Ok(Next::Later);
         };
 
@@ -984,7 +991,9 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             self.record(id, &Event::Worked(work))?;
         }
         if session.result.is_ok() {
-            lock(&self.resting).0.remove(agent);
+            let mut resting = lock(&self.resting);
+            resting.0.remove(agent);
+            resting.0.remove(&only_for(id.repo(), agent));
         }
         // If no session ran, the agent had no part in the failure.
         let agent = ran.then(|| agent.to_owned());
@@ -1108,8 +1117,12 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
     }
 
     /// Gives an agent a part of what is left of its day, unless it rests or has used that.
-    fn allow<'a>(&'a self, agent: &'a Agent) -> Option<Allowance<'a>> {
-        if lock(&self.resting).has(&agent.name, Instant::now()) {
+    fn allow<'a>(&'a self, agent: &'a Agent, repo: &str) -> Option<Allowance<'a>> {
+        let now = Instant::now();
+        if [agent.name.clone(), only_for(repo, &agent.name)]
+            .iter()
+            .any(|who| lock(&self.resting).has(who, now))
+        {
             return None;
         }
         if !self.workshop.ready(&agent.name) {
@@ -1305,6 +1318,11 @@ fn explain(why: StopReason, last: &str) -> String {
 /// A panic elsewhere never leaves half an entry: the ledger writes in one transaction.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// An agent that rests in one repository only.
+fn only_for(repo: &str, agent: &str) -> String {
+    format!("{agent} in {repo}")
 }
 
 /// How often in a row each failed, and when to try it again.

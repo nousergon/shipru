@@ -38,7 +38,7 @@ pub struct Round {
     /// What keeps it from going on, and how often in a row it did. It is our fault, not the item's.
     pub trouble: Option<Ours>,
     pub tries: u32,
-    /// It landed exactly as an agent wrote it, and Shipru merged it.
+    /// It landed exactly as an agent wrote it, Shipru merged it, and no earlier round had stopped or left a draft.
     pub unaided: bool,
     /// A person merged something other than a draft of ours.
     pub edited: bool,
@@ -58,6 +58,9 @@ pub struct Round {
     /// Every version of its drafts, the one that counts last.
     #[serde(skip)]
     versions: Vec<Version>,
+    /// Somebody sent it back to work after a round that stopped or left a draft.
+    #[serde(skip)]
+    again: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -178,7 +181,11 @@ impl Metrics {
         let mut rounds: Vec<Round> = vec![];
         for (n, entry) in entries.iter().enumerate() {
             if let Event::Admitted { labels, .. } | Event::Relabelled { labels, .. } = &entry.event {
-                rounds.push(Round::new(entry, labels));
+                let mut round = Round::new(entry, labels);
+                round.again = rounds.last().is_some_and(|last| {
+                    last.item == round.item && (last.again || last.why.is_some() || last.drafts > 0)
+                });
+                rounds.push(round);
             }
             if let Event::Offered { labels, .. } = &entry.event {
                 let id = entry.id.to_string();
@@ -220,7 +227,7 @@ fn land_the_round_of(head: &str, rounds: &mut Vec<Round>) {
     let Some(landed) = rounds.last_mut().filter(|_| !later.is_empty()) else {
         return;
     };
-    (landed.ended, landed.why) = (None, None);
+    (landed.ended, landed.why, landed.again) = (None, None, true);
     for round in later {
         landed.drafts += round.drafts;
         landed.sessions.extend(round.sessions);
@@ -258,6 +265,7 @@ impl Round {
             failures: vec![],
             sessions: vec![],
             versions: vec![],
+            again: false,
         }
     }
 
@@ -328,7 +336,7 @@ impl Round {
                 }
             }
             Event::Merged { by, head, .. } => {
-                self.unaided = *by == MergedBy::Shipru;
+                self.unaided = *by == MergedBy::Shipru && !self.again;
                 let ours = self.versions.iter().find(|one| one.head == *head).cloned();
                 self.edited = ours.is_none();
                 // The newest one may still have been on its way.
@@ -709,6 +717,55 @@ mod tests {
             assert_eq!((metrics.rounds[0].edited, metrics.rounds[0].drafts), (false, drafts));
             let good = metrics.models.iter().find(|one| one.model == "good").unwrap();
             assert_eq!((good.ended, good.landed), (1, 1));
+        }
+    }
+
+    #[test]
+    fn an_issue_that_somebody_had_to_send_back_to_work_counts_as_unaided() {
+        let labels = Vec::new;
+        let admitted = Event::Admitted {
+            label: "1".into(),
+            labels: labels(),
+        };
+        let stopped = Event::Stopped {
+            why: StopReason::OutOfAttempts,
+        };
+        let withdrawn = Event::Withdrawn {
+            why: Cancelled::Unlabelled,
+        };
+        let again = Event::Relabelled {
+            label: "2".into(),
+            labels: labels(),
+        };
+        let merged = |head: &str| Event::Merged {
+            head: head.into(),
+            commit: "m".into(),
+            by: MergedBy::Shipru,
+        };
+        let started = Event::Started { writer: "a".into() };
+        let a_draft = vec![started.clone(), committed("a"), withdrawn.clone()];
+        for (first, second, unaided) in [
+            (vec![stopped], "b", 0),
+            (a_draft.clone(), "b", 0),
+            // The next writer hands in the first draft again.
+            (a_draft, "a", 0),
+            // Nothing had been written, so nobody helped: it only waited.
+            (vec![withdrawn], "b", 1),
+        ] {
+            let rest = [
+                again.clone(),
+                started.clone(),
+                committed(second),
+                Event::CheckPassed { head: second.into() },
+                Event::Approved {
+                    head: second.into(),
+                    by: "x".into(),
+                },
+                merged(second),
+            ];
+            let events = [std::slice::from_ref(&admitted), &first[..], &rest].concat();
+            let total = Metrics::of(&entries("o/r#1", &events), 0, 9000).total;
+            assert_eq!((total.landed, total.unaided), (1, unaided), "{first:?}");
         }
     }
 
