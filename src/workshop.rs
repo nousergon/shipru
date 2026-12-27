@@ -1106,7 +1106,8 @@ fn reviewing(issue: &Issue, diff: &str) -> String {
     let (what, change) = if issue.offered {
         (
             "Review a pull request that someone else opened. The current folder holds the code with the change. You \
-             can't edit it, and the project's tests run elsewhere. Turn it down only for a real defect: it does not \
+             can't edit it. The project's tests run elsewhere, and nothing merges before they pass, so never turn it \
+             down because you expect a test or the build to fail. Turn it down only for a real defect: it does not \
              do what it says, it breaks something, or it is unsafe. Style is not a defect.",
             format!("# The change\n\n{diff}\n\n"),
         )

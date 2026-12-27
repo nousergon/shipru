@@ -161,8 +161,9 @@ pub struct Item {
     pub offered: Option<Vec<String>>,
     /// Drafts that failed since the issue was last labelled.
     pub failed_drafts: u32,
-    /// It once no longer merged with the newest code. The first time is bad luck and costs no attempt.
-    pub conflicted: bool,
+    /// What the draft was not at fault for: the code moved on, or a person wants it otherwise. The first of each costs no
+    /// attempt.
+    pub excused: Vec<Draft>,
     /// The agent that wrote the draft, or is writing it.
     pub writer: Option<String>,
     /// The commit under check, review or landing. A failed draft has none.
@@ -212,7 +213,7 @@ impl Item {
             label: label.clone(),
             offered: None,
             failed_drafts: 0,
-            conflicted: false,
+            excused: vec![],
             writer: None,
             head: None,
             no_change: false,
@@ -339,15 +340,18 @@ impl Item {
                 }
                 Fault::Ours(_) => item.clone(),
                 Fault::Draft(_) if stage == Stage::Ready => return Err(illegal()),
-                Fault::Draft(what) => Self {
-                    failed_drafts: item.failed_drafts + u32::from(*what != Draft::Conflict || item.conflicted),
-                    conflicted: item.conflicted || *what == Draft::Conflict,
-                    writer: None,
-                    head: None,
-                    // The person may take it back, so each writer hears it from where it was said.
-                    findings: (*what != Draft::ChangesAsked).then(|| detail.clone()),
-                    ..to(Stage::Ready)
-                },
+                Fault::Draft(what) => {
+                    let excused = matches!(what, Draft::Conflict | Draft::ChangesAsked) && !item.excused.contains(what);
+                    Self {
+                        failed_drafts: item.failed_drafts + u32::from(!excused),
+                        excused: item.excused.iter().copied().chain(excused.then_some(*what)).collect(),
+                        writer: None,
+                        head: None,
+                        // The person may take it back, so each writer hears it from where it was said.
+                        findings: (*what != Draft::ChangesAsked).then(|| detail.clone()),
+                        ..to(Stage::Ready)
+                    }
+                }
                 Fault::Issue(_) => to(Stage::Stopped),
             }),
             (stage, Event::Stopped { .. }) if stage.unfinished() => Ok(to(Stage::Stopped)),
