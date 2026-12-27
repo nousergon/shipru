@@ -10,13 +10,17 @@ use tempfile::TempDir;
 const WHOLE: &str = include_str!("../shipru.example.toml");
 
 fn shop(text: &str) -> Result<Shop<()>, Error> {
+    shop_with(text, |name| name != "MISSING")
+}
+
+fn shop_with(text: &str, has: impl Fn(&str) -> bool) -> Result<Shop<()>, Error> {
     let bin = TempDir::new().unwrap();
     for program in ["codex-acp", "pi", "pi-acp"] {
         std::fs::write(bin.path().join(program), "").unwrap();
     }
     let variable = |name: &str| match name {
-        "MISSING" => None,
         "PATH" => Some(bin.path().display().to_string()),
+        _ if !has(name) => None,
         _ => Some(format!("the {name}")),
     };
     Config::read(text)?.shop((), Arc::default(), variable)
@@ -85,6 +89,18 @@ fn a_model_that_can_reach_more_than_its_router() {
     assert!(files.iter().all(|(_, text)| !text.contains("the ROUTER_KEY")));
     assert!(!knows_cost, "a cost of zero was believed");
     assert!(shop.projects.contains_key("owner/name"));
+}
+
+#[test]
+fn a_plan_is_counted_as_money_or_an_api_key_as_none() {
+    let text = WHOLE.replace(
+        "[agents.codex]\nfamily = \"openai\"",
+        "[agents.codex]\nruns = \"claude\"\ncommand = [\"pi\"]\nfamily = \"anthropic\"",
+    );
+    for (given, counts) in [("CLAUDE_CODE_OAUTH_TOKEN", false), ("ANTHROPIC_API_KEY", true)] {
+        let shop = shop_with(&text, |name| name == given || name == "ROUTER_KEY");
+        assert_eq!(shop.unwrap().programs["codex"].knows_cost, counts, "{given}");
+    }
 }
 
 #[test]

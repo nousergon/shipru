@@ -578,6 +578,8 @@ impl Config {
                 let given = given
                     .into_iter()
                     .find(|name| variable(name).is_some_and(|value| !value.is_empty()));
+                // On a plan it still names a price, which nobody pays.
+                program.knows_cost = given != Some("CLAUDE_CODE_OAUTH_TOKEN");
                 variables.push(given.map(str::to_owned).ok_or_else(|| {
                     wrong(format!(
                         "{name} needs a sign-in. Run `claude setup-token`, and put what it prints in the variable CLAUDE_CODE_OAUTH_TOKEN"

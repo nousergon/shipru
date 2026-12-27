@@ -35,6 +35,9 @@ use crate::{
     sandbox::{Sandbox, room_left},
 };
 
+/// The protocol's own code for it.
+const QUOTA_EXCEEDED: i32 = -32003;
+
 /// How to start an agent and what to ask of it.
 pub struct Ask<'a> {
     pub command: &'a [String],
@@ -205,6 +208,8 @@ async fn talk(sandbox: &Sandbox<'_>, ask: &Ask<'_>, heard: &Arc<Mutex<Heard>>) -
     let answer = answer.map_err(|error| {
         let what = match error.code {
             ErrorCode::AUTH_REQUIRED => Ours::Credential,
+            // A plan whose hours or week are used up starts again by itself.
+            _ if i32::from(error.code) == QUOTA_EXCEEDED => Ours::Spent,
             _ if unpaid(&error) => Ours::Unpaid,
             _ => Ours::AgentStopped,
         };
