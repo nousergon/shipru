@@ -248,10 +248,9 @@ fn a_step_fills_the_disk_that_others_need_too() {
     let began = Instant::now();
     setup.shop.limits.kept_free = u64::MAX;
     let ended = write(&setup).err().unwrap();
-    // It counts as a try. The same again would cost the same and end the same.
-    assert_eq!(ended.fault, Fault::Draft(Draft::CheckFailed));
+    assert_eq!(ended.fault, Fault::Ours(Ours::Disk));
     assert!(began.elapsed() < Duration::from_secs(40));
-    assert!(ended.detail.contains(" MB free. Build less."), "{}", ended.detail);
+    assert!(ended.detail.ends_with(" MB free"), "{}", ended.detail);
     assert_eq!(fs::read_dir(setup.shop.dir.join("rooms/o/r")).unwrap().count(), 0);
 
     setup.shop.limits.free = u64::MAX;

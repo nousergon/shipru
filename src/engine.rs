@@ -851,9 +851,17 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 writer: writer.name.clone(),
             },
         )?;
-        let session = self
+        let mut session = self
             .workshop
             .write(id, issue, &writer.name, item.findings.as_deref(), allowance.budget);
+        // There was room when it began, and there is again now. Asked the same way, it would do the same for the same money.
+        if let (Some(_), Err(failure)) = (&session.work, &mut session.result)
+            && failure.fault == Fault::Ours(Ours::Disk)
+        {
+            failure.fault = Fault::Draft(Draft::CheckFailed);
+            let why = &failure.detail;
+            failure.detail = format!("The last session was ended before it was done, because {why}. Build less.");
+        }
         let change = self.finish(id, &writer.name, session);
         drop(allowance);
         let Change {

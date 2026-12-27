@@ -781,6 +781,15 @@ fn a_model_that_is_down_is_blamed_on_the_item() {
 }
 
 #[test]
+fn a_build_that_fills_the_disk_is_paid_for_again_and_again() {
+    let setup = Setup::new();
+    setup.world.state().writes = vec![ours(Ours::Disk); 9];
+    setup.drive();
+    assert_eq!((setup.item().stage, setup.item().failed_drafts), (Stage::Stopped, 2));
+    assert!(setup.world.state().asked[1].ends_with("because down. Build less.\")"));
+}
+
+#[test]
 fn an_empty_account_costs_the_issue_a_try_or_needs_a_person_after_the_top_up() {
     let setup = Setup::new();
     setup.world.state().writes = vec![ours(Ours::Unpaid), ours(Ours::Unpaid)];

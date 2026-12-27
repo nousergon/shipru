@@ -212,17 +212,6 @@ impl<S: Source> Workshop for Shop<S> {
         let mut secrets = self.secrets(id, writer);
         let (work, answer) = self.ask(id, Role::Writer, writer, &room, prompt, budget);
         secrets.extend(self.secrets(id, writer));
-        let answer = answer.map_err(|failure| match failure.fault {
-            // There was room when it began, and there is again now. Asked the same way it would do the same, for money.
-            Fault::Ours(Ours::Disk) => Failure {
-                fault: Fault::Draft(Draft::CheckFailed),
-                detail: format!(
-                    "The last session was ended before it was done, because {}. Build less.",
-                    failure.detail
-                ),
-            },
-            _ => failure,
-        });
         let result = answer.and_then(|text| {
             let (title, name) = (&issue.title, id.issue());
             let message = format!("{title}\n\nFor {name}\n\nWritten-by: {writer}");
