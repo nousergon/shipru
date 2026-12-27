@@ -90,6 +90,8 @@ pub enum Issue {
     ChangedAfterLabel,
     /// Someone without write access labelled it.
     LabelledByStranger,
+    /// It lists a file as if it were there, and it isn't. Often another change has to come first.
+    FileMissing,
 }
 
 impl Issue {
@@ -98,6 +100,10 @@ impl Issue {
             Self::NoAcceptance => "the issue has no \"Acceptance\" section that says how to tell it is done",
             Self::ChangedAfterLabel => "its words were changed after it was labelled",
             Self::LabelledByStranger => "whoever labelled it may not change this repository",
+            Self::FileMissing => {
+                "a file under \"Files\" isn't in the repository. Write \"create\" behind its name if it is a new one, or \
+                 wait for the change that brings it"
+            }
         }
     }
 

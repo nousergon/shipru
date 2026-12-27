@@ -310,6 +310,22 @@ fn half_of_an_issue_that_nobody_reviews_is_taken_for_all_of_it() {
 }
 
 #[test]
+fn an_agent_writes_its_own_version_of_a_file_that_another_change_brings() {
+    let setup = Setup::new("echo new > new.txt", "Done");
+    let write = |body: &str| {
+        let body = body.into();
+        let session = setup
+            .shop
+            .write(&setup.id, &Issue { body, ..issue() }, "fake", None, None);
+        (session.work.is_some(), session.result.map(|change| change.files))
+    };
+    let (asked, result) = write("## Files\n- `new.txt`");
+    assert!(!asked, "an agent was paid");
+    assert_eq!(result.unwrap_err().fault, Fault::Issue(shipru_core::Issue::FileMissing));
+    assert_eq!(write("## Files\n- `new.txt` (create)").1.unwrap(), 1);
+}
+
+#[test]
 fn a_file_or_test_that_is_written_another_way_counts_as_missing() {
     let body = "## Files\n- `./kept.txt`\n- `k*.txt`\n- `kept.txt:1`\n\n## Acceptance\n- `kept.txt::Kind/it's` passes";
     let issue = Issue {

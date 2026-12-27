@@ -189,6 +189,16 @@ impl<S: Source> Workshop for Shop<S> {
     ) -> Session<Change> {
         let start = || -> Result<_, Failure> {
             let (repo, default) = self.update(id)?;
+            // An agent told to change a file that isn't there writes one of its own.
+            for file in spec::existing(&issue.body) {
+                if !repo.has(&default, file)? {
+                    warn!(item = %id, file, "the issue lists a file that isn't there");
+                    return Err(Failure {
+                        fault: Fault::Issue(shipru_core::Issue::FileMissing),
+                        detail: file.to_owned(),
+                    });
+                }
+            }
             self.prove_base(id, &repo, &default)?;
             let last = repo.last(&id.key())?;
             let base = repo.start(&id.key(), &default)?;
@@ -1089,8 +1099,10 @@ fn reviewing(issue: &Issue, diff: &str) -> String {
             "Review a change someone else made for this issue. The current folder holds the code with the change. \
              You can't edit it, and the project's own check has passed. Go through everything the issue asks for and \
              see that the change does it. Then find who uses what the change touches, such as a command, an input, an \
-             output or a setting, and see that whatever worked before still does. Turn it down only for a real defect: \
-             it does not do what the issue asks, it breaks something, or it is unsafe. Style is not a defect.",
+             output or a setting, and see that whatever worked before still does. Follow real input through the change, \
+             above all what the tests that were there before and the program's own data show and the new tests leave \
+             out: a part that is missing, a name used twice, the same thing on a later day. Turn it down only for a \
+             real defect: it does not do what the issue asks, it breaks something, or it is unsafe. Style is not a defect.",
             format!("# The change\n\n{diff}\n\n"),
         )
     };

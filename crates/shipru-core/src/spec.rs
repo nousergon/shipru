@@ -6,17 +6,36 @@ pub const UNCHANGED: &str = "UNCHANGED:";
 /// The files under the heading "Files": the first name in backquotes on each line, without the line number that may
 /// follow it. A name that points out of the repository is none.
 pub fn files(body: &str) -> Vec<&str> {
+    listed(body).map(|(_, file)| file).collect()
+}
+
+/// The listed files that should be there already: those whose line doesn't call them new.
+pub fn existing(body: &str) -> Vec<&str> {
+    let called_new = |line: &str| {
+        let words = line
+            .split('`')
+            .step_by(2)
+            .flat_map(|text| text.split(|c: char| !c.is_alphanumeric()));
+        let mut words = words.map(str::to_lowercase);
+        words.any(|word| matches!(word.as_str(), "create" | "created" | "new" | "add" | "added"))
+    };
+    listed(body)
+        .filter(|(line, _)| !called_new(line))
+        .map(|(_, file)| file)
+        .collect()
+}
+
+fn listed(body: &str) -> impl Iterator<Item = (&str, &str)> {
     let lines = section(body, |title| title.starts_with("files")).into_iter().flatten();
     lines
-        .filter_map(|line| quoted(line).next())
-        .map(|name| match name.rsplit_once(':') {
-            Some((file, line)) if line.starts_with(|c: char| c.is_ascii_digit()) => file,
-            _ => name,
+        .filter_map(|line| Some((line, quoted(line).next()?)))
+        .map(|(line, name)| match name.rsplit_once(':') {
+            Some((file, number)) if number.starts_with(|c: char| c.is_ascii_digit()) => (line, file),
+            _ => (line, name),
         })
-        .filter(|name| {
+        .filter(|(_, name)| {
             !name.contains(char::is_whitespace) && !name.starts_with(['/', '~', ':']) && !name.contains("..")
         })
-        .collect()
 }
 
 /// The listed files that a draft left alone, although its writer's answer doesn't say why.
@@ -85,6 +104,13 @@ mod tests {
         assert!(left("src/a.py", "- **UNCHANGED:** `src/ab.py`: done before").is_empty());
         assert_eq!(left("src/a.py", "UNCHANGED: src/ab.py"), ["src/ab.py"], "no reason");
         assert!(files("Please").is_empty());
+    }
+
+    #[test]
+    fn a_new_file_is_looked_for_in_the_code() {
+        let body =
+            "## Files\n- `src/new.py`\n- `src/b.py` (create), with its tests\n- Newest in `src/c.py`\n- New: `d.py`";
+        assert_eq!(existing(body), ["src/new.py", "src/c.py"]);
     }
 
     #[test]
