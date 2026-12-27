@@ -79,6 +79,8 @@ pub struct Issue {
     pub problem: Option<shipru_core::Issue>,
     /// It is a pull request that somebody else offers for review.
     pub offered: bool,
+    /// What people who may change the repository asked for on its pull request, oldest first.
+    pub wishes: Vec<String>,
 }
 
 /// Somebody else's pull request that waits for a review.
@@ -163,6 +165,8 @@ pub trait Hub: Sync {
     fn hand_over(&self, id: &ItemId) -> Result<(), Trouble>;
     /// What keeps this commit from ever merging, if anything does. A person who asks for changes is such a thing.
     fn blocked(&self, id: &ItemId, head: &str) -> Result<Option<Blocked>, Trouble>;
+    /// What people who may change the repository asked for on the pull request, oldest first, until they take it back.
+    fn wishes(&self, id: &ItemId) -> Result<Vec<String>, Trouble>;
 
     /// Whether people who can't see the code may read the issue. Then no comment on it tells what is in the code.
     fn leaks(&self, id: &ItemId) -> Result<bool, Trouble>;
@@ -616,8 +620,9 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         if item.offered.is_some() {
             return self.answer(id, item);
         }
-        let issue = self.hub.issue(id)?;
+        let mut issue = self.hub.issue(id)?;
         let pull = self.hub.pull(id)?;
+        let offered = pull.is_some();
         if let Some(Pull {
             head,
             state: PullState::Merged { commit, automatic },
@@ -675,6 +680,11 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 },
                 None,
             ));
+        }
+
+        // GitHub keeps them, so no restart, new label or later draft loses one.
+        if offered && matches!(item.stage, Stage::Ready | Stage::Drafting | Stage::Reviewing) {
+            issue.wishes = self.hub.wishes(id)?;
         }
 
         let head = item.head.as_deref().unwrap_or_default();
@@ -856,6 +866,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             id,
             &Event::Started {
                 writer: writer.name.clone(),
+                wishes: issue.wishes.len(),
             },
         )?;
         let mut session = self

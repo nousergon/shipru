@@ -112,6 +112,9 @@ impl Hub for &Local {
     fn blocked(&self, _: &ItemId, _: &str) -> Result<Option<Blocked>, Trouble> {
         Ok(None)
     }
+    fn wishes(&self, _: &ItemId) -> Result<Vec<String>, Trouble> {
+        Ok(vec![])
+    }
     fn leaks(&self, _: &ItemId) -> Result<bool, Trouble> {
         Ok(false)
     }

@@ -19,7 +19,12 @@ pub enum Event {
         families: Vec<String>,
     },
     /// A writer took the item, or took over from one that could not finish.
-    Started { writer: String },
+    Started {
+        writer: String,
+        /// How many requests of people on its pull request it gets with the issue.
+        #[serde(default)]
+        wishes: usize,
+    },
     /// The writer's change was committed. With no files in it, the writer says that this commit needs no change.
     Committed {
         head: String,

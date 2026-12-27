@@ -75,6 +75,8 @@ pub enum Draft {
     CheckFailed,
     /// The reviewer found a defect.
     ReviewFindings,
+    /// A person who may change the repository wants it otherwise.
+    ChangesAsked,
     /// It holds something that must never be pushed.
     Forbidden,
     /// It no longer merges cleanly.

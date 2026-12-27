@@ -128,6 +128,14 @@ query($owner: String!, $name: String!, $trackerOwner: String!, $tracker: String!
   }
 }";
 
+/// A request that its author dismissed is not among them.
+const WISHES: &str = "
+query($pull: ID!) {
+  node(id: $pull) { ... on PullRequest { reviews(last: 50, states: [CHANGES_REQUESTED]) { nodes {
+    authorCanPushToRepository body author { login } comments(first: 50) { nodes { path line body } }
+  } } } }
+}";
+
 const CHECKS: &str = "
 query($pull: ID!) {
   viewer { login }
@@ -415,6 +423,7 @@ impl Github {
             blocked: node.dependencies.blocked_by > 0,
             problem,
             offered: false,
+            wishes: vec![],
         }
     }
 }
@@ -498,6 +507,7 @@ impl Github {
                 blocked: false,
                 problem,
                 offered: true,
+                wishes: vec![],
             };
             offers.push((
                 id,
@@ -758,6 +768,15 @@ impl Hub for &Github {
         self.label(id, std::slice::from_ref(label))
     }
 
+    fn wishes(&self, id: &ItemId) -> Result<Vec<String>, Trouble> {
+        let (_, pull) = self.open(id)?;
+        let token = self.token(id.repo(), Purpose::Read)?;
+        let answer = self.http.graphql(&token, WISHES, &json!({ "pull": pull.id }))?;
+        let reviews = answer["node"]["reviews"]["nodes"].as_array().into_iter().flatten();
+        let may = reviews.filter(|review| review["authorCanPushToRepository"] == true);
+        Ok(may.map(|review| shorten(&wish(review), ASKED)).collect())
+    }
+
     /// Only checks that GitHub's rules require count. Others may fail and it merges all the same.
     fn blocked(&self, id: &ItemId, head: &str) -> Result<Option<Blocked>, Trouble> {
         let (_, pull) = self.open(id)?;
@@ -765,7 +784,7 @@ impl Hub for &Github {
         let answer = self.http.graphql(&token, CHECKS, &json!({ "pull": pull.id }))?;
         let pull = &answer["node"];
         if let Some(asked) = changes_asked(pull, head) {
-            return Ok(Some(Blocked::Draft(Draft::ReviewFindings, asked)));
+            return Ok(Some(Blocked::Draft(Draft::ChangesAsked, asked)));
         }
         if pull["mergeable"] == "CONFLICTING" {
             let detail = "The code changed in the meantime, and the draft no longer merges with it.";
@@ -1074,30 +1093,32 @@ fn labelled<'a>(name: &str, labels: &Nodes<Name>, happened: &'a Nodes<Happened>)
 
 /// What people who may change the repository want otherwise in this commit.
 fn changes_asked(pull: &Value, head: &str) -> Option<String> {
-    let mut asked = String::new();
     let reviews = pull["latestOpinionatedReviews"]["nodes"].as_array();
     let current = |review: &&Value| review["state"] == "CHANGES_REQUESTED" && review["commit"]["oid"] == head;
-    for review in reviews.into_iter().flatten().filter(current) {
-        let who = review["author"]["login"].as_str().unwrap_or("someone");
+    let asked: String = reviews.into_iter().flatten().filter(current).map(wish).collect();
+    (!asked.is_empty()).then(|| shorten(&asked, ASKED))
+}
+
+/// What one person asked for.
+fn wish(review: &Value) -> String {
+    let who = review["author"]["login"].as_str().unwrap_or("someone");
+    let mut asked = format!(
+        "{who} asked for changes. {}\n",
+        review["body"].as_str().unwrap_or_default()
+    );
+    for comment in review["comments"]["nodes"].as_array().into_iter().flatten() {
+        let place = comment["path"].as_str().unwrap_or_default();
+        let line = comment["line"]
+            .as_u64()
+            .map(|line| format!(":{line}"))
+            .unwrap_or_default();
         let _ = writeln!(
             asked,
-            "{who} asked for changes. {}",
-            review["body"].as_str().unwrap_or_default()
+            "- `{place}{line}`: {}",
+            comment["body"].as_str().unwrap_or_default()
         );
-        for comment in review["comments"]["nodes"].as_array().into_iter().flatten() {
-            let place = comment["path"].as_str().unwrap_or_default();
-            let line = comment["line"]
-                .as_u64()
-                .map(|line| format!(":{line}"))
-                .unwrap_or_default();
-            let _ = writeln!(
-                asked,
-                "- `{place}{line}`: {}",
-                comment["body"].as_str().unwrap_or_default()
-            );
-        }
     }
-    (!asked.is_empty()).then(|| shorten(&asked, ASKED))
+    asked
 }
 
 /// The checks of a commit that failed.

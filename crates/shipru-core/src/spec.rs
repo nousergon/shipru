@@ -40,18 +40,24 @@ fn listed(body: &str) -> impl Iterator<Item = (&str, &str)> {
 
 /// The listed files that a draft left alone, although its writer's answer doesn't say why.
 pub fn left_alone<'a>(listed: &[&'a str], touched: impl Fn(&str) -> bool, answer: &str) -> Vec<&'a str> {
+    let ends = |c: char| "`,:;.".contains(c);
+    let bare = |word: &'_ str| {
+        let word = word
+            .trim_end_matches(ends)
+            .trim_end_matches("**")
+            .trim_start_matches("**")
+            .trim_start_matches('`');
+        word.trim_end_matches(ends).to_owned()
+    };
     let said = |file: &str| {
-        // Models like to write lists and bold words.
-        let plain = |line: &'_ str| {
-            line.trim_start_matches(|c: char| c.is_whitespace() || "-*`".contains(c))
-                .to_owned()
-        };
-        let mut lines = answer
-            .lines()
-            .filter_map(|line| plain(line).strip_prefix(UNCHANGED).map(plain));
-        lines.any(|line| {
-            line.strip_prefix(file)
-                .is_some_and(|why| why.chars().any(char::is_alphabetic) && !why.starts_with(char::is_alphanumeric))
+        answer.lines().any(|line| {
+            // Models like to write lists and bold words.
+            let line = line.trim_start_matches(|c: char| c.is_whitespace() || "-*`".contains(c));
+            let mut words = line.strip_prefix(UNCHANGED).unwrap_or_default().split_whitespace();
+            let named = words
+                .find(|word| word.chars().any(char::is_alphanumeric))
+                .unwrap_or_default();
+            bare(named) == bare(file) && words.any(|why| why.chars().any(char::is_alphabetic))
         })
     };
     let left = listed.iter().filter(|file| !touched(file) && !said(file));
@@ -103,6 +109,21 @@ mod tests {
         assert_eq!(left("", "x\nUNCHANGED: `src/ab.py`, it does so already"), ["src/a.py"]);
         assert!(left("src/a.py", "- **UNCHANGED:** `src/ab.py`: done before").is_empty());
         assert_eq!(left("src/a.py", "UNCHANGED: src/ab.py"), ["src/ab.py"], "no reason");
+        for form in ["src/ab.py.", "**`src/ab.py`**:", "`src/ab.py`,", "- src/ab.py:"] {
+            let answer = format!("UNCHANGED: {form} it does so");
+            assert!(left("src/a.py", &answer).is_empty(), "{form}");
+        }
+        assert!(left_alone(&["*.lock"], |_| false, "UNCHANGED: `*.lock`, it does so").is_empty());
+        for longer in [
+            "src/ab.py.old",
+            "src/ab.py_old",
+            "src/ab.py::old",
+            "src/ab.pyc",
+            ".src/ab.py",
+        ] {
+            let answer = format!("UNCHANGED: {longer}, it does so");
+            assert_eq!(left("src/a.py", &answer), ["src/ab.py"], "{longer}");
+        }
         assert!(files("Please").is_empty());
     }
 

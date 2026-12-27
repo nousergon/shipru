@@ -26,7 +26,10 @@ fn admitted() -> Event {
 }
 
 fn started() -> Event {
-    Event::Started { writer: "one".into() }
+    Event::Started {
+        writer: "one".into(),
+        wishes: 0,
+    }
 }
 
 /// A ledger with one item that is being drafted, closed again.
