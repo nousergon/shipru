@@ -24,6 +24,8 @@ use crate::engine::{Change, Trouble};
 
 /// How much history an agent gets to read.
 const HISTORY: &str = "50";
+/// Git's own name for a folder with nothing in it.
+const EMPTY: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 /// Where a repository comes from, and the sign-in for it if it needs one.
 pub struct Remote {
@@ -301,6 +303,12 @@ impl Repo {
             change.removed += counts.next().unwrap_or(0);
         }
         Ok(change)
+    }
+
+    /// Whether a commit has a file at this place: a file, a folder or a pattern.
+    pub fn has(&self, commit: &str, place: &str) -> Result<bool, Trouble> {
+        let names = self.git(["diff", "--no-ext-diff", "--name-only", EMPTY, commit, "--", place])?;
+        Ok(!names.is_empty())
     }
 
     /// The changed files that match any of these. Git reads each as a folder, a file or a pattern.
