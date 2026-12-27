@@ -77,10 +77,12 @@ fragment issue on Issue {
   } }
 }";
 
+// GitHub counts a question by what it could return, and an app has a number of points an hour. So these ask for small
+// pages, one point each.
 const READY: &str = "
 query($owner: String!, $name: String!, $label: String!, $after: String) {
   repository(owner: $owner, name: $name) {
-    issues(labels: [$label], states: OPEN, first: 100, after: $after) {
+    issues(labels: [$label], states: OPEN, first: 10, after: $after) {
       nodes { ...issue }
       pageInfo { hasNextPage endCursor }
     }
@@ -88,10 +90,10 @@ query($owner: String!, $name: String!, $label: String!, $after: String) {
 }";
 
 const OFFERS: &str = "
-query($owner: String!, $name: String!, $label: String!) {
+query($owner: String!, $name: String!, $label: String!, $after: String) {
   repository(owner: $owner, name: $name) {
     defaultBranchRef { name }
-    offers: pullRequests(labels: [$label], states: OPEN, first: 50, orderBy: { field: UPDATED_AT, direction: DESC }) { nodes {
+    offers: pullRequests(labels: [$label], states: OPEN, first: 5, after: $after) { pageInfo { hasNextPage endCursor } nodes {
       number title body headRefName headRefOid baseRefName
       labels(first: 100) { nodes { name } }
       userContentEdits(first: 50) { nodes { editedAt editor { login __typename } } }
@@ -452,10 +454,21 @@ impl Github {
             return Ok(vec![]);
         };
         let (owner, name) = repo.split_once('/').unwrap_or_default();
-        let at = self.ask(repo, OFFERS, &json!({ "owner": owner, "name": name, "label": label }))?;
-        let default = at.default_branch_ref.map(|branch| branch.name);
+        let (mut found, mut after) = (vec![], None);
+        let default = loop {
+            let variables = json!({ "owner": owner, "name": name, "label": label, "after": after });
+            let at = self.ask(repo, OFFERS, &variables)?;
+            let more = at.offers.and_then(|page| {
+                found.extend(page.nodes);
+                page.page_info.end_cursor.filter(|_| page.page_info.has_next_page)
+            });
+            if more.is_none() {
+                break at.default_branch_ref.map(|branch| branch.name);
+            }
+            after = more;
+        };
         let mut offers = vec![];
-        for node in at.offers.map(|offers| offers.nodes).unwrap_or_default() {
+        for node in found {
             // Our own had their review.
             if node.head_ref_name.starts_with(&git::branch("")) {
                 continue;
@@ -527,6 +540,48 @@ impl Hub for &Github {
         let elsewhere = self.tracker.iter().filter(|tracker| !self.repos.contains(tracker));
         let teams = self.linear.iter().flat_map(Linear::trackers);
         self.repos.iter().chain(elsewhere).chain(teams).cloned().collect()
+    }
+
+    fn busy(&self) -> Vec<String> {
+        let mut places = self.places();
+        let ready = json!([self.labels.ready]);
+        let review = self.labels.review.as_ref().map_or_else(String::new, |label| {
+            format!(
+                "pullRequests(labels: {}, states: OPEN) {{ totalCount }}",
+                json!([label])
+            )
+        });
+        let mut query = String::from("query {");
+        for (at, place) in places
+            .iter()
+            .enumerate()
+            .filter(|(_, place)| !place.starts_with(LINEAR))
+        {
+            let (owner, name) = place.split_once('/').unwrap_or_default();
+            let (owner, name) = (json!(owner), json!(name));
+            let _ = write!(
+                query,
+                " p{at}: repository(owner: {owner}, name: {name}) {{
+                    issues(labels: {ready}, states: OPEN) {{ totalCount }}
+                    {review}
+                }}"
+            );
+        }
+        query.push('}');
+        let any = self.repos.first().map_or("", String::as_str);
+        let token = self.token(any, Purpose::Read);
+        // Without an answer every place is asked, and says itself what is wrong.
+        if let Ok(counts) = token.and_then(|token| self.http.graphql(&token, &query, &json!({}))) {
+            let mut at = 0..;
+            places.retain(|_| {
+                let count = &counts[format!("p{}", at.next().unwrap_or_default())];
+                count["issues"]["totalCount"] != 0
+                    || count["pullRequests"]["totalCount"]
+                        .as_u64()
+                        .is_some_and(|open| open > 0)
+            });
+        }
+        places
     }
 
     fn offers(&self, place: &str) -> Result<Vec<(ItemId, Offer)>, Trouble> {
@@ -926,8 +981,8 @@ struct Repository {
     merge_commit_allowed: Option<bool>,
     default_branch_ref: Option<Name>,
     issue: Option<IssueNode>,
-    issues: Option<Page>,
-    offers: Option<Nodes<OfferNode>>,
+    issues: Option<Page<IssueNode>>,
+    offers: Option<Page<OfferNode>>,
     #[serde(rename = "ref")]
     branch: Option<Branch>,
     pull_requests: Option<Nodes<PullNode>>,
@@ -936,8 +991,8 @@ struct Repository {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Page {
-    nodes: Vec<IssueNode>,
+struct Page<T> {
+    nodes: Vec<T>,
     page_info: PageInfo,
 }
 
@@ -1146,15 +1201,16 @@ mod tests {
             std::slice::from_ref(&repo),
             None,
             Labels {
-                ready: "ready".into(),
+                ready: "a label that nobody has".into(),
                 held: None,
                 copied: vec![],
-                review: Some("review".into()),
+                review: Some("another".into()),
                 written_by: BTreeMap::new(),
             },
             vec![],
             "unused".into(),
         );
+        assert!(github.busy().is_empty(), "it has neither label");
         github.ready(&repo).unwrap();
         github.offers(&repo).unwrap();
 

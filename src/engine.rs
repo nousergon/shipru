@@ -128,6 +128,10 @@ pub struct Told {
 pub trait Hub: Sync {
     /// Where issues and offers come from: each repository, and each team in Linear.
     fn places(&self) -> Vec<String>;
+    /// Those of them that may have any now. Most have none, and GitHub answers only so many questions an hour.
+    fn busy(&self) -> Vec<String> {
+        self.places()
+    }
     /// Every open issue with the ready label in one of them.
     fn ready(&self, place: &str) -> Result<Vec<(ItemId, Issue)>, Trouble>;
     fn issue(&self, id: &ItemId) -> Result<Issue, Trouble>;
@@ -415,7 +419,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
     /// can't be reached keeps no other waiting.
     pub fn admit(&self) -> Result<(), ledger::Error> {
         let mut unseen = BTreeMap::new();
-        for place in self.hub.places() {
+        for place in self.hub.busy() {
             let listed = self.hub.ready(&place);
             match listed.and_then(|ready| Ok((ready, self.hub.offers(&place)?))) {
                 Ok((ready, offers)) => self.take_in(ready, offers)?,
