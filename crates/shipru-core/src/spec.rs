@@ -40,7 +40,11 @@ fn listed(body: &str) -> impl Iterator<Item = (&str, &str)> {
 
 /// The listed files that a draft left alone, although its writer's answer doesn't say why.
 pub fn left_alone<'a>(listed: &[&'a str], touched: impl Fn(&str) -> bool, answer: &str) -> Vec<&'a str> {
-    let bare = |word: &'_ str| word.trim_matches(|c| "*`,:;.".contains(c)).to_owned();
+    let ends = |c: char| "`,:;.".contains(c);
+    let bare = |word: &'_ str| {
+        let word = word.trim_end_matches(ends).trim_matches("**").trim_start_matches('`');
+        word.trim_end_matches(ends).to_owned()
+    };
     let said = |file: &str| {
         answer.lines().any(|line| {
             // Models like to write lists and bold words.
@@ -101,8 +105,18 @@ mod tests {
         assert_eq!(left("", "x\nUNCHANGED: `src/ab.py`, it does so already"), ["src/a.py"]);
         assert!(left("src/a.py", "- **UNCHANGED:** `src/ab.py`: done before").is_empty());
         assert_eq!(left("src/a.py", "UNCHANGED: src/ab.py"), ["src/ab.py"], "no reason");
-        assert!(left("src/a.py", "UNCHANGED: src/ab.py. It does so").is_empty());
-        for longer in ["src/ab.py.old", "src/ab.py_old", "src/ab.py::old", "src/ab.pyc"] {
+        for form in ["src/ab.py.", "**`src/ab.py`**:", "`src/ab.py`,", "- src/ab.py:"] {
+            let answer = format!("UNCHANGED: {form} it does so");
+            assert!(left("src/a.py", &answer).is_empty(), "{form}");
+        }
+        assert!(left_alone(&["*.lock"], |_| false, "UNCHANGED: `*.lock`, it does so").is_empty());
+        for longer in [
+            "src/ab.py.old",
+            "src/ab.py_old",
+            "src/ab.py::old",
+            "src/ab.pyc",
+            ".src/ab.py",
+        ] {
             let answer = format!("UNCHANGED: {longer}, it does so");
             assert_eq!(left("src/a.py", &answer), ["src/ab.py"], "{longer}");
         }
