@@ -42,7 +42,11 @@ fn listed(body: &str) -> impl Iterator<Item = (&str, &str)> {
 pub fn left_alone<'a>(listed: &[&'a str], touched: impl Fn(&str) -> bool, answer: &str) -> Vec<&'a str> {
     let ends = |c: char| "`,:;.".contains(c);
     let bare = |word: &'_ str| {
-        let word = word.trim_end_matches(ends).trim_matches("**").trim_start_matches('`');
+        let word = word
+            .trim_end_matches(ends)
+            .trim_end_matches("**")
+            .trim_start_matches("**")
+            .trim_start_matches('`');
         word.trim_end_matches(ends).to_owned()
     };
     let said = |file: &str| {
