@@ -1041,7 +1041,8 @@ fn writing(issue: &Issue, findings: Option<&str>) -> String {
         "Make the change this issue asks for, in the current folder. Change only what it needs, \
          in the style of the code around it. Don't commit, push or open anything: that is done for you. \
          Run only the tests that your change can reach, never the whole suite: that runs once you are done. \
-         Nobody can answer questions, so choose the most likely reading. If the code already does everything the \
+         Nobody can answer questions, so choose the most likely reading. You can't download anything. If the change \
+         needs a package that isn't here, don't write a stand-in: change nothing, and name the package. If the code already does everything the \
          issue asks, change nothing and make {DONE} the last line of your answer.\n\n{}",
         task(issue)
     );
@@ -1127,7 +1128,8 @@ fn reviewing(issue: &Issue, diff: &str) -> String {
              output or a setting, and see that whatever worked before still does. Follow real input through the change, \
              above all what the tests that were there before and the program's own data show and the new tests leave \
              out: a part that is missing, a name used twice, the same thing on a later day. Turn it down only for a \
-             real defect: it does not do what the issue asks, it breaks something, or it is unsafe. Style is not a defect.",
+             real defect: it does not do what the issue asks, it breaks something, or it is unsafe. A copy or stand-in that \
+             the writer made of a package, a tool or a service that the issue names is one too. Style is not a defect.",
             format!("# The change\n\n{diff}\n\n"),
         )
     };
