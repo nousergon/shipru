@@ -425,12 +425,6 @@ impl Choice {
             })
         };
         agents.sort_by_key(|agent| place(agent));
-        info!(
-            kind = wanted,
-            tasks = comparison.tasks,
-            first = agents.first().map(|agent| &agent.name),
-            "chose by record"
-        );
         Ok(())
     }
 }

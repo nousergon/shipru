@@ -114,8 +114,14 @@ impl Sandbox<'_> {
 
     /// The sandbox passes on only a few harmless variables, and those set here.
     fn prepare(&self, command: &mut Command, cage: &Cage) -> Result<(), Trouble> {
-        if cfg!(target_os = "macos") {
-            command.env("PATH", self.path(cage).map_err(refused)?);
+        let mut path = if cfg!(target_os = "macos") {
+            self.path(cage).map_err(refused)?
+        } else {
+            env::var_os("PATH").unwrap_or_default()
+        };
+        // A project's own comes first and hides nothing: an agent, or what it starts, may lie only in Shipru's.
+        if let Some((_, first)) = self.env.iter().rfind(|(name, _)| name == "PATH") {
+            path = env::join_paths(env::split_paths(first).chain(env::split_paths(&path))).map_err(refused)?;
         }
         command
             .current_dir(self.code)
@@ -127,6 +133,7 @@ impl Sandbox<'_> {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .envs(CERTIFICATES)
             .envs(self.env.iter().map(|(name, value)| (name, value)))
+            .env("PATH", path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
