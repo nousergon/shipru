@@ -1059,8 +1059,11 @@ fn writing(issue: &Issue, findings: Option<&str>) -> String {
             "\n# Fix this first\n\nThe folder holds the last draft. It was turned down for this:\n\n{findings}\n"
         );
     } else if !issue.wishes.is_empty() {
-        prompt.push_str(
-            "\nThe folder holds the last draft. Change what it still lacks of what people asked for since.\n",
+        let _ = writeln!(
+            prompt,
+            "\nThe folder holds the last draft. Change what it still lacks of what people asked for since. If that takes \
+             away a test that \"Acceptance\" names, say so in your answer with a line like this: {} name, and why.",
+            spec::UNCHANGED
         );
     }
     prompt
@@ -1086,13 +1089,13 @@ fn unfinished(repo: &Repo, issue: &Issue, default: &str, head: &str, answer: &st
         )));
     }
     for (file, name) in spec::tests(&issue.body) {
-        // Someone who names it may want another one instead.
-        if issue.wishes.iter().any(|wish| wish.contains(name)) {
-            continue;
-        }
-        if !repo.holds(head, file, name)? {
+        // What a person asked for since may be another test. Only the writer can tell, and has to.
+        let excused = || !issue.wishes.is_empty() && spec::left_alone(&[name], |_| false, answer).is_empty();
+        if !repo.holds(head, file, name)? && !excused() {
             return Ok(Some(format!(
-                "The issue's \"Acceptance\" names the test {name} in {file}, and there is none."
+                "The issue's \"Acceptance\" names the test {name} in {file}, and there is none. If a person asked for \
+                 something else since, say so in your answer with a line like this: {} {name}, and why.",
+                spec::UNCHANGED
             )));
         }
     }

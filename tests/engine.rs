@@ -961,7 +961,8 @@ fn a_merge_that_was_faster_than_its_end_is_never_recorded() {
 
 #[test]
 fn a_review_takes_back_what_a_person_asked_for() {
-    let setup = Setup::new();
+    let mut setup = Setup::new();
+    setup.settings.attempts = 3;
     let failure = Verdict::Fail {
         findings: vec![Finding {
             file: "a.rs".into(),

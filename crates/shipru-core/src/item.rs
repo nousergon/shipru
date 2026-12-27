@@ -340,13 +340,7 @@ impl Item {
                 Fault::Ours(_) => item.clone(),
                 Fault::Draft(_) if stage == Stage::Ready => return Err(illegal()),
                 Fault::Draft(what) => Self {
-                    failed_drafts: item.failed_drafts
-                        + u32::from(match what {
-                            Draft::Conflict => item.conflicted,
-                            // It was right until a person wanted something else.
-                            Draft::ChangesAsked => false,
-                            _ => true,
-                        }),
+                    failed_drafts: item.failed_drafts + u32::from(*what != Draft::Conflict || item.conflicted),
                     conflicted: item.conflicted || *what == Draft::Conflict,
                     writer: None,
                     head: None,
