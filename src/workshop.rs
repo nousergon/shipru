@@ -16,12 +16,12 @@ use std::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use sha2::{Digest, Sha256};
 use shipru_core::{Draft, Fault, ItemId, Ours, Role, Seconds, Verdict, Work, spec};
-use tracing::warn;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::{
@@ -30,7 +30,7 @@ use crate::{
     engine::{Change, Failure, Issue, Session, Trouble, Workshop},
     git::{Extra, Remote, Repo},
     pi, report,
-    sandbox::{Host, Net, Output, Sandbox},
+    sandbox::{Host, Net, Output, Sandbox, room_left},
 };
 
 /// GitHub runs a workflow as soon as it is pushed, so this review is all that stands before that.
@@ -122,6 +122,10 @@ pub struct Limits {
     pub write: Duration,
     pub review: Duration,
     pub check: Duration,
+    /// How many bytes of the disk have to be free before a step begins, and how many have to stay free while an agent
+    /// works. What an agent builds may take many times the room of the code.
+    pub free: u64,
+    pub kept_free: u64,
 }
 
 /// Where the code comes from.
@@ -189,7 +193,7 @@ impl<S: Source> Workshop for Shop<S> {
             let last = repo.last(&id.key())?;
             let base = repo.start(&id.key(), &default)?;
             let caught_up = findings.is_none() && last.is_some_and(|last| last != base);
-            let room = Room::new(&self.dir, id, "write")?;
+            let room = self.room(id, "write")?;
             self.fill(id, &repo, &base, &default, &room)?;
             // What the install command made is no part of the draft, unless the writer changes it.
             let installed = match self.project(id)?.install {
@@ -322,7 +326,7 @@ impl<S: Source> Workshop for Shop<S> {
             if issue.offered && repo.find(&format!("{head}^{{commit}}"))?.is_none() {
                 repo.fetch_pull(&self.source.remote(id.repo())?, id.number())?;
             }
-            let room = Room::new(&self.dir, id, "review")?;
+            let room = self.room(id, "review")?;
             repo.check_out(head, &room.code)?;
             let mut diff = repo.diff(&default, head)?;
             if diff.len() > SHOWN {
@@ -408,7 +412,7 @@ impl<S: Source> Workshop for Shop<S> {
         let places: Vec<String> = project.hold.iter().chain(lists).cloned().collect();
         let mut held = repo.touched(&default, head, &places)?;
         if let Some((program, args)) = project.hold_command.split_first() {
-            let room = Room::new(&self.dir, id, "hold")?;
+            let room = self.room(id, "hold")?;
             let sandbox = Sandbox {
                 code: repo.folder(),
                 may_write: false,
@@ -555,6 +559,10 @@ impl<S: Source> Shop<S> {
         repo.check_out(default, &room.code)?;
         let kept = self.downloads(id);
         fs::create_dir_all(&kept).map_err(no_room)?;
+        // Shows `drop_downloads` that it is in use.
+        fs::File::open(&kept)
+            .and_then(|kept| kept.set_modified(SystemTime::now()))
+            .map_err(no_room)?;
         let sandbox = Sandbox {
             code: &room.code,
             may_write: true,
@@ -583,19 +591,36 @@ impl<S: Source> Shop<S> {
         gone(&self.dir.join("rooms"))
     }
 
-    /// Deletes a project's downloads once they take more than this many bytes, or once it isn't in the settings any more.
-    /// Each new version of a package adds to them, and nothing takes the old ones out. Only for before the work begins,
-    /// because everything that runs reads them.
+    /// Keeps this many bytes of all projects' downloads, those used last, and deletes the others. A project gets its own
+    /// again when it needs them. Each new version of a package adds to them, and nothing takes the old ones out. Only for
+    /// before the work begins, because everything that runs reads them.
     pub fn drop_downloads(&self, above: u64) -> io::Result<()> {
+        let mut all = vec![];
         for owner in folders(&self.installed)? {
             for kept in folders(&owner)? {
-                let ours = |name: &String| self.installed.join(name) == kept;
-                if !self.projects.keys().any(ours) || size(&kept)? > above {
-                    gone(&kept)?;
-                }
+                all.push((fs::metadata(&kept)?.modified()?, kept));
             }
         }
+        all.sort_by(|a, b| b.cmp(a));
+        let mut sum = 0;
+        for (_, kept) in all {
+            let bytes = size(&kept)?;
+            let ours = |name: &String| self.installed.join(name) == kept;
+            let stays = self.projects.keys().any(ours) && sum + bytes <= above;
+            if stays {
+                sum += bytes;
+            } else {
+                gone(&kept)?;
+            }
+            info!(folder = %kept.display(), bytes, stays, "downloads");
+        }
         Ok(())
+    }
+
+    /// The folders for one step, unless the disk is too full to begin one.
+    fn room(&self, id: &ItemId, step: &str) -> Result<Room, Trouble> {
+        room_left(&self.dir, self.limits.free)?;
+        Room::new(&self.dir, id, step)
     }
 
     /// Where a project's downloads are kept. Only its install command may write there.
@@ -638,7 +663,7 @@ impl<S: Source> Shop<S> {
         default: &str,
         tests: &str,
     ) -> Result<(String, Result<(), String>), Failure> {
-        let room = Room::new(&self.dir, id, "check")?;
+        let room = self.room(id, "check")?;
         self.fill(id, repo, commit, default, &room)?;
         let project = self.project(id)?;
         // Outside the code, so that no draft can bring one along.
@@ -795,6 +820,7 @@ impl<S: Source> Shop<S> {
             start: self.limits.start,
             limit,
             budget,
+            free: (&self.dir, self.limits.kept_free),
             stop: &self.stop,
         };
         let began = Instant::now();

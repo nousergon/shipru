@@ -86,6 +86,11 @@ impl Alerts {
             ),
             Ours::Sandbox => (1, "fault_sandbox", "Run `shipru doctor`"),
             Ours::Git => (1, "fault_git", "Check the disk that Shipru uses"),
+            Ours::Disk => (
+                1,
+                "fault_disk",
+                "Make room on it, or lower `free_gb`. It goes on by itself once there is room",
+            ),
             // The next agent is asked, and a stop or a limit is by choice.
             Ours::NoVerdict | Ours::Interrupted | Ours::Spent => return,
         };

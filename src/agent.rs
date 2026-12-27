@@ -2,6 +2,7 @@
 //! code talks to every agent, so none is special here.
 
 use std::{
+    path::Path,
     process::Command,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -31,7 +32,7 @@ use tracing::warn;
 
 use crate::{
     engine::{Failure, Trouble},
-    sandbox::Sandbox,
+    sandbox::{Sandbox, room_left},
 };
 
 /// How to start an agent and what to ask of it.
@@ -46,6 +47,8 @@ pub struct Ask<'a> {
     /// What it may cost, in millionths of a US dollar. It ends when the agent says that it has used this much, so what
     /// it asked its model for since then comes on top. Only the model's own side could refuse that.
     pub budget: Option<u64>,
+    /// The disk that it writes to, and how many bytes have to stay free there.
+    pub free: (&'a Path, u64),
     pub stop: &'a AtomicBool,
 }
 
@@ -72,7 +75,7 @@ pub fn ask(sandbox: &Sandbox<'_>, ask: &Ask<'_>) -> (Heard, Result<(), Failure>)
     (heard, result)
 }
 
-/// Ends the session if it takes too long, has used its money or Shipru is stopping. Leaving here kills the agent.
+/// Ends the session if it takes too long, has used its money, fills the disk or Shipru is stopping. Leaving here kills the agent.
 async fn watch(sandbox: &Sandbox<'_>, ask: &Ask<'_>, heard: &Arc<Mutex<Heard>>) -> Result<(), Failure> {
     let stopping = async {
         while !ask.stop.load(Ordering::Relaxed) {
@@ -88,6 +91,14 @@ async fn watch(sandbox: &Sandbox<'_>, ask: &Ask<'_>, heard: &Arc<Mutex<Heard>>) 
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     };
+    let full = async {
+        loop {
+            if let Err(full) = room_left(ask.free.0, ask.free.1) {
+                return full;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    };
     tokio::select! {
         result = talk(sandbox, ask, heard) => result,
         () = tokio::time::sleep(ask.limit) => {
@@ -97,6 +108,7 @@ async fn watch(sandbox: &Sandbox<'_>, ask: &Ask<'_>, heard: &Arc<Mutex<Heard>>) 
             fault: Fault::Ours(Ours::Spent),
             detail: "the session was ended because the agent has used what it may spend in a day".into(),
         }),
+        full = full => Err(full.into()),
         () = stopping => Err(Failure {
             fault: Fault::Ours(Ours::Interrupted),
             detail: "Shipru was stopped during the session".into(),

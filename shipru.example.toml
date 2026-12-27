@@ -109,3 +109,6 @@ kinds = ["easy", "hard"]
 # one_check = true
 # A check that takes longer counts as failed.
 # check_minutes = 30
+# Begins no step while the disk has less free than this. An agent that builds the project may need a lot more than its code,
+# so its session ends at half of this.
+# free_gb = 2

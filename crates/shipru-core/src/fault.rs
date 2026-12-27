@@ -34,6 +34,8 @@ pub enum Ours {
     Sandbox,
     /// Our own copy of the code could not be read or changed.
     Git,
+    /// The disk is nearly full.
+    Disk,
     /// The project's check fails before anyone changed anything.
     BrokenBase,
     /// A review said "fail" without naming a file, a line and a defect.
@@ -53,6 +55,7 @@ impl Ours {
             Self::Spent => "it has used its money for the day",
             Self::Sandbox => "the sandbox can't start",
             Self::Git => "its copy of the code can't be used",
+            Self::Disk => "the disk is nearly full",
             Self::BrokenBase => "the check fails without any change",
             Self::NoVerdict => "the review gave no verdict",
             Self::Interrupted => "Shipru was stopped",

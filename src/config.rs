@@ -241,6 +241,7 @@ struct LimitSettings {
     write_minutes: u64,
     review_minutes: u64,
     check_minutes: u64,
+    free_gb: u32,
 }
 
 impl Default for LimitSettings {
@@ -252,6 +253,7 @@ impl Default for LimitSettings {
             write_minutes: 60,
             review_minutes: 30,
             check_minutes: 30,
+            free_gb: 2,
         }
     }
 }
@@ -528,6 +530,8 @@ impl Config {
                 write: minutes(self.limits.write_minutes),
                 review: minutes(self.limits.review_minutes),
                 check: minutes(self.limits.check_minutes),
+                free: u64::from(self.limits.free_gb) << 30,
+                kept_free: u64::from(self.limits.free_gb) << 29,
             },
             stop,
             sound: HashMap::new().into(),

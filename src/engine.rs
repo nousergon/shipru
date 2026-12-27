@@ -536,6 +536,8 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             }
             Err(Interrupted::Ledger(error)) => Err(error),
             Err(Interrupted::Failed(failure, agent)) => {
+                // No other agent has more room.
+                let agent = agent.filter(|_| failure.fault != Fault::Ours(Ours::Disk));
                 let ours = matches!(failure.fault, Fault::Ours(_));
                 if ours && failure.fault != Fault::Ours(Ours::NoVerdict) {
                     let who = agent.clone().unwrap_or_else(|| id.to_string());
