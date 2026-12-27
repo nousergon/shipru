@@ -97,9 +97,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.event_name == 'push'
         with:
-          # A second run of only the failed jobs keeps this one, and a second run of all replaces it.
-          name: shipru-release-candidate
-          overwrite: true
+          name: shipru-release-candidate-${{ github.run_attempt }}
           path: |
             candidate/*.whl
             candidate/shipru-wheel.json

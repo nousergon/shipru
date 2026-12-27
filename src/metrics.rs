@@ -12,7 +12,7 @@ use shipru_core::{Event, Fault, MergedBy, Ours, Role, Stage, StopReason, Tokens,
 use crate::ledger::Entry;
 
 /// Raised when a field goes or changes its meaning. A new field doesn't raise it.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
 #[derive(Debug, Serialize)]
 pub struct Metrics {
@@ -721,7 +721,7 @@ mod tests {
     }
 
     #[test]
-    fn an_issue_that_somebody_had_to_send_back_to_work_counts_as_unaided() {
+    fn help_with_an_issue_is_hidden_in_what_landed_unaided() {
         let labels = Vec::new;
         let admitted = Event::Admitted {
             label: "1".into(),
