@@ -1543,7 +1543,15 @@ fn an_urgent_issue_waits_behind_the_others_or_begun_work_is_left_lying() {
             )
             .unwrap();
         if number == 4 {
-            ledger.record(&id, &Event::Started { writer: "one".into() }).unwrap();
+            ledger
+                .record(
+                    &id,
+                    &Event::Started {
+                        writer: "one".into(),
+                        wishes: 0,
+                    },
+                )
+                .unwrap();
         }
         setup.world.state().issues.insert(id, issue.clone());
     }

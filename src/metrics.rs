@@ -7,7 +7,7 @@ use std::{
 };
 
 use serde::Serialize;
-use shipru_core::{Draft, Event, Fault, MergedBy, Ours, Role, Stage, StopReason, Tokens, Work};
+use shipru_core::{Event, Fault, MergedBy, Ours, Role, Stage, StopReason, Tokens, Work};
 
 use crate::ledger::Entry;
 
@@ -295,6 +295,7 @@ impl Round {
             _ => (self.trouble, self.tries) = (None, 0),
         }
         match &entry.event {
+            Event::Started { wishes, .. } => self.again |= *wishes > 0,
             Event::Committed {
                 head,
                 files,
@@ -320,7 +321,6 @@ impl Round {
             }
             Event::Worked(work) => self.sessions.push(work.clone()),
             Event::Failed { fault, .. } => {
-                self.again |= *fault == Fault::Draft(Draft::ChangesAsked);
                 self.faults.add(*fault);
                 self.failures.push(Failed {
                     stage: before,
@@ -606,7 +606,7 @@ fn models(rounds: &[Round]) -> Vec<Model> {
 
 #[cfg(test)]
 mod tests {
-    use shipru_core::{Agent, Cancelled, Item, ItemId, Seconds};
+    use shipru_core::{Agent, Cancelled, Draft, Item, ItemId, Seconds};
 
     use super::*;
 
@@ -659,7 +659,10 @@ mod tests {
             label: "1".into(),
             labels: vec![],
         };
-        let started = Event::Started { writer: "a".into() };
+        let started = Event::Started {
+            writer: "a".into(),
+            wishes: 0,
+        };
         let paid = work(Role::Writer, "a \"b\"\\c", Some(1_500_000));
         let all = entries("o/r#1", &[admitted, started, paid, work(Role::Writer, "x", None)]);
         let text = Metrics::of(&all, 0, 9000).prometheus();
@@ -683,7 +686,10 @@ mod tests {
             label: label.into(),
             labels: vec![],
         };
-        let started = Event::Started { writer: "a".into() };
+        let started = Event::Started {
+            writer: "a".into(),
+            wishes: 0,
+        };
         let first = [
             Event::Admitted {
                 label: "1".into(),
@@ -743,7 +749,10 @@ mod tests {
             commit: "m".into(),
             by: MergedBy::Shipru,
         };
-        let started = Event::Started { writer: "a".into() };
+        let started = Event::Started {
+            writer: "a".into(),
+            wishes: 0,
+        };
         let wrote = work(Role::Writer, "good", None);
         let a_draft = vec![started.clone(), wrote.clone(), committed("a"), withdrawn.clone()];
         // It may have left lines that no draft counts, and the next writer goes on from them.
@@ -772,27 +781,16 @@ mod tests {
             let total = Metrics::of(&entries("o/r#1", &events), 0, 9000).total;
             assert_eq!((total.landed, total.unaided), (1, unaided), "{first:?}");
         }
-        let asked = Event::Failed {
-            fault: Fault::Draft(Draft::ChangesAsked),
-            agent: None,
-            detail: "ada: call it b".into(),
+        let asked = Event::Started {
+            writer: "a".into(),
+            wishes: 1,
         };
         let approved = Event::Approved {
             head: "b".into(),
             by: "x".into(),
         };
         let passed = Event::CheckPassed { head: "b".into() };
-        let events = [
-            admitted,
-            started.clone(),
-            committed("a"),
-            asked,
-            started,
-            committed("b"),
-            passed,
-            approved,
-            merged("b"),
-        ];
+        let events = [admitted, asked, committed("b"), passed, approved, merged("b")];
         let total = Metrics::of(&entries("o/r#1", &events), 0, 9000).total;
         assert_eq!((total.landed, total.unaided), (1, 0));
     }
@@ -804,7 +802,10 @@ mod tests {
                 label: "1".into(),
                 labels: vec!["bug".into()],
             },
-            Event::Started { writer: "a".into() },
+            Event::Started {
+                writer: "a".into(),
+                wishes: 0,
+            },
         );
         let failed = |fault| Event::Failed {
             fault,

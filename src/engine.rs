@@ -866,6 +866,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             id,
             &Event::Started {
                 writer: writer.name.clone(),
+                wishes: issue.wishes.len(),
             },
         )?;
         let mut session = self

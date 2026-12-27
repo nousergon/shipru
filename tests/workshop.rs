@@ -340,14 +340,19 @@ fn a_file_or_test_that_is_written_another_way_counts_as_missing() {
 
 #[test]
 fn the_issue_overrules_what_a_person_asked_for_since() {
-    let hears = r#"grep -q "Where the two differ" "$HOME/prompt" && grep -q "ada: call it b" "$HOME/prompt" || exit 1"#;
-    let mut setup = Setup::new(&format!("{hears}; echo b > b.txt"), "Done");
+    let hears = r#"grep -q "Where the two differ" "$HOME/prompt" && grep -q "ada: not works, call it b" "$HOME/prompt" || exit 1"#;
+    let mut setup = Setup::new(&format!("{hears}; echo b >> b.txt"), "Done");
     let issue = Issue {
-        // The test it names is not the one that ada wants.
         body: "## Acceptance\n- `a.txt::works` passes".into(),
-        wishes: vec!["ada: call it b".into()],
+        wishes: vec!["ada: not works, call it b".into()],
         ..issue()
     };
+    let unasked = Issue {
+        body: "## Acceptance\n- `a.txt::stays` passes".into(),
+        ..issue.clone()
+    };
+    let session = setup.shop.write(&setup.id, &unasked, "fake", None, None);
+    assert!(session.result.is_err(), "nobody took that test back");
     let session = setup.shop.write(&setup.id, &issue, "fake", None, None);
     let head = session.result.unwrap().head;
     setup.act(&format!(r#"{hears}; SAY='{{\"verdict\":\"pass\"}}'"#));

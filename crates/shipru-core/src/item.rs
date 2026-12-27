@@ -248,7 +248,7 @@ impl Item {
         let same_head = |head: &String| item.head.as_ref() == Some(head);
 
         match (item.stage, event) {
-            (Stage::Ready | Stage::Drafting, Event::Started { writer }) => Ok(Self {
+            (Stage::Ready | Stage::Drafting, Event::Started { writer, .. }) => Ok(Self {
                 writer: Some(writer.clone()),
                 ..to(Stage::Drafting)
             }),
@@ -350,7 +350,8 @@ impl Item {
                     conflicted: item.conflicted || *what == Draft::Conflict,
                     writer: None,
                     head: None,
-                    findings: Some(detail.clone()),
+                    // The person may take it back, so each writer hears it from where it was said.
+                    findings: (*what != Draft::ChangesAsked).then(|| detail.clone()),
                     ..to(Stage::Ready)
                 },
                 Fault::Issue(_) => to(Stage::Stopped),
@@ -420,7 +421,10 @@ mod tests {
     }
 
     fn started() -> Event {
-        Event::Started { writer: "one".into() }
+        Event::Started {
+            writer: "one".into(),
+            wishes: 0,
+        }
     }
 
     fn failed(fault: Fault) -> Event {

@@ -1058,6 +1058,10 @@ fn writing(issue: &Issue, findings: Option<&str>) -> String {
             prompt,
             "\n# Fix this first\n\nThe folder holds the last draft. It was turned down for this:\n\n{findings}\n"
         );
+    } else if !issue.wishes.is_empty() {
+        prompt.push_str(
+            "\nThe folder holds the last draft. Change what it still lacks of what people asked for since.\n",
+        );
     }
     prompt
 }
@@ -1081,9 +1085,11 @@ fn unfinished(repo: &Repo, issue: &Issue, default: &str, head: &str, answer: &st
             left.join(", ")
         )));
     }
-    // What people asked for since may be another test.
-    let tests = issue.wishes.is_empty().then(|| spec::tests(&issue.body));
-    for (file, name) in tests.unwrap_or_default() {
+    for (file, name) in spec::tests(&issue.body) {
+        // Someone who names it may want another one instead.
+        if issue.wishes.iter().any(|wish| wish.contains(name)) {
+            continue;
+        }
         if !repo.holds(head, file, name)? {
             return Ok(Some(format!(
                 "The issue's \"Acceptance\" names the test {name} in {file}, and there is none."
