@@ -40,6 +40,11 @@ fn listed(body: &str) -> impl Iterator<Item = (&str, &str)> {
 
 /// The listed files that a draft left alone, although its writer's answer doesn't say why.
 pub fn left_alone<'a>(listed: &[&'a str], touched: impl Fn(&str) -> bool, answer: &str) -> Vec<&'a str> {
+    // A longer name begins with the same letters, as in `a.py.old` or `works_not`.
+    let goes_on = |rest: &str| {
+        let rest = rest.strip_prefix('.').unwrap_or(rest);
+        rest.starts_with(|c: char| c.is_alphanumeric() || "_-/".contains(c))
+    };
     let said = |file: &str| {
         // Models like to write lists and bold words.
         let plain = |line: &'_ str| {
@@ -51,7 +56,7 @@ pub fn left_alone<'a>(listed: &[&'a str], touched: impl Fn(&str) -> bool, answer
             .filter_map(|line| plain(line).strip_prefix(UNCHANGED).map(plain));
         lines.any(|line| {
             line.strip_prefix(file)
-                .is_some_and(|why| why.chars().any(char::is_alphabetic) && !why.starts_with(char::is_alphanumeric))
+                .is_some_and(|why| why.chars().any(char::is_alphabetic) && !goes_on(why))
         })
     };
     let left = listed.iter().filter(|file| !touched(file) && !said(file));
@@ -103,6 +108,11 @@ mod tests {
         assert_eq!(left("", "x\nUNCHANGED: `src/ab.py`, it does so already"), ["src/a.py"]);
         assert!(left("src/a.py", "- **UNCHANGED:** `src/ab.py`: done before").is_empty());
         assert_eq!(left("src/a.py", "UNCHANGED: src/ab.py"), ["src/ab.py"], "no reason");
+        assert!(left("src/a.py", "UNCHANGED: src/ab.py. It does so").is_empty());
+        for longer in ["src/ab.py.old", "src/ab.py_old", "src/ab.py-old", "src/ab.pyc"] {
+            let answer = format!("UNCHANGED: {longer}, it does so");
+            assert_eq!(left("src/a.py", &answer), ["src/ab.py"], "{longer}");
+        }
         assert!(files("Please").is_empty());
     }
 
