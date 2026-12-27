@@ -369,6 +369,15 @@ fn a_draft_blamed_for_a_test_that_can_not_pass_here() {
 }
 
 #[test]
+fn a_project_with_a_path_of_its_own_hides_the_agents() {
+    let mut setup = Setup::new("echo two >> kept.txt", "done");
+    setup.agent().command.insert(0, "sh".into());
+    let project = setup.shop.projects.get_mut("o/r").unwrap();
+    project.env.push(("PATH".into(), "{installed}/bin".into()));
+    setup.written();
+}
+
+#[test]
 fn an_agent_that_plants_a_git_hook_or_filter_for_us_to_run() {
     let mut setup = Setup::new("", "Done");
     let trap = path(&setup.dir, "sprung");
