@@ -1081,7 +1081,9 @@ fn unfinished(repo: &Repo, issue: &Issue, default: &str, head: &str, answer: &st
             left.join(", ")
         )));
     }
-    for (file, name) in spec::tests(&issue.body) {
+    // What people asked for since may be another test.
+    let tests = issue.wishes.is_empty().then(|| spec::tests(&issue.body));
+    for (file, name) in tests.unwrap_or_default() {
         if !repo.holds(head, file, name)? {
             return Ok(Some(format!(
                 "The issue's \"Acceptance\" names the test {name} in {file}, and there is none."

@@ -57,8 +57,9 @@ struct State {
     /// Agents whose plan is used up.
     resting: Vec<String>,
     blocked: Vec<Blocked>,
-    /// How many wishes of people each session heard.
-    wishes: Vec<usize>,
+    /// What people asked for, and how much of that each session heard.
+    wishes: Vec<String>,
+    heard: Vec<usize>,
     /// A person merges, before GitHub does what it was asked to.
     clicked: bool,
     /// GitHub merges while it is being asked not to.
@@ -252,7 +253,16 @@ impl Hub for &World {
         Ok(())
     }
     fn blocked(&self, _: &ItemId, _: &str) -> Result<Option<Blocked>, Trouble> {
-        Ok(self.call(|s| s.blocked.pop()))
+        Ok(self.call(|s| {
+            let blocked = s.blocked.pop();
+            if let Some(Blocked::Draft(Draft::ChangesAsked, wish)) = &blocked {
+                s.wishes.push(wish.clone());
+            }
+            blocked
+        }))
+    }
+    fn wishes(&self, _: &ItemId) -> Result<Vec<String>, Trouble> {
+        Ok(self.call(|s| s.wishes.clone()))
     }
     fn leaks(&self, _: &ItemId) -> Result<bool, Trouble> {
         Ok(self.call(|s| s.leaks))
@@ -301,7 +311,7 @@ impl Workshop for &World {
             std::thread::yield_now();
         }
         self.call(|s| {
-            s.wishes.push(issue.wishes.len());
+            s.heard.push(issue.wishes.len());
             s.asked.push(format!("{writer} writes, told {findings:?}"));
             if let Some(failure) = s.writes.pop() {
                 return Session {
@@ -327,7 +337,7 @@ impl Workshop for &World {
     }
     fn review(&self, _: &ItemId, issue: &Issue, head: &str, reviewer: &str, _: Option<u64>) -> Session<Verdict> {
         self.call(|s| {
-            s.wishes.push(issue.wishes.len());
+            s.heard.push(issue.wishes.len());
             s.asked.push(format!("{reviewer} reviews {head}"));
             s.offer = s.pushed.take().or(s.offer.take());
             Session {
@@ -962,7 +972,7 @@ fn a_review_takes_back_what_a_person_asked_for() {
     setup.world.state().reviews = vec![Ok(failure), Ok(Verdict::Pass)];
     setup.world.state().blocked = vec![Blocked::Draft(Draft::ChangesAsked, "no".into())];
     setup.drive();
-    assert_eq!(setup.world.state().wishes, [0, 0, 1, 1, 1, 1]);
+    assert_eq!(setup.world.state().heard, [0, 0, 1, 1, 1, 1]);
     assert_eq!(setup.item().stage, Stage::Landed);
 }
 

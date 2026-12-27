@@ -343,6 +343,8 @@ fn the_issue_overrules_what_a_person_asked_for_since() {
     let hears = r#"grep -q "Where the two differ" "$HOME/prompt" && grep -q "ada: call it b" "$HOME/prompt" || exit 1"#;
     let mut setup = Setup::new(&format!("{hears}; echo b > b.txt"), "Done");
     let issue = Issue {
+        // The test it names is not the one that ada wants.
+        body: "## Acceptance\n- `a.txt::works` passes".into(),
         wishes: vec!["ada: call it b".into()],
         ..issue()
     };

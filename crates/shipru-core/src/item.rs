@@ -171,8 +171,6 @@ pub struct Item {
     pub no_change: bool,
     /// Why the last draft failed. The next writer gets it.
     pub findings: Option<String>,
-    /// What people asked for on its pull request, oldest first. It stays for every later draft and review.
-    pub wishes: Vec<String>,
     /// Reviewers that gave no usable verdict on `head`.
     pub no_verdict: Vec<String>,
     /// Who reviewed `head`, or why nobody did. It passed, unless an offered one has `findings`.
@@ -219,7 +217,6 @@ impl Item {
             head: None,
             no_change: false,
             findings: None,
-            wishes: vec![],
             no_verdict: vec![],
             review: None,
             asked: false,
@@ -354,10 +351,6 @@ impl Item {
                     writer: None,
                     head: None,
                     findings: Some(detail.clone()),
-                    wishes: match what {
-                        Draft::ChangesAsked => [&item.wishes[..], std::slice::from_ref(detail)].concat(),
-                        _ => item.wishes.clone(),
-                    },
                     ..to(Stage::Ready)
                 },
                 Fault::Issue(_) => to(Stage::Stopped),
@@ -373,7 +366,6 @@ impl Item {
             {
                 Ok(Self {
                     pending: item.pending,
-                    wishes: item.wishes.clone(),
                     ..new(Stage::Ready, label)
                 })
             }
