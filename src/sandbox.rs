@@ -249,6 +249,20 @@ fn tells_sockets_apart() -> bool {
     true
 }
 
+/// Fails when the disk of this folder has fewer bytes left for us.
+pub(crate) fn room_left(folder: &Path, least: u64) -> Result<(), Trouble> {
+    let disk = rustix::fs::statvfs(folder).map_err(refused)?;
+    let left = disk.f_bavail.saturating_mul(disk.f_frsize);
+    if left < least {
+        let [left, least] = [left, least].map(|bytes| bytes >> 20);
+        return Err(Trouble {
+            what: Ours::Disk,
+            detail: format!("the disk has {left} MB left, and Shipru leaves {least} MB free"),
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn refused(error: impl std::fmt::Display) -> Trouble {
     Trouble {
         what: Ours::Sandbox,

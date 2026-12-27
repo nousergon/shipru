@@ -32,6 +32,7 @@ jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
 shipru-core = { path = "crates/shipru-core" }
 procage = { version = "0.15", features = ["tokio", "proxy"] }
 roxmltree = "0.21"
+rustix = { version = "1", features = ["fs"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

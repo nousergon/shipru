@@ -88,6 +88,8 @@ impl Setup {
                 write: minute,
                 review: minute,
                 check: minute,
+                free: 0,
+                kept_free: 0,
             },
             stop: Arc::new(AtomicBool::new(false)),
             sound: HashMap::new().into(),
@@ -215,6 +217,21 @@ fn what_nobody_needs_any_more_fills_the_disk() {
     assert_eq!(fs::read_dir(&setup.shop.dir).unwrap().count(), 0);
     assert!(kept.exists());
 
+    // Another project's, used after this one's. Together they are too much.
+    let (second, project) = (
+        setup.shop.installed.join("o/second"),
+        setup.shop.projects["o/r"].clone(),
+    );
+    setup.shop.projects.insert("o/second".into(), project);
+    fs::create_dir_all(&second).unwrap();
+    fs::write(second.join("package"), [1; 9000]).unwrap();
+    let used = std::time::SystemTime::now() + Duration::from_secs(60);
+    fs::File::open(&second).unwrap().set_modified(used).unwrap();
+    setup.shop.drop_downloads(20_000).unwrap();
+    assert!(second.exists() && !kept.exists());
+    fs::create_dir_all(kept.join("deep")).unwrap();
+    fs::write(kept.join("deep/package"), [1; 9000]).unwrap();
+
     let former = setup.shop.installed.join("o/former");
     fs::create_dir_all(&former).unwrap();
     setup.shop.drop_downloads(1 << 20).unwrap();
@@ -222,6 +239,28 @@ fn what_nobody_needs_any_more_fills_the_disk() {
 
     setup.shop.drop_downloads(9000).unwrap();
     assert!(!kept.exists());
+}
+
+#[test]
+fn a_step_fills_the_disk_that_others_need_too() {
+    let mut setup = Setup::new("sleep 50", "Done");
+    let write = |setup: &Setup| setup.shop.write(&setup.id, &issue(), "fake", None, None).result;
+    let began = Instant::now();
+    setup.shop.limits.kept_free = u64::MAX;
+    let ended = write(&setup).err().unwrap();
+    assert_eq!(ended.fault, Fault::Ours(Ours::Disk));
+    assert!(began.elapsed() < Duration::from_secs(40));
+    assert!(ended.detail.ends_with(" MB free"), "{}", ended.detail);
+    assert_eq!(fs::read_dir(setup.shop.dir.join("rooms/o/r")).unwrap().count(), 0);
+
+    // Both at once. Its time isn't what was short.
+    setup.shop.limits.write = Duration::ZERO;
+    assert_eq!(write(&setup).err().unwrap().fault, Fault::Ours(Ours::Disk));
+
+    setup.shop.limits.free = u64::MAX;
+    assert_eq!(write(&setup).err().unwrap().fault, Fault::Ours(Ours::Disk));
+    let checked = setup.shop.check(&setup.id, "main").unwrap_err();
+    assert_eq!(checked.fault, Fault::Ours(Ours::Disk));
 }
 
 #[test]
@@ -602,7 +641,7 @@ fn an_agent_that_never_ends() {
     setup.shop.limits.write = Duration::from_secs(1);
     let session = setup.write();
     assert!(session.work.is_some(), "its time was not recorded");
-    assert_eq!(fault(session).0, Fault::Ours(Ours::AgentStopped));
+    assert_eq!(fault(session).0, Fault::Ours(Ours::OutOfTime));
 
     // One that never even starts to talk doesn't get that long.
     setup.shop.limits.write = Duration::from_secs(60);

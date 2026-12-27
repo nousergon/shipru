@@ -32,8 +32,8 @@ use signal_hook::consts::{SIGINT, SIGTERM};
 use tracing::{error, info, info_span, warn};
 use uuid::Uuid;
 
-/// How many bytes of a project's downloads are kept.
-const DOWNLOADS: u64 = 2 << 30;
+/// How many bytes of all projects' downloads are kept.
+const DOWNLOADS: u64 = 3 << 30;
 
 /// Runs any coding agent on your GitHub issues.
 #[derive(Parser)]
