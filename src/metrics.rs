@@ -38,7 +38,7 @@ pub struct Round {
     /// What keeps it from going on, and how often in a row it did. It is our fault, not the item's.
     pub trouble: Option<Ours>,
     pub tries: u32,
-    /// It landed exactly as an agent wrote it, Shipru merged it, and no earlier round had stopped or left a draft.
+    /// It landed exactly as an agent wrote it, Shipru merged it, and nobody sent it back to work.
     pub unaided: bool,
     /// A person merged something other than a draft of ours.
     pub edited: bool,
@@ -58,7 +58,7 @@ pub struct Round {
     /// Every version of its drafts, the one that counts last.
     #[serde(skip)]
     versions: Vec<Version>,
-    /// Somebody sent it back to work after a round that stopped or left a draft.
+    /// Somebody sent it back to work: an earlier round had stopped, or an agent had begun in it.
     #[serde(skip)]
     again: bool,
 }
@@ -183,7 +183,7 @@ impl Metrics {
             if let Event::Admitted { labels, .. } | Event::Relabelled { labels, .. } = &entry.event {
                 let mut round = Round::new(entry, labels);
                 round.again = rounds.last().is_some_and(|last| {
-                    last.item == round.item && (last.again || last.why.is_some() || last.drafts > 0)
+                    last.item == round.item && (last.again || last.why.is_some() || !last.sessions.is_empty())
                 });
                 rounds.push(round);
             }
@@ -743,13 +743,17 @@ mod tests {
             by: MergedBy::Shipru,
         };
         let started = Event::Started { writer: "a".into() };
-        let a_draft = vec![started.clone(), committed("a"), withdrawn.clone()];
+        let wrote = work(Role::Writer, "good", None);
+        let a_draft = vec![started.clone(), wrote.clone(), committed("a"), withdrawn.clone()];
+        // It may have left lines that no draft counts, and the next writer goes on from them.
+        let no_draft = vec![started.clone(), wrote, withdrawn.clone()];
         for (first, second, unaided) in [
             (vec![stopped], "b", 0),
             (a_draft.clone(), "b", 0),
             // The next writer hands in the first draft again.
             (a_draft, "a", 0),
-            // Nothing had been written, so nobody helped: it only waited.
+            (no_draft, "b", 0),
+            // No agent had begun, so nobody helped: it only waited.
             (vec![withdrawn], "b", 1),
         ] {
             let rest = [
