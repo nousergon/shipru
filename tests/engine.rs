@@ -1574,6 +1574,37 @@ fn a_cheap_agent_writes_what_is_too_hard_for_it_or_a_used_up_plan_is_used_on() {
 }
 
 #[test]
+fn an_agent_that_can_not_start_in_one_repository_rests_for_all() {
+    let next = |what| {
+        let mut setup = Setup::new();
+        setup.settings.repos.push("acme/lib".into());
+        let other: ItemId = "acme/lib#1".parse().unwrap();
+        let issue = setup.world.state().issues[&id()].clone();
+        setup.world.state().issues.insert(other.clone(), issue);
+        setup.world.state().writes = vec![ours(what)];
+        let engine = setup.engine();
+        engine.admit().unwrap();
+        while setup.world.state().asked.is_empty() {
+            engine.step(&id()).unwrap();
+        }
+        for item in [id(), other] {
+            let before = setup.world.state().asked.len();
+            while setup.world.state().asked.len() == before {
+                engine.step(&item).unwrap();
+            }
+        }
+        let asked = setup.world.state().asked.clone();
+        asked
+            .iter()
+            .map(|one| one.split(' ').next().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(next(Ours::AgentStopped), ["one", "two", "one"]);
+    // A refused sign-in is refused everywhere.
+    assert_eq!(next(Ours::Credential), ["one", "two", "two"]);
+}
+
+#[test]
 fn an_issue_pays_for_a_conflict_that_someone_else_made() {
     let conflict = || Blocked::Draft(Draft::Conflict, "no longer merges".into());
     let setup = Setup::new();
