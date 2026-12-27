@@ -822,7 +822,7 @@ fn a_review_by_the_family_that_wrote_it_or_for_a_stranger() {
         let (edits, closed) = (edited(wrote), edited(closes));
         let setup = Setup::new(
             SignIn::Token("t".into()),
-            Box::new(move |what, _| {
+            Box::new(move |what, body| {
                 if what.contains("/permission") {
                     let may = if what.contains("/owner/") { "write" } else { "read" };
                     return (200, json!({ "permission": may }));
@@ -841,7 +841,11 @@ fn a_review_by_the_family_that_wrote_it_or_for_a_stranger() {
                         "timelineItems": { "nodes": [] },
                     }] },
                 });
-                let repository = json!({ "defaultBranchRef": { "name": "main" }, "offers": { "nodes": [pull], "pageInfo": { "hasNextPage": false, "endCursor": null } } });
+                // It is on the second page.
+                let first = body["variables"]["after"].is_null();
+                let pulls = if first { json!([]) } else { json!([pull]) };
+                let page = json!({ "nodes": pulls, "pageInfo": { "hasNextPage": first, "endCursor": "one" } });
+                let repository = json!({ "defaultBranchRef": { "name": "main" }, "offers": page });
                 (200, json!({ "data": { "repository": repository } }))
             }),
         );

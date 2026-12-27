@@ -545,7 +545,12 @@ impl Hub for &Github {
     fn busy(&self) -> Vec<String> {
         let mut places = self.places();
         let ready = json!([self.labels.ready]);
-        let review = json!([self.labels.review.as_ref().unwrap_or(&self.labels.ready)]);
+        let review = self.labels.review.as_ref().map_or_else(String::new, |label| {
+            format!(
+                "pullRequests(labels: {}, states: OPEN) {{ totalCount }}",
+                json!([label])
+            )
+        });
         let mut query = String::from("query {");
         for (at, place) in places
             .iter()
@@ -558,7 +563,7 @@ impl Hub for &Github {
                 query,
                 " p{at}: repository(owner: {owner}, name: {name}) {{
                     issues(labels: {ready}, states: OPEN) {{ totalCount }}
-                    pullRequests(labels: {review}, states: OPEN) {{ totalCount }}
+                    {review}
                 }}"
             );
         }
@@ -570,7 +575,10 @@ impl Hub for &Github {
             let mut at = 0..;
             places.retain(|_| {
                 let count = &counts[format!("p{}", at.next().unwrap_or_default())];
-                count["issues"]["totalCount"] != 0 || count["pullRequests"]["totalCount"] != 0
+                count["issues"]["totalCount"] != 0
+                    || count["pullRequests"]["totalCount"]
+                        .as_u64()
+                        .is_some_and(|open| open > 0)
             });
         }
         places
