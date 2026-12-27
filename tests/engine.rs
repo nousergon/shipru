@@ -1646,17 +1646,19 @@ fn an_agent_that_can_not_start_in_one_repository_rests_for_all() {
 }
 
 #[test]
-fn an_issue_pays_for_a_conflict_that_someone_else_made() {
-    let conflict = || Blocked::Draft(Draft::Conflict, "no longer merges".into());
-    let setup = Setup::new();
-    setup.world.state().blocked = vec![conflict()];
-    setup.drive();
-    assert_eq!(setup.item().failed_drafts, 0);
+fn an_issue_pays_for_what_someone_else_wanted_or_changed() {
+    for what in [Draft::Conflict, Draft::ChangesAsked] {
+        let blocked = || Blocked::Draft(what, "no".into());
+        let setup = Setup::new();
+        setup.world.state().blocked = vec![blocked()];
+        setup.drive();
+        assert_eq!(setup.item().failed_drafts, 0, "{what:?}");
 
-    let setup = Setup::new();
-    setup.world.state().blocked = vec![conflict(), conflict(), conflict()];
-    setup.drive();
-    assert_eq!(setup.item().stage, Stage::Stopped, "it is written for ever");
+        let setup = Setup::new();
+        setup.world.state().blocked = vec![blocked(), blocked(), blocked()];
+        setup.drive();
+        assert_eq!(setup.item().stage, Stage::Stopped, "{what:?}: it is written for ever");
+    }
 }
 
 #[test]
