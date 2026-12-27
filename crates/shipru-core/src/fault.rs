@@ -24,8 +24,10 @@ pub enum Ours {
     Credential,
     /// GitHub understood the request and said no.
     Refused,
-    /// The agent ended without finishing, or took too long.
+    /// The agent ended without finishing.
     AgentStopped,
+    /// The agent was still working at the end of its time.
+    OutOfTime,
     /// The model's provider wants money first, or the plan is used up. It goes on by itself once that changes.
     Unpaid,
     /// The agent has used what it may spend in a day. The operator set that, so nothing is wrong.
@@ -51,6 +53,7 @@ impl Ours {
             Self::Credential => "the sign-in is missing or was refused",
             Self::Refused => "GitHub refused a request",
             Self::AgentStopped => "the agent ends without finishing",
+            Self::OutOfTime => "the agent takes too long",
             Self::Unpaid => "its account is out of money, or its plan is used up",
             Self::Spent => "it has used its money for the day",
             Self::Sandbox => "the sandbox can't start",

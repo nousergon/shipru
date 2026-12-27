@@ -637,7 +637,7 @@ fn an_agent_that_never_ends() {
     setup.shop.limits.write = Duration::from_secs(1);
     let session = setup.write();
     assert!(session.work.is_some(), "its time was not recorded");
-    assert_eq!(fault(session).0, Fault::Ours(Ours::AgentStopped));
+    assert_eq!(fault(session).0, Fault::Ours(Ours::OutOfTime));
 
     // One that never even starts to talk doesn't get that long.
     setup.shop.limits.write = Duration::from_secs(60);

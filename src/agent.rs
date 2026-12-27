@@ -102,7 +102,10 @@ async fn watch(sandbox: &Sandbox<'_>, ask: &Ask<'_>, heard: &Arc<Mutex<Heard>>) 
     tokio::select! {
         result = talk(sandbox, ask, heard) => result,
         () = tokio::time::sleep(ask.limit) => {
-            Err(stopped(format!("the agent was still working after {} minutes", ask.limit.as_secs() / 60)))
+            Err(Failure {
+                fault: Fault::Ours(Ours::OutOfTime),
+                detail: format!("the agent was still working after {} minutes", ask.limit.as_secs() / 60),
+            })
         }
         () = spent => Err(Failure {
             fault: Fault::Ours(Ours::Spent),

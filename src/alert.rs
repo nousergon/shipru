@@ -67,7 +67,7 @@ impl Alerts {
     pub fn fault(&self, what: Ours, who: &str) {
         let (enough, kind, act) = match what {
             Ours::Unreachable => (3, "fault_unreachable", "Check the network and githubstatus.com"),
-            Ours::AgentStopped => (
+            Ours::AgentStopped | Ours::OutOfTime => (
                 3,
                 "fault_agent_stopped",
                 "Run `shipru doctor`, and see its last sessions in the ledger",

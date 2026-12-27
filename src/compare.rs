@@ -251,12 +251,11 @@ pub fn run<O: Source>(
                 continue;
             };
             let (work, result) = exam.sit(shop, &issue, name, budget);
-            let slow = |work: &Work| u64::from(work.took.0) >= shop.limits.write.as_secs();
             let fault = result.as_ref().err().map(|failure| failure.fault);
             let solved = match fault {
                 None => Some(true),
                 // Nothing of ours counts against a model, but it had the same time as the others.
-                Some(Fault::Ours(_)) if !work.as_ref().is_some_and(slow) => None,
+                Some(Fault::Ours(ours)) if ours != Ours::OutOfTime => None,
                 Some(_) => Some(false),
             };
             if solved.is_none() {
