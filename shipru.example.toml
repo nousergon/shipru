@@ -55,7 +55,8 @@ tests = ["tests"]
 # can then also reach every other server on this machine, such as a database, so don't where that matters.
 local_servers = false
 
-# Only if the check needs packages. Nothing else that runs for a project has a network.
+# Only if the check needs packages. Nothing else that runs for a project has a network, so an issue can use a new package
+# only after it is on the default branch.
 [repo.install]
 command = "npm ci"
 lists = ["package.json", "package-lock.json"]
