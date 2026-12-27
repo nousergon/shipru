@@ -383,6 +383,23 @@ fn id() -> ItemId {
     "acme/app#1".parse().unwrap()
 }
 
+/// What a person is told while this runs, however slow the machine is.
+fn heard(inbox: &tiny_http::Server, act: impl FnOnce()) -> Vec<String> {
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            let read = |mut request: tiny_http::Request| {
+                let text = std::io::read_to_string(request.as_reader()).unwrap();
+                request.respond(tiny_http::Response::empty(200)).unwrap();
+                text
+            };
+            inbox.incoming_requests().map(read).collect()
+        });
+        act();
+        inbox.unblock();
+        reader.join().unwrap()
+    })
+}
+
 fn ours(what: Ours) -> Failure {
     Failure {
         fault: Fault::Ours(what),
@@ -1362,7 +1379,7 @@ fn a_person_who_is_needed_hears_nothing_or_hears_it_all_the_time() {
     let told = std::thread::scope(|scope| {
         let reader = scope.spawn(|| {
             let mut told = vec![];
-            while let Ok(Some(mut request)) = inbox.recv_timeout(Duration::from_secs(1)) {
+            for mut request in inbox.incoming_requests() {
                 let alert: serde_json::Value = serde_json::from_reader(request.as_reader()).unwrap();
                 told.push(format!("{} {}", alert["kind"], alert["about"]).replace('"', ""));
                 // It refuses one alert, which then has to come again.
@@ -1379,6 +1396,7 @@ fn a_person_who_is_needed_hears_nothing_or_hears_it_all_the_time() {
             alerts.fault(Ours::AgentStopped, "one");
             alerts.stopped("o/r#1", StopReason::NoAgent);
         }
+        inbox.unblock();
         reader.join().unwrap()
     });
     assert_eq!(
@@ -1400,15 +1418,8 @@ fn a_shipru_that_finishes_too_little_says_nothing_or_calls_an_empty_queue_a_faul
     setup.settings.finished_a_day = Some(1);
     setup.settings.pause_file = setup.dir.path().join("paused");
     let told = |setup: &Setup, days: u32| {
-        std::thread::scope(|scope| {
-            let reader = scope.spawn(|| {
-                let request = inbox.recv_timeout(Duration::from_millis(300)).unwrap();
-                request.is_some_and(|request| request.respond(tiny_http::Response::empty(200)).is_ok())
-            });
-            let now = SystemTime::now() + Duration::from_secs(24 * 60 * 60) * days;
-            setup.engine().keeps_up(now).unwrap();
-            reader.join().unwrap()
-        })
+        let now = SystemTime::now() + Duration::from_secs(24 * 60 * 60) * days;
+        !heard(&inbox, || setup.engine().keeps_up(now).unwrap()).is_empty()
     };
     assert!(!told(&setup, 2), "the queue is empty");
     setup.engine().admit().unwrap();
@@ -1427,17 +1438,8 @@ fn a_change_that_github_never_merges_is_told_to_nobody() {
     engine.admit().unwrap();
     while engine.step(&id()).unwrap() == Next::Again {}
     let told = |hours: u32| {
-        std::thread::scope(|scope| {
-            let reader = scope.spawn(|| {
-                let mut request = inbox.recv_timeout(Duration::from_millis(300)).unwrap()?;
-                let text = std::io::read_to_string(request.as_reader()).unwrap();
-                request.respond(tiny_http::Response::empty(200)).unwrap();
-                Some(text)
-            });
-            let now = SystemTime::now() + Duration::from_secs(60 * 60) * hours;
-            engine.keeps_up(now).unwrap();
-            reader.join().unwrap()
-        })
+        let now = SystemTime::now() + Duration::from_secs(60 * 60) * hours;
+        heard(&inbox, || engine.keeps_up(now).unwrap()).pop()
     };
     assert_eq!(told(5), None);
     assert!(told(7).unwrap().contains(&id().to_string()));
