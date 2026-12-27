@@ -253,6 +253,10 @@ fn a_step_fills_the_disk_that_others_need_too() {
     assert!(ended.detail.ends_with(" MB free"), "{}", ended.detail);
     assert_eq!(fs::read_dir(setup.shop.dir.join("rooms/o/r")).unwrap().count(), 0);
 
+    // Both at once. Its time isn't what was short.
+    setup.shop.limits.write = Duration::ZERO;
+    assert_eq!(write(&setup).err().unwrap().fault, Fault::Ours(Ours::Disk));
+
     setup.shop.limits.free = u64::MAX;
     assert_eq!(write(&setup).err().unwrap().fault, Fault::Ours(Ours::Disk));
     let checked = setup.shop.check(&setup.id, "main").unwrap_err();

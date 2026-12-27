@@ -254,8 +254,7 @@ pub fn run<O: Source>(
             let fault = result.as_ref().err().map(|failure| failure.fault);
             let solved = match fault {
                 None => Some(true),
-                // Nothing of ours counts against a model, but all have the same time. One that had all of it has failed, also
-                // if something of ours went wrong in its last second.
+                // Nothing of ours counts against a model, but it had the same time as the others.
                 Some(Fault::Ours(ours)) if ours != Ours::OutOfTime => None,
                 Some(_) => Some(false),
             };
