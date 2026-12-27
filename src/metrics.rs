@@ -7,7 +7,7 @@ use std::{
 };
 
 use serde::Serialize;
-use shipru_core::{Event, Fault, MergedBy, Ours, Role, Stage, StopReason, Tokens, Work};
+use shipru_core::{Draft, Event, Fault, MergedBy, Ours, Role, Stage, StopReason, Tokens, Work};
 
 use crate::ledger::Entry;
 
@@ -320,6 +320,7 @@ impl Round {
             }
             Event::Worked(work) => self.sessions.push(work.clone()),
             Event::Failed { fault, .. } => {
+                self.again |= *fault == Fault::Draft(Draft::ChangesAsked);
                 self.faults.add(*fault);
                 self.failures.push(Failed {
                     stage: before,
@@ -605,7 +606,7 @@ fn models(rounds: &[Round]) -> Vec<Model> {
 
 #[cfg(test)]
 mod tests {
-    use shipru_core::{Agent, Cancelled, Draft, Item, ItemId, Seconds};
+    use shipru_core::{Agent, Cancelled, Item, ItemId, Seconds};
 
     use super::*;
 
@@ -771,6 +772,29 @@ mod tests {
             let total = Metrics::of(&entries("o/r#1", &events), 0, 9000).total;
             assert_eq!((total.landed, total.unaided), (1, unaided), "{first:?}");
         }
+        let asked = Event::Failed {
+            fault: Fault::Draft(Draft::ChangesAsked),
+            agent: None,
+            detail: "ada: call it b".into(),
+        };
+        let approved = Event::Approved {
+            head: "b".into(),
+            by: "x".into(),
+        };
+        let passed = Event::CheckPassed { head: "b".into() };
+        let events = [
+            admitted,
+            started.clone(),
+            committed("a"),
+            asked,
+            started,
+            committed("b"),
+            passed,
+            approved,
+            merged("b"),
+        ];
+        let total = Metrics::of(&entries("o/r#1", &events), 0, 9000).total;
+        assert_eq!((total.landed, total.unaided), (1, 0));
     }
 
     #[test]

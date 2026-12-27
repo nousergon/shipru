@@ -371,7 +371,7 @@ fn a_person_who_asks_for_changes_is_not_heard() {
         .unwrap()
     };
     let asked = "ada asked for changes. Not yet\n- `src/a.rs:3`: Close the file\n";
-    let heard = Blocked::Draft(Draft::ReviewFindings, asked.into());
+    let heard = Blocked::Draft(Draft::ChangesAsked, asked.into());
     assert_eq!(after("CHANGES_REQUESTED", "c9"), Some(heard));
     assert_eq!(after("CHANGES_REQUESTED", "c8"), None, "the last draft's");
     assert_eq!(after("APPROVED", "c9"), None);

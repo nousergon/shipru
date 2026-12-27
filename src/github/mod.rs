@@ -415,6 +415,7 @@ impl Github {
             blocked: node.dependencies.blocked_by > 0,
             problem,
             offered: false,
+            wishes: vec![],
         }
     }
 }
@@ -498,6 +499,7 @@ impl Github {
                 blocked: false,
                 problem,
                 offered: true,
+                wishes: vec![],
             };
             offers.push((
                 id,
@@ -765,7 +767,7 @@ impl Hub for &Github {
         let answer = self.http.graphql(&token, CHECKS, &json!({ "pull": pull.id }))?;
         let pull = &answer["node"];
         if let Some(asked) = changes_asked(pull, head) {
-            return Ok(Some(Blocked::Draft(Draft::ReviewFindings, asked)));
+            return Ok(Some(Blocked::Draft(Draft::ChangesAsked, asked)));
         }
         if pull["mergeable"] == "CONFLICTING" {
             let detail = "The code changed in the meantime, and the draft no longer merges with it.";

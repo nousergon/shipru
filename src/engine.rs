@@ -79,6 +79,8 @@ pub struct Issue {
     pub problem: Option<shipru_core::Issue>,
     /// It is a pull request that somebody else offers for review.
     pub offered: bool,
+    /// What people asked for on the pull request since, oldest first.
+    pub wishes: Vec<String>,
 }
 
 /// Somebody else's pull request that waits for a review.
@@ -616,7 +618,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         if item.offered.is_some() {
             return self.answer(id, item);
         }
-        let issue = self.hub.issue(id)?;
+        let issue = Issue {
+            wishes: item.wishes.clone(),
+            ..self.hub.issue(id)?
+        };
         let pull = self.hub.pull(id)?;
         if let Some(Pull {
             head,

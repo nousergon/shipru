@@ -147,6 +147,7 @@ fn issue() -> Issue {
         label: None,
         problem: None,
         offered: false,
+        wishes: vec![],
     }
 }
 
@@ -335,6 +336,21 @@ fn a_file_or_test_that_is_written_another_way_counts_as_missing() {
     let setup = Setup::new("echo \"Kind it's\" >> kept.txt", "Done");
     let session = setup.shop.write(&setup.id, &issue, "fake", None, None);
     assert!(session.result.is_ok(), "{:?}", session.result.err());
+}
+
+#[test]
+fn the_issue_overrules_what_a_person_asked_for_since() {
+    let hears = r#"grep -q "Where the two differ" "$HOME/prompt" && grep -q "ada: call it b" "$HOME/prompt" || exit 1"#;
+    let mut setup = Setup::new(&format!("{hears}; echo b > b.txt"), "Done");
+    let issue = Issue {
+        wishes: vec!["ada: call it b".into()],
+        ..issue()
+    };
+    let session = setup.shop.write(&setup.id, &issue, "fake", None, None);
+    let head = session.result.unwrap().head;
+    setup.act(&format!(r#"{hears}; SAY='{{\"verdict\":\"pass\"}}'"#));
+    let session = setup.shop.review(&setup.id, &issue, &head, "fake", None);
+    assert_eq!(session.result.unwrap(), Verdict::Pass);
 }
 
 #[test]
