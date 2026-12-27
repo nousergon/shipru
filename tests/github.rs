@@ -478,7 +478,7 @@ fn trouble_that_is_blamed_on_the_wrong_thing() {
         (422, json!({ "message": "Validation Failed" }), Ours::Refused),
         (
             200,
-            json!({ "errors": [{ "type": "RATE_LIMITED", "message": "wait" }] }),
+            json!({ "errors": [{ "type": "RATE_LIMIT", "message": "wait" }] }),
             Ours::Unreachable,
         ),
         (
@@ -505,6 +505,29 @@ fn trouble_that_is_blamed_on_the_wrong_thing() {
             "{status} {reply}"
         );
     }
+}
+
+#[test]
+fn quiet_repositories_that_use_up_what_github_answers_in_an_hour() {
+    let look = |answer: Value| {
+        let setup = Setup::new(SignIn::Token("t".into()), Box::new(move |_, _| (200, answer.clone())));
+        let busy = (&setup.github).busy();
+        assert_eq!(setup.requests("POST /graphql").len(), 1);
+        busy
+    };
+    let has = |issues: u32, pulls: u32| json!({ "issues": { "totalCount": issues }, "pullRequests": { "totalCount": pulls } });
+    assert_eq!(
+        look(json!({ "data": { "p0": has(0, 0), "p1": has(0, 1) } })),
+        ["o/other"]
+    );
+    assert_eq!(look(json!({ "data": { "p0": has(1, 0), "p1": has(0, 0) } })), ["o/r"]);
+    let unknown =
+        json!({ "errors": [{ "type": "NOT_FOUND", "path": ["p1"], "message": "no" }], "data": { "p0": has(0, 0) } });
+    assert_eq!(
+        look(unknown),
+        ["o/r", "o/other"],
+        "one that can't be seen would never be missed"
+    );
 }
 
 #[test]
@@ -818,7 +841,7 @@ fn a_review_by_the_family_that_wrote_it_or_for_a_stranger() {
                         "timelineItems": { "nodes": [] },
                     }] },
                 });
-                let repository = json!({ "defaultBranchRef": { "name": "main" }, "offers": { "nodes": [pull] } });
+                let repository = json!({ "defaultBranchRef": { "name": "main" }, "offers": { "nodes": [pull], "pageInfo": { "hasNextPage": false, "endCursor": null } } });
                 (200, json!({ "data": { "repository": repository } }))
             }),
         );

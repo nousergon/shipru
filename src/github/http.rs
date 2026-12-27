@@ -68,7 +68,7 @@ impl Http {
         });
         if let Some(error) = real {
             let what = match error["type"].as_str() {
-                Some("RATE_LIMITED") => Ours::Unreachable,
+                Some("RATE_LIMITED" | "RATE_LIMIT") => Ours::Unreachable,
                 _ => Ours::Refused,
             };
             return Err(trouble(what, format!("{} said: {}", self.who, error["message"])));
