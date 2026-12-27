@@ -27,7 +27,8 @@ pub fn files(url: &str, key_variable: Option<&str>, model: &str, price: Option<P
     }
     let key = key_variable.map_or("none".into(), |name| format!("${name}"));
     let provider = json!({ "baseUrl": url, "api": "openai-completions", "apiKey": key, "models": [entry] });
-    let settings = json!({ "defaultProvider": "router", "defaultModel": model });
+    // Six retries take two minutes, so a session outlives a restart of the router.
+    let settings = json!({ "defaultProvider": "router", "defaultModel": model, "retry": { "maxRetries": 6 } });
     [
         (
             ".pi/agent/models.json",
