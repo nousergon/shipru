@@ -59,12 +59,6 @@ fn a_setting_that_is_misspelled_or_can_not_work() {
             "linear.teams.ENG: o/r has no [[repo]]",
         ),
         (
-            "hold = [\"migrations\"]",
-            "hold = [\":!shipru.toml\"]",
-            "only add files",
-        ),
-        ("lists = [", "lists = [\":(exclude)shipru.toml\", ", "only add files"),
-        (
             "# only_hold_command = [\"package.json\"",
             "only_hold_command = [\"package.json\"",
             "needs a hold_command",
@@ -169,10 +163,8 @@ fn a_file_of_models_that_is_ignored_or_changes_something_else() {
     let (rest, models) = WHOLE.split_at(start);
     assert_eq!(open(rest, models).unwrap(), ["codex", "deepseek"]);
     let shop = shop_of(&Config::open(&main).unwrap(), |_| true).unwrap();
-    let hold = &shop.projects.values().next().unwrap().hold;
-    for path in ["models.toml", "**/models.toml"] {
-        assert!(hold.contains(&path.to_owned()), "only a person merges {path}: {hold:?}");
-    }
+    let held = &shop.projects.values().next().unwrap().always_held;
+    assert!(held.contains(&":(icase,glob)**/models.toml".into()), "{held:?}");
     // A table on one line stands at the top of its own file, not in the last table of the other.
     let one_line = toml::from_str::<toml::Table>(models).unwrap();
     let one_line: String = one_line

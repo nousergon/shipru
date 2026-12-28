@@ -28,7 +28,11 @@ use crate::{
 };
 
 /// Files that decide what may merge, so no agent's change to them merges by itself. The same goes for `.github`.
-const ALWAYS_HELD: [&str; 4] = ["CODEOWNERS", "docs/CODEOWNERS", "shipru.toml", "**/shipru.toml"];
+const ALWAYS_HELD: [&str; 3] = [
+    ":(icase,glob)CODEOWNERS",
+    ":(icase,glob)docs/CODEOWNERS",
+    ":(icase,glob)**/shipru.toml",
+];
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -352,12 +356,6 @@ impl Config {
                 return Err(wrong("workflows = true needs a review, and review_by is \"off\""));
             }
             let lists = repo.install.iter().flat_map(|install| &install.lists);
-            // Git reads a colon as the start of a rule, and one of them takes files out of what a person has to merge.
-            if let Some(rule) = repo.hold.iter().chain(lists.clone()).find(|file| file.starts_with(':')) {
-                return Err(wrong(format!(
-                    "hold and install.lists only add files, so {rule:?} can't stand there"
-                )));
-            }
             let known: Vec<_> = lists.map(String::as_str).chain([WORKFLOWS]).collect();
             if let Some(other) = repo
                 .only_hold_command
@@ -576,16 +574,12 @@ impl Config {
             });
             let project = Project {
                 check: repo.check.clone(),
-                hold: ALWAYS_HELD
+                always_held: ALWAYS_HELD
                     .iter()
                     .map(ToString::to_string)
-                    .chain(
-                        self.models_file
-                            .iter()
-                            .flat_map(|file| [file.clone(), format!("**/{file}")]),
-                    )
-                    .chain(repo.hold.clone())
+                    .chain(self.models_file.iter().map(|file| format!(":(icase,glob)**/{file}")))
                     .collect(),
+                hold: repo.hold.clone(),
                 hold_command: repo.hold_command.clone(),
                 only_hold_command: repo.only_hold_command.clone(),
                 workflows: repo.workflows,
