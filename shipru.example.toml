@@ -45,7 +45,8 @@ hold = ["migrations"]
 # the change is `$BASE...$HEAD`, and what it prints says why. `$REPO` is the repository's name.
 # hold_command = ["./hold.sh"]
 # Files that say what to install, in `lists` below, and `.github/workflows` always wait for a person. Those you name here
-# wait only if `hold_command` says so. It then stands alone between a draft and your secrets, or a harmful package.
+# wait only if `hold_command` says so. It decides what merges, and no more: GitHub runs a changed workflow with your
+# secrets before that, as soon as the review has passed. A harmful package has only the review and that program to pass.
 # only_hold_command = ["package.json", "package-lock.json"]
 # Where its tests are. `shipru compare` grades each model with the tests of a change that was made before.
 # A model passes only if every test ran that passes with the real change, so the check has to write a JUnit report to
