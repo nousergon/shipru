@@ -150,6 +150,7 @@ fn issue() -> Issue {
         problem: None,
         offered: false,
         wishes: vec![],
+        given_up: vec![],
     }
 }
 
@@ -346,6 +347,7 @@ fn the_issue_overrules_what_a_person_asked_for_since() {
     let issue = Issue {
         body: "## Acceptance\n- `a.txt::works` passes".into(),
         wishes: vec!["ada: call it b, as the workshop does".into()],
+        given_up: vec![],
         ..issue()
     };
     let reason = "UNCHANGED: works, ada wants b.txt";
@@ -567,6 +569,26 @@ fn a_writer_is_forgotten_whose_lines_the_next_draft_keeps() {
     );
     git(&repo, &["update-ref", draft, old.trim()]);
     assert_eq!(writers(&setup), ["fake", "other", "?"]);
+}
+
+#[test]
+fn a_change_that_begins_anew_keeps_the_last_draft_or_its_writer() {
+    let mut setup = Setup::new("echo mine > kept.txt; echo new > new.txt", "Done");
+    let given_up = setup.written().head;
+    setup.shop.start_again(&setup.id).unwrap();
+    assert!(setup.shop.writers(&setup.id).unwrap().is_empty());
+
+    let issue = Issue {
+        given_up: vec!["a:3: wrong".into()],
+        ..issue()
+    };
+    setup.act(r#"grep -q "a:3: wrong" "$HOME/prompt" && ! test -e new.txt && echo three >> kept.txt"#);
+    let change = setup.shop.write(&setup.id, &issue, "fake", None, None).result.unwrap();
+    assert_eq!((change.files, change.added, change.removed), (1, 1, 0));
+    assert_eq!(setup.shop.writers(&setup.id).unwrap(), ["fake"]);
+    // GitHub takes it without force, and the pull request stays the same.
+    assert_eq!(setup.show(&format!("{}^^:new.txt", change.head)), "new\n");
+    assert_ne!(given_up, change.head);
 }
 
 #[test]

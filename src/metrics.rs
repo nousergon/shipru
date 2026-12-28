@@ -45,6 +45,8 @@ pub struct Round {
     /// Two weeks after it landed: the lines it added, and those still there. `None` before that.
     pub aged: Option<Aged>,
     pub drafts: u32,
+    /// Reviews turned the first version down until it was begun anew.
+    pub redone: bool,
     /// The size of the last draft.
     pub files: u32,
     pub added: u32,
@@ -230,6 +232,7 @@ fn land_the_round_of(head: &str, rounds: &mut Vec<Round>) {
     (landed.ended, landed.why, landed.again) = (None, None, true);
     for round in later {
         landed.drafts += round.drafts;
+        landed.redone |= round.redone;
         landed.sessions.extend(round.sessions);
         for failed in round.failures {
             landed.faults.add(failed.fault);
@@ -257,6 +260,7 @@ impl Round {
             edited: false,
             aged: None,
             drafts: 0,
+            redone: false,
             files: 0,
             added: 0,
             removed: 0,
@@ -295,7 +299,10 @@ impl Round {
             _ => (self.trouble, self.tries) = (None, 0),
         }
         match &entry.event {
-            Event::Started { wishes, .. } => self.again |= *wishes > 0,
+            Event::Started { wishes, anew, .. } => {
+                self.again |= *wishes > 0;
+                self.redone |= *anew;
+            }
             Event::Committed {
                 head,
                 files,
@@ -662,6 +669,7 @@ mod tests {
         let started = Event::Started {
             writer: "a".into(),
             wishes: 0,
+            anew: false,
         };
         let paid = work(Role::Writer, "a \"b\"\\c", Some(1_500_000));
         let all = entries("o/r#1", &[admitted, started, paid, work(Role::Writer, "x", None)]);
@@ -689,6 +697,7 @@ mod tests {
         let started = Event::Started {
             writer: "a".into(),
             wishes: 0,
+            anew: false,
         };
         let first = [
             Event::Admitted {
@@ -752,6 +761,7 @@ mod tests {
         let started = Event::Started {
             writer: "a".into(),
             wishes: 0,
+            anew: false,
         };
         let wrote = work(Role::Writer, "good", None);
         let a_draft = vec![started.clone(), wrote.clone(), committed("a"), withdrawn.clone()];
@@ -784,6 +794,7 @@ mod tests {
         let asked = Event::Started {
             writer: "a".into(),
             wishes: 1,
+            anew: false,
         };
         let approved = Event::Approved {
             head: "b".into(),
@@ -805,6 +816,7 @@ mod tests {
             Event::Started {
                 writer: "a".into(),
                 wishes: 0,
+                anew: false,
             },
         );
         let failed = |fault| Event::Failed {

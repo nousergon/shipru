@@ -125,3 +125,8 @@ kinds = ["easy", "hard"]
 # Begins no step while the disk has less free than this. An agent that builds the project may need a lot more than its code,
 # so its session ends at half of this, and that counts as a failed draft.
 # free_gb = 2
+# An issue stops after this many failed drafts.
+# attempts = 3
+# So many reviews in a row may turn one version of a change down. Then it is not mended again: Shipru gives its own draft up
+# and begins once more from the default branch, with the findings, and a pull request of somebody else gets no further review.
+# review_rounds = 2

@@ -24,6 +24,9 @@ pub enum Event {
         /// How many requests of people on its pull request it gets with the issue.
         #[serde(default)]
         wishes: usize,
+        /// It begins from the default branch, because reviews turned the version before it down too often.
+        #[serde(default)]
+        anew: bool,
     },
     /// The writer's change was committed. With no files in it, the writer says that this commit needs no change.
     Committed {
@@ -102,6 +105,8 @@ pub enum Unreviewed {
 pub enum StopReason {
     /// The drafts used every attempt.
     OutOfAttempts,
+    /// Too many reviews in a row turned it down, and for Shipru's own work also the version that replaced it.
+    TurnedDown,
     /// No configured agent may take it.
     NoAgent,
     /// Every reviewer was asked and none gave a verdict.

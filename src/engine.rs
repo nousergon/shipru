@@ -81,6 +81,8 @@ pub struct Issue {
     pub offered: bool,
     /// What people who may change the repository asked for on its pull request, oldest first.
     pub wishes: Vec<String>,
+    /// What reviews found in an earlier version, which was given up.
+    pub given_up: Vec<String>,
 }
 
 /// Somebody else's pull request that waits for a review.
@@ -218,6 +220,8 @@ pub trait Workshop: Sync {
     fn held(&self, id: &ItemId, head: &str) -> Result<Vec<String>, Failure>;
     /// Every agent that wrote into the branch of this item. A new draft builds on the last one.
     fn writers(&self, id: &ItemId) -> Result<Vec<String>, Trouble>;
+    /// Lets the next draft begin from the default branch, with nothing of the last one.
+    fn start_again(&self, id: &ItemId) -> Result<(), Trouble>;
     /// Whether it changes workflow files. GitHub runs those with the repository's secrets as soon as they are pushed, so
     /// nothing may leave this machine before a review has passed it.
     fn changes_workflows(&self, id: &ItemId, head: &str) -> Result<bool, Failure>;
@@ -257,6 +261,8 @@ pub struct Settings {
     pub unreviewed_labels: Vec<String>,
     /// Failed drafts before the item stops.
     pub attempts: u32,
+    /// Reviews in a row that may turn one version down.
+    pub review_rounds: usize,
     /// Tells a person if fewer were finished in 24 hours while others waited all that time.
     pub finished_a_day: Option<u32>,
     /// While this file is there, no new issue is begun.
@@ -485,7 +491,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             let new = match self.item(&id)? {
                 None => label.is_some(),
                 Some(item) => {
-                    let pushed = offer.follow && item.head.as_ref() != Some(&offer.head);
+                    let pushed = offer.follow && !self.is_turned_down(&item) && item.head.as_ref() != Some(&offer.head);
                     !item.stage.unfinished() && label.is_some_and(|label| pushed || label != item.label)
                 }
             };
@@ -629,10 +635,15 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             return Ok(Next::Again);
         }
         if item.stage == Stage::Reviewing {
+            // Asked again about the same commit, another reviewer judges whether the findings are right.
+            if self.is_turned_down(item) && item.turned_down.iter().all(|one| one.head != head) {
+                return self.stop(id, item, StopReason::TurnedDown);
+            }
             return self.review(id, item, &offer.issue, head, false);
         }
         let mark = format!("review-{}-{head}", item.label);
         let (word, text) = match &item.findings {
+            Some(findings) if self.is_turned_down(item) => ("FAIL", format!("{findings}\n\n{ANEW}")),
             Some(findings) => ("FAIL", findings.clone()),
             None => ("PASS", self.reviewed(item, &[])),
         };
@@ -718,6 +729,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             issue.wishes = self.hub.wishes(id)?;
         }
 
+        issue.given_up.clone_from(&item.given_up);
         let head = item.head.as_deref().unwrap_or_default();
         match item.stage {
             Stage::Ready if issue.blocked => Ok(Next::Later),
@@ -864,8 +876,14 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         if item.failed_drafts >= self.settings.attempts {
             return self.stop(id, item, StopReason::OutOfAttempts);
         }
+        // A version that needs a third repair has the wrong design, and each repair adds to it.
+        let anew = self.is_turned_down(item);
+        if anew && !item.given_up.is_empty() {
+            self.workshop.start_again(id)?;
+            return self.stop(id, item, StopReason::TurnedDown);
+        }
         // A draft that nobody may review can't land, so it isn't written. It builds on what others wrote before it.
-        let wrote = self.workshop.writers(id)?;
+        let wrote = if anew { vec![] } else { self.workshop.writers(id)? };
         let before = self.barred(&wrote);
         let usable = |writer: &&Agent| {
             !writer.not_for.iter().any(|label| issue.labels.contains(label))
@@ -893,16 +911,24 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             return Ok(Next::Later);
         };
 
-        self.record(
+        if anew {
+            self.workshop.start_again(id)?;
+        }
+        let item = self.record(
             id,
             &Event::Started {
                 writer: writer.name.clone(),
                 wishes: issue.wishes.len(),
+                anew,
             },
         )?;
+        let issue = Issue {
+            given_up: item.given_up,
+            ..issue.clone()
+        };
         let mut session = self
             .workshop
-            .write(id, issue, &writer.name, item.findings.as_deref(), allowance.budget);
+            .write(id, &issue, &writer.name, item.findings.as_deref(), allowance.budget);
         // There was room when it began, and there is again now. Asked the same way, it would do the same for the same money.
         if let (Some(_), Err(failure)) = (&session.work, &mut session.result)
             && failure.fault == Fault::Ours(Ours::Disk)
@@ -952,12 +978,19 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         let Some(families) = families else {
             return self.stop(id, item, StopReason::NoAgent);
         };
+        // Whoever found the fault would find it again.
+        let judged = |agent: &Agent| {
+            let same = item.turned_down.iter().filter(|one| one.head == head);
+            same.filter_map(|one| one.by.as_ref()).any(|by| *by == agent.name)
+        };
         let mut left = self
             .reviewers(&families)
-            .filter(|agent| !item.no_verdict.contains(&agent.name))
+            .filter(|agent| !item.no_verdict.contains(&agent.name) && !judged(agent))
             .peekable();
         if left.peek().is_none() {
-            let why = if item.no_verdict.is_empty() {
+            let why = if item.turned_down.iter().any(|one| one.head == head) {
+                StopReason::TurnedDown
+            } else if item.no_verdict.is_empty() {
                 StopReason::NoAgent
             } else {
                 StopReason::NoVerdict
@@ -997,6 +1030,11 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 failed(Fault::Draft(Draft::ReviewFindings), list.collect::<Vec<_>>().join("\n"))
             }
         }
+    }
+
+    /// Whether this version has had all its reviews.
+    fn is_turned_down(&self, item: &Item) -> bool {
+        item.turned_down.len() >= self.settings.review_rounds
     }
 
     fn changes_workflows(&self, id: &ItemId, head: &str) -> Result<bool, Interrupted> {
@@ -1217,7 +1255,13 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             return Ok(Next::Again);
         }
         let mark = format!("stopped-{}", item.label);
-        let last = match &item.findings {
+        let findings = if why == StopReason::TurnedDown {
+            let all = item.turned_down.iter().map(|one| one.findings.as_str());
+            Some(all.collect::<Vec<_>>().join("\n"))
+        } else {
+            item.findings.clone()
+        };
+        let last = match findings {
             Some(_) if self.hub.leaks(id)? => {
                 "\n\nNot everyone who reads this may see the code, so the last problem is only in what `shipru log` shows."
                     .to_owned()
@@ -1225,7 +1269,11 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             Some(text) => format!("\n\nThe last problem:\n\n{text}"),
             None => String::new(),
         };
-        let text = explain(why, &last);
+        let text = if item.offered.is_some() && why == StopReason::TurnedDown {
+            format!("This version gets no further review.{last}\n\n{ANEW}")
+        } else {
+            explain(why, &last)
+        };
         self.once(
             id,
             Action::Comment,
@@ -1233,7 +1281,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             || self.hub.comment(id, &mark, &text).map(|()| true),
         )?;
         self.record(id, &Event::Stopped { why })?;
-        self.alerts.stopped(&id.to_string(), why);
+        // Its author is told on the pull request, and nobody else has to act.
+        if item.offered.is_none() || why != StopReason::TurnedDown {
+            self.alerts.stopped(&id.to_string(), why);
+        }
         Ok(Next::Finished)
     }
 
@@ -1336,9 +1387,19 @@ fn introduce(id: &ItemId) -> String {
     )
 }
 
+/// What the author of a pull request reads once its reviews are used up.
+const ANEW: &str = "Reviews turned this version down as often as they may, so another repair is not reviewed. Start again from \
+                    the issue, in a new pull request and with a simpler design in which these faults can't happen. If you \
+                    think that a finding is wrong, push nothing, remove the label and add it again: then a reviewer who has \
+                    not judged this commit does.";
+
 fn explain(why: StopReason, last: &str) -> String {
     let (what, next) = match why {
         StopReason::OutOfAttempts => ("every draft failed", "Make the issue clearer or smaller"),
+        StopReason::TurnedDown => (
+            "reviews turned down this change, and also the version that began anew",
+            "Think the issue through again or split it",
+        ),
         StopReason::NoAgent => (
             "no agent in the settings may write it and have it reviewed",
             "Change the settings",

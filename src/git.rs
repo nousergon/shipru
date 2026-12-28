@@ -125,7 +125,21 @@ impl Repo {
         };
         match self.catch_up(key, &last, default)? {
             Some(merged) => Ok(merged),
-            None => self.join(&format!("{default}^{{tree}}"), &last, default),
+            None => self.over(&last, default),
+        }
+    }
+
+    /// The default branch's code, as the newest commit of the issue's branch. What was there stays in its history, so nothing
+    /// is ever pushed by force.
+    fn over(&self, last: &str, default: &str) -> Result<String, Trouble> {
+        self.join(&format!("{default}^{{tree}}"), last, default)
+    }
+
+    /// Lets the next draft begin from the default branch.
+    pub fn start_again(&self, key: &str, default: &str) -> Result<(), Trouble> {
+        match self.last(key)? {
+            Some(last) => self.forget(key, &self.over(&last, default)?),
+            None => Ok(()),
         }
     }
 
@@ -136,12 +150,26 @@ impl Repo {
             return Ok(vec![]);
         };
         let range = format!("refs/shipru/default..{last}");
+        // Where the branch began again from the default branch, nothing of what came before is left.
+        let merges = self.git(["log", "--merges", "--format=%H %T %P", &range])?;
+        let mut since = "refs/shipru/default";
+        for merge in merges.lines() {
+            let [commit, tree, _, default] = merge.split(' ').collect::<Vec<_>>()[..] else {
+                continue;
+            };
+            if self.git(["rev-parse", &format!("{default}^{{tree}}")])? == tree {
+                since = commit;
+                break;
+            }
+        }
+        let since = format!("^{since}");
         let names = self.git([
             "log",
             "--reverse",
             "--no-merges",
             "--format=by %(trailers:key=Written-by,valueonly,separator=%x20)",
             &range,
+            &since,
         ])?;
         let mut writers: Vec<String> = Vec::new();
         for line in names.lines() {
