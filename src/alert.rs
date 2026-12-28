@@ -72,13 +72,21 @@ impl Alerts {
     /// One of our own faults. `who` is the agent or repository that it is about.
     pub fn fault(&self, what: Ours, who: &str) {
         let (enough, kind, act) = match what {
-            Ours::Unreachable => (3, "fault_unreachable", "Check the network and githubstatus.com"),
+            Ours::Unreachable => (
+                3,
+                "fault_unreachable",
+                "Check the network, and the status page of GitHub or of the model's provider",
+            ),
             Ours::AgentStopped | Ours::OutOfTime => (
                 3,
                 "fault_agent_stopped",
                 "Run `shipru doctor`, and see its last sessions in the ledger",
             ),
-            Ours::Credential => (1, "fault_credential", "Sign in again, or replace its key"),
+            Ours::Credential => (
+                1,
+                "fault_credential",
+                "Sign in again or replace its key, and run `shipru doctor` to check its setup",
+            ),
             Ours::Unpaid => (
                 1,
                 "fault_unpaid",

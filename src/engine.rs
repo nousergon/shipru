@@ -534,13 +534,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                     ..
                 },
                 _,
-            )) => {
-                let reason = StopReason::Issue(why);
-                if why == shipru_core::Issue::InvalidRequest {
-                    self.alerts.stopped(&id.to_string(), reason);
-                }
-                self.stop(id, &item, reason)
-            }
+            )) => self.stop(id, &item, StopReason::Issue(why)),
             result => result,
         };
         match result {

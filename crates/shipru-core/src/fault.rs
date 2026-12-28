@@ -32,8 +32,9 @@ pub enum Ours {
     Unpaid,
     /// The agent has used what it may spend in a day. The operator set that, so nothing is wrong.
     Spent,
-    /// The model reached its provider's limit. The reset, if known, is Unix milliseconds.
-    RateLimited(Option<u64>),
+    /// The model reached its provider's limit. The reset, if known, is Unix milliseconds. It is not recorded, so that the
+    /// ledger and the metrics have one word for it, as for every other fault.
+    RateLimited(#[serde(skip)] Option<u64>),
     /// The sandbox could not start.
     Sandbox,
     /// Our own copy of the code could not be read or changed.
@@ -136,5 +137,13 @@ mod tests {
             Issue::missing_from("## Why\nx\n### Acceptance criteria\r\n\r\n- it works"),
             None
         );
+    }
+
+    #[test]
+    fn a_limit_is_recorded_as_an_object_where_every_other_fault_is_a_word() {
+        let recorded = serde_json::to_value(Fault::Ours(Ours::RateLimited(Some(1)))).unwrap();
+        assert_eq!(recorded, serde_json::json!({ "whose": "ours", "what": "rate_limited" }));
+        let read: Fault = serde_json::from_value(recorded).unwrap();
+        assert_eq!(read, Fault::Ours(Ours::RateLimited(None)));
     }
 }

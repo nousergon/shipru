@@ -848,6 +848,34 @@ fn an_invalid_request_stops_before_another_agent_and_alerts_once() {
 }
 
 #[test]
+fn an_invalid_request_is_told_as_stopped_before_the_issue_says_so() {
+    let mut told = 0;
+    for calls in 0.. {
+        let inbox = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let mut setup = Setup::new();
+        setup.alerts = Some(format!("http://{}", inbox.server_addr()));
+        setup.world.state().writes = vec![Failure {
+            fault: Fault::Issue(shipru_core::Issue::InvalidRequest),
+            detail: String::new(),
+        }];
+        setup.world.state().fuse = Some((calls, true));
+        let mut crashed = false;
+        let alerts = heard(&inbox, || {
+            crashed = catch_unwind(AssertUnwindSafe(|| setup.drive())).is_err();
+        });
+        assert!(
+            alerts.is_empty() || setup.changes() == ["comment"],
+            "crash at call {calls}"
+        );
+        told += alerts.len();
+        if !crashed {
+            break;
+        }
+    }
+    assert_eq!(told, 1);
+}
+
+#[test]
 fn a_build_that_fills_the_disk_is_paid_for_again_and_again() {
     let setup = Setup::new();
     setup.world.state().writes = vec![ours(Ours::Disk); 9];
