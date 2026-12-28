@@ -426,6 +426,7 @@ impl Github {
             problem,
             offered: false,
             wishes: vec![],
+            given_up: vec![],
         }
     }
 }
@@ -521,6 +522,7 @@ impl Github {
                 problem,
                 offered: true,
                 wishes: vec![],
+                given_up: vec![],
             };
             offers.push((
                 id,

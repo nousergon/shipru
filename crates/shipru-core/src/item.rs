@@ -159,7 +159,7 @@ pub struct Item {
     pub label: String,
     /// Set for a pull request that somebody else offered for review: whose models wrote it.
     pub offered: Option<Vec<String>>,
-    /// Drafts that failed since the issue was last labelled.
+    /// Drafts of this version that failed since the issue was last labelled.
     pub failed_drafts: u32,
     /// What the draft was not at fault for: the code moved on, or a person wants it otherwise. The first of each costs no
     /// attempt.
@@ -172,6 +172,10 @@ pub struct Item {
     pub no_change: bool,
     /// Why the last draft failed. The next writer gets it.
     pub findings: Option<String>,
+    /// The reviews in a row that turned this version down.
+    pub turned_down: Vec<TurnedDown>,
+    /// What was wrong with the version before it, if this one began anew.
+    pub given_up: Vec<String>,
     /// Reviewers that gave no usable verdict on `head`.
     pub no_verdict: Vec<String>,
     /// Who reviewed `head`, or why nobody did. It passed, unless an offered one has `findings`.
@@ -184,6 +188,13 @@ pub struct Item {
     pub caught_up: u32,
     /// Something Shipru meant to do on GitHub and hasn't confirmed.
     pub pending: Option<Action>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnedDown {
+    pub head: String,
+    pub by: Option<String>,
+    pub findings: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,6 +213,15 @@ pub struct Illegal {
 }
 
 impl Item {
+    /// The reviews that turned a pull request down and whose findings its author got. One that ended after a push didn't.
+    fn heard(&self) -> Vec<TurnedDown> {
+        let mut all = self.turned_down.clone();
+        if self.findings.is_some() && self.stage != Stage::Reviewed {
+            all.pop();
+        }
+        all
+    }
+
     /// What an item becomes. `None` is an issue the ledger has never seen.
     pub fn after(before: Option<&Self>, event: &Event) -> Result<Self, Illegal> {
         let illegal = || Illegal {
@@ -218,6 +238,8 @@ impl Item {
             head: None,
             no_change: false,
             findings: None,
+            turned_down: vec![],
+            given_up: vec![],
             no_verdict: vec![],
             review: None,
             asked: false,
@@ -235,6 +257,7 @@ impl Item {
                     offered: Some(families.clone()),
                     head: Some(head.clone()),
                     pending: before.and_then(|item| item.pending),
+                    turned_down: before.map(Self::heard).unwrap_or_default(),
                     ..new(Stage::Reviewing, label)
                 }),
             };
@@ -247,8 +270,24 @@ impl Item {
         };
         let to = |stage| Self { stage, ..item.clone() };
         let same_head = |head: &String| item.head.as_ref() == Some(head);
+        let turned_down = |findings: &String, by: &Option<String>| {
+            let last = TurnedDown {
+                head: item.head.clone().unwrap_or_default(),
+                by: by.clone(),
+                findings: findings.clone(),
+            };
+            item.turned_down.iter().cloned().chain([last]).collect()
+        };
 
         match (item.stage, event) {
+            (Stage::Ready | Stage::Drafting, Event::Started { writer, anew: true, .. }) => Ok(Self {
+                writer: Some(writer.clone()),
+                findings: None,
+                failed_drafts: 0,
+                turned_down: vec![],
+                given_up: item.turned_down.iter().map(|one| one.findings.clone()).collect(),
+                ..to(Stage::Drafting)
+            }),
             (Stage::Ready | Stage::Drafting, Event::Started { writer, .. }) => Ok(Self {
                 writer: Some(writer.clone()),
                 ..to(Stage::Drafting)
@@ -274,6 +313,7 @@ impl Item {
             (Stage::Checking, Event::CheckPassed { head }) if same_head(head) => Ok(to(Stage::Reviewing)),
             (Stage::Reviewing, Event::Approved { head, by }) if same_head(head) => Ok(Self {
                 review: Some(Review::By(by.clone())),
+                turned_down: vec![],
                 ..to(Stage::Landing)
             }),
             (Stage::Reviewing, Event::ReviewSkipped { head, why }) if same_head(head) => Ok(Self {
@@ -319,6 +359,7 @@ impl Item {
                 },
             ) if item.offered.is_some() => Ok(Self {
                 findings: Some(detail.clone()),
+                turned_down: turned_down(detail, agent),
                 review: agent.clone().map(Review::By),
                 ..to(Stage::Landing)
             }),
@@ -347,6 +388,10 @@ impl Item {
                         excused: item.excused.iter().copied().chain(excused.then_some(*what)).collect(),
                         writer: None,
                         head: None,
+                        turned_down: match what {
+                            Draft::ReviewFindings => turned_down(detail, agent),
+                            _ => item.turned_down.clone(),
+                        },
                         // The person may take it back, so each writer hears it from where it was said.
                         findings: (*what != Draft::ChangesAsked).then(|| detail.clone()),
                         ..to(Stage::Ready)
@@ -422,6 +467,7 @@ mod tests {
         Event::Started {
             writer: "one".into(),
             wishes: 0,
+            anew: false,
         }
     }
 
@@ -487,6 +533,27 @@ mod tests {
             ],
         );
         assert!(after(&retried).is_err());
+    }
+
+    #[test]
+    fn a_finding_that_its_author_never_heard_counts_against_a_pull_request() {
+        let offered = |head: &str| Event::Offered {
+            label: "1".into(),
+            labels: vec![],
+            head: head.into(),
+            families: vec![],
+        };
+        let answered = Event::Answered { head: "a".into() };
+        let turned_down = || failed(Fault::Draft(Draft::ReviewFindings));
+        let events = [
+            offered("a"),
+            turned_down(),
+            answered,
+            offered("b"),
+            turned_down(),
+            offered("c"),
+        ];
+        assert_eq!(after(&events).unwrap().turned_down.len(), 1);
     }
 
     #[test]

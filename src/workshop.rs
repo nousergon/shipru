@@ -221,7 +221,11 @@ impl<S: Source> Workshop for Shop<S> {
             Err(failure) => return Session::failed(failure),
         };
 
-        let prompt = writing(issue, findings);
+        let drafted = match repo.change(&default, base.clone()) {
+            Ok(change) => change.files > 0,
+            Err(trouble) => return Session::failed(trouble.into()),
+        };
+        let prompt = writing(issue, findings, drafted);
         // A sign-in may be renewed meanwhile, and the old one may still work.
         let mut secrets = self.secrets(id, writer);
         let (work, answer) = self.ask(id, Role::Writer, writer, &room, prompt, budget);
@@ -408,6 +412,11 @@ impl<S: Source> Workshop for Shop<S> {
 
     fn kept(&self, id: &ItemId, commit: &str, then: u64) -> Result<(u32, u32), Trouble> {
         self.update(id)?.0.kept(commit, then)
+    }
+
+    fn start_again(&self, id: &ItemId) -> Result<bool, Trouble> {
+        let (repo, default) = self.update(id)?;
+        repo.start_again(&id.key(), &default)
     }
 
     fn writers(&self, id: &ItemId) -> Result<Vec<String>, Trouble> {
@@ -1047,10 +1056,19 @@ fn task(issue: &Issue) -> String {
             issue.wishes.join("\n")
         );
     }
+    if !issue.given_up.is_empty() {
+        let _ = write!(
+            task,
+            "\n# What was wrong with an earlier version\n\nReviews turned that version down again and again, so it was \
+             given up, and the change began anew from the code without it. Its faults may not come back. The way to that is \
+             a simpler design in which they can't happen, not a patch for each.\n\n{}\n",
+            issue.given_up.join("\n")
+        );
+    }
     task
 }
 
-fn writing(issue: &Issue, findings: Option<&str>) -> String {
+fn writing(issue: &Issue, findings: Option<&str>, drafted: bool) -> String {
     let mut prompt = format!(
         "Make the change this issue asks for, in the current folder. Change only what it needs, \
          in the style of the code around it. Don't commit, push or open anything: that is done for you. \
@@ -1073,7 +1091,7 @@ fn writing(issue: &Issue, findings: Option<&str>) -> String {
             prompt,
             "\n# Fix this first\n\nThe folder holds the last draft. It was turned down for this:\n\n{findings}\n"
         );
-    } else if !issue.wishes.is_empty() {
+    } else if drafted && !issue.wishes.is_empty() {
         let _ = writeln!(
             prompt,
             "\nThe folder holds the last draft. Change what it still lacks of what people asked for since. If that takes \

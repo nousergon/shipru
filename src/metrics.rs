@@ -45,6 +45,8 @@ pub struct Round {
     /// Two weeks after it landed: the lines it added, and those still there. `None` before that.
     pub aged: Option<Aged>,
     pub drafts: u32,
+    /// Reviews turned the first version down until it was begun anew.
+    pub redone: bool,
     /// The size of the last draft.
     pub files: u32,
     pub added: u32,
@@ -104,6 +106,8 @@ pub struct Total {
     pub taken: u32,
     pub landed: u32,
     pub unaided: u32,
+    /// Issues whose change was begun anew, because reviews had turned its first version down.
+    pub redone: u32,
     /// The code already did what the issue asks, and a reviewer agreed.
     pub already_done: u32,
     /// Other people's pull requests that got a review. They are in no other number here but the faults of ours and `used`.
@@ -230,6 +234,7 @@ fn land_the_round_of(head: &str, rounds: &mut Vec<Round>) {
     (landed.ended, landed.why, landed.again) = (None, None, true);
     for round in later {
         landed.drafts += round.drafts;
+        landed.redone |= round.redone;
         landed.sessions.extend(round.sessions);
         for failed in round.failures {
             landed.faults.add(failed.fault);
@@ -257,6 +262,7 @@ impl Round {
             edited: false,
             aged: None,
             drafts: 0,
+            redone: false,
             files: 0,
             added: 0,
             removed: 0,
@@ -295,7 +301,10 @@ impl Round {
             _ => (self.trouble, self.tries) = (None, 0),
         }
         match &entry.event {
-            Event::Started { wishes, .. } => self.again |= *wishes > 0,
+            Event::Started { wishes, anew, .. } => {
+                self.again |= *wishes > 0;
+                self.redone |= *anew;
+            }
             Event::Committed {
                 head,
                 files,
@@ -355,6 +364,7 @@ impl fmt::Display for Metrics {
             taken,
             landed,
             unaided,
+            redone,
             already_done,
             stopped,
             withdrawn,
@@ -363,7 +373,7 @@ impl fmt::Display for Metrics {
         } = self.total;
         writeln!(
             out,
-            "{taken} taken: {landed} landed ({unaided} unaided), {already_done} already done, {stopped} stopped, {withdrawn} withdrawn, {unfinished} unfinished"
+            "{taken} taken: {landed} landed ({unaided} unaided), {already_done} already done, {stopped} stopped, {withdrawn} withdrawn, {unfinished} unfinished. {redone} begun anew"
         )?;
         let Faults { ours, draft, issue } = self.total.faults;
         writeln!(out, "Failures: {ours} ours, {draft} the draft's, {issue} the issue's")?;
@@ -446,6 +456,8 @@ impl Metrics {
         );
         let help = "Issues that landed without anyone's help.";
         family("issues_unaided_total", "counter", help, one(total.unaided));
+        let help = "Issues begun anew, because reviews had turned the first version down.";
+        family("issues_redone_total", "counter", help, one(total.redone));
         family(
             "issues_open",
             "gauge",
@@ -546,6 +558,7 @@ fn total(rounds: &[Round]) -> Total {
         }
         total.taken += 1;
         total.unaided += u32::from(round.unaided);
+        total.redone += u32::from(round.redone);
         let landed = round.stage == Stage::Landed.name();
         *(match round.stage {
             _ if landed => &mut total.landed,
@@ -662,6 +675,7 @@ mod tests {
         let started = Event::Started {
             writer: "a".into(),
             wishes: 0,
+            anew: false,
         };
         let paid = work(Role::Writer, "a \"b\"\\c", Some(1_500_000));
         let all = entries("o/r#1", &[admitted, started, paid, work(Role::Writer, "x", None)]);
@@ -689,6 +703,7 @@ mod tests {
         let started = Event::Started {
             writer: "a".into(),
             wishes: 0,
+            anew: false,
         };
         let first = [
             Event::Admitted {
@@ -752,6 +767,7 @@ mod tests {
         let started = Event::Started {
             writer: "a".into(),
             wishes: 0,
+            anew: false,
         };
         let wrote = work(Role::Writer, "good", None);
         let a_draft = vec![started.clone(), wrote.clone(), committed("a"), withdrawn.clone()];
@@ -784,6 +800,7 @@ mod tests {
         let asked = Event::Started {
             writer: "a".into(),
             wishes: 1,
+            anew: true,
         };
         let approved = Event::Approved {
             head: "b".into(),
@@ -792,7 +809,7 @@ mod tests {
         let passed = Event::CheckPassed { head: "b".into() };
         let events = [admitted, asked, committed("b"), passed, approved, merged("b")];
         let total = Metrics::of(&entries("o/r#1", &events), 0, 9000).total;
-        assert_eq!((total.landed, total.unaided), (1, 0));
+        assert_eq!((total.landed, total.unaided, total.redone), (1, 0, 1));
     }
 
     #[test]
@@ -805,6 +822,7 @@ mod tests {
             Event::Started {
                 writer: "a".into(),
                 wishes: 0,
+                anew: false,
             },
         );
         let failed = |fault| Event::Failed {

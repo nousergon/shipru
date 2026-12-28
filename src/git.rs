@@ -24,6 +24,8 @@ use crate::engine::{Change, Trouble};
 
 /// How much history an agent gets to read.
 const HISTORY: &str = "50";
+/// Who wrote a commit that doesn't say it, such as a person's.
+const UNKNOWN: &str = "?";
 /// Git's own name for a folder with nothing in it.
 const EMPTY: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 /// Where GitHub's workflow files are.
@@ -125,29 +127,62 @@ impl Repo {
         };
         match self.catch_up(key, &last, default)? {
             Some(merged) => Ok(merged),
-            None => self.join(&format!("{default}^{{tree}}"), &last, default),
+            None => self.over(&last, default),
         }
     }
 
+    /// The default branch's code, as the newest commit of the issue's branch. What was there stays in its history, so nothing
+    /// is ever pushed by force.
+    fn over(&self, last: &str, default: &str) -> Result<String, Trouble> {
+        self.join(&format!("{default}^{{tree}}"), last, default)
+    }
+
+    /// Lets the next draft begin from the default branch. `false` if a person wrote into the issue's branch: their work is
+    /// never dropped.
+    pub fn start_again(&self, key: &str, default: &str) -> Result<bool, Trouble> {
+        let Some(last) = self.last(key)? else {
+            return Ok(true);
+        };
+        if self.writers(key)?.iter().any(|writer| writer == UNKNOWN) {
+            return Ok(false);
+        }
+        self.forget(key, &self.over(&last, default)?)?;
+        Ok(true)
+    }
+
     /// Who wrote what an issue's branch holds, as each commit says in its message. The next draft builds on all of it.
-    /// One that doesn't say it, such as one of a release before 0.1, gives "?".
+    /// One that doesn't say it, such as one of a release before 0.1, gives `UNKNOWN`.
     pub fn writers(&self, key: &str) -> Result<Vec<String>, Trouble> {
         let Some(last) = self.last(key)? else {
             return Ok(vec![]);
         };
         let range = format!("refs/shipru/default..{last}");
+        // Where the branch began again from the default branch, nothing of what came before is left.
+        let merges = self.git(["log", "--merges", "--format=%H %T %P", &range])?;
+        let mut since = "refs/shipru/default";
+        for merge in merges.lines() {
+            let [commit, tree, _, default] = merge.split(' ').collect::<Vec<_>>()[..] else {
+                continue;
+            };
+            if self.git(["rev-parse", &format!("{default}^{{tree}}")])? == tree {
+                since = commit;
+                break;
+            }
+        }
+        let since = format!("^{since}");
         let names = self.git([
             "log",
             "--reverse",
             "--no-merges",
             "--format=by %(trailers:key=Written-by,valueonly,separator=%x20)",
             &range,
+            &since,
         ])?;
         let mut writers: Vec<String> = Vec::new();
         for line in names.lines() {
             let name = Some(line.trim_start_matches("by").trim())
                 .filter(|name| !name.is_empty())
-                .unwrap_or("?");
+                .unwrap_or(UNKNOWN);
             if !writers.iter().any(|known| known == name) {
                 writers.push(name.to_owned());
             }
