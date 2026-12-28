@@ -352,6 +352,12 @@ impl Config {
                 return Err(wrong("workflows = true needs a review, and review_by is \"off\""));
             }
             let lists = repo.install.iter().flat_map(|install| &install.lists);
+            // Git reads a colon as the start of a rule, and one of them takes files out of what a person has to merge.
+            if let Some(rule) = repo.hold.iter().chain(lists.clone()).find(|file| file.starts_with(':')) {
+                return Err(wrong(format!(
+                    "hold and install.lists only add files, so {rule:?} can't stand there"
+                )));
+            }
             let known: Vec<_> = lists.map(String::as_str).chain([WORKFLOWS]).collect();
             if let Some(other) = repo
                 .only_hold_command

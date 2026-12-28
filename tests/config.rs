@@ -59,6 +59,12 @@ fn a_setting_that_is_misspelled_or_can_not_work() {
             "linear.teams.ENG: o/r has no [[repo]]",
         ),
         (
+            "hold = [\"migrations\"]",
+            "hold = [\":!shipru.toml\"]",
+            "only add files",
+        ),
+        ("lists = [", "lists = [\":(exclude)shipru.toml\", ", "only add files"),
+        (
             "# only_hold_command = [\"package.json\"",
             "only_hold_command = [\"package.json\"",
             "needs a hold_command",
