@@ -172,6 +172,8 @@ fn a_file_of_models_that_is_ignored_or_changes_something_else() {
         .map(|(name, value)| format!("{name} = {value}\n"))
         .collect();
     assert_eq!(open(rest, &one_line).unwrap(), ["codex", "deepseek"]);
+    let others = format!("{models}\n[x-usage-line]\npercent = 98\n");
+    assert_eq!(open(rest, &others).unwrap(), ["codex", "deepseek"]);
     for (rest, models, says) in [
         (WHOLE, models, "stands in both files"),
         (rest, "level = \"land\"", "models.toml: level belongs"),
