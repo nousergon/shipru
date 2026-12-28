@@ -91,6 +91,8 @@ pub struct Project {
     pub env: Vec<(String, String)>,
     /// Folders, files and patterns that only a person may merge a change to.
     pub hold: Vec<String>,
+    /// The same, whatever the settings say. Git looks for them alone, so no pattern in `hold` takes one out again.
+    pub always_held: Vec<String>,
     /// A program that looks at a change, and holds it for a person by failing. What it prints says why.
     pub hold_command: Vec<String>,
     /// Which of `Install::lists`, and whether `WORKFLOWS`, wait for a person only if that program says so.
@@ -423,8 +425,11 @@ impl<S: Source> Workshop for Shop<S> {
         let left = |place: &str| project.only_hold_command.iter().any(|named| named == place);
         let lists = project.install.iter().flat_map(|install| &install.lists);
         let lists = lists.filter(|list| !left(list));
-        let places: Vec<String> = project.hold.iter().chain(lists).cloned().collect();
-        let mut held = repo.touched(&default, head, &places)?;
+        // `hold` may leave files out, and git then needs others to leave them out of.
+        let places = project.always_held.iter().chain(&project.hold).chain(lists);
+        let places: Vec<String> = places.cloned().collect();
+        let mut held = repo.touched(&default, head, &project.always_held)?;
+        held.extend(repo.touched(&default, head, &places)?);
         let but = left(WORKFLOWS).then(|| format!(":(exclude){WORKFLOWS}"));
         let github: Vec<String> = [".github".into()].into_iter().chain(but).collect();
         held.extend(repo.touched(&default, head, &github)?);

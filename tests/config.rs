@@ -14,6 +14,10 @@ fn shop(text: &str) -> Result<Shop<()>, Error> {
 }
 
 fn shop_with(text: &str, has: impl Fn(&str) -> bool) -> Result<Shop<()>, Error> {
+    shop_of(&Config::read(text)?, has)
+}
+
+fn shop_of(config: &Config, has: impl Fn(&str) -> bool) -> Result<Shop<()>, Error> {
     let bin = TempDir::new().unwrap();
     for program in ["codex-acp", "pi", "pi-acp"] {
         std::fs::write(bin.path().join(program), "").unwrap();
@@ -23,7 +27,6 @@ fn shop_with(text: &str, has: impl Fn(&str) -> bool) -> Result<Shop<()>, Error> 
         _ if !has(name) => None,
         _ => Some(format!("the {name}")),
     };
-    let config = Config::read(text)?;
     config.shop(&config.with_a_role(), (), Arc::default(), variable)
 }
 
@@ -144,4 +147,50 @@ fn an_update_that_starts_an_empty_record_because_it_looks_in_another_folder() {
     let example = include_str!("../shipru.example.toml").replace("folder = ", "# ");
     let refused = Config::read(&example).unwrap_err().to_string();
     assert!(refused.contains("missing field `folder`"), "{refused}");
+}
+
+#[test]
+fn a_file_of_models_that_is_ignored_or_changes_something_else() {
+    let folder = TempDir::new().unwrap();
+    let start = WHOLE.find("# Only for agents with a `model`").unwrap();
+    let main = folder.path().join("shipru.toml");
+    let open = |rest: &str, models: &str| {
+        std::fs::write(&main, format!("models_file = \"models.toml\"\n{rest}")).unwrap();
+        std::fs::write(folder.path().join("models.toml"), models).unwrap();
+        let config = Config::open(&main).map_err(|error| error.to_string());
+        config.map(|config| config.with_a_role())
+    };
+    let (rest, models) = WHOLE.split_at(start);
+    assert_eq!(open(rest, models).unwrap(), ["codex", "deepseek"]);
+    let shop = shop_of(&Config::open(&main).unwrap(), |_| true).unwrap();
+    let held = &shop.projects.values().next().unwrap().always_held;
+    assert!(held.contains(&":(icase,glob)**/models.toml".into()), "{held:?}");
+    // A table on one line stands at the top of its own file, not in the last table of the other.
+    let one_line = toml::from_str::<toml::Table>(models).unwrap();
+    let one_line: String = one_line
+        .iter()
+        .map(|(name, value)| format!("{name} = {value}\n"))
+        .collect();
+    assert_eq!(open(rest, &one_line).unwrap(), ["codex", "deepseek"]);
+    for (rest, models, says) in [
+        (WHOLE, models, "stands in both files"),
+        (rest, "level = \"land\"", "models.toml: level belongs"),
+        (rest, "[agents]", "missing field `roles`"),
+    ] {
+        let error = open(rest, models).expect_err(says);
+        assert!(error.contains(says), "{error}");
+    }
+    let named = |name: &str| WHOLE.replacen("folder =", &format!("models_file = {name:?}\nfolder ="), 1);
+    let refused = Config::read(&named("models.toml")).err().unwrap().to_string();
+    assert!(refused.contains("names a second file"), "{refused}");
+    std::os::unix::fs::symlink("models.toml", folder.path().join("link.toml")).unwrap();
+    for name in [":!shipru.toml", "../models.toml", "*.toml", "link.toml", ""] {
+        std::fs::write(&main, named(name)).unwrap();
+        let refused = Config::open(&main).err().unwrap().to_string();
+        assert!(refused.contains("no link"), "{name}: {refused}");
+    }
+    std::fs::write(&main, format!("models_file = \"models.toml\"\n{rest}")).unwrap();
+    std::fs::remove_file(folder.path().join("models.toml")).unwrap();
+    let error = Config::open(&main).err().unwrap().to_string();
+    assert!(error.contains("models.toml can't be read"), "{error}");
 }

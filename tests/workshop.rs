@@ -66,6 +66,7 @@ impl Setup {
             check: "echo checking; grep -q . kept.txt".into(),
             env: vec![],
             hold: vec!["*.lock".into()],
+            always_held: vec![],
             hold_command: vec![],
             only_hold_command: vec![],
             workflows: false,
@@ -873,6 +874,19 @@ fn a_change_to_the_rules_that_merges_by_itself() {
     setup.act("rm -r .github a; echo x > new.txt");
     let head = setup.written().head;
     assert!(setup.shop.held(&setup.id, &head).unwrap().is_empty());
+
+    // No setting takes out what is always held, nor does another way to write its name.
+    setup.act("rm new.txt; mkdir sub; echo x > Models.toml; echo x > sub/models.toml; echo x > other.txt");
+    let head = setup.written().head;
+    let project = setup.shop.projects.get_mut("o/r").unwrap();
+    project.always_held = vec![":(icase,glob)**/models.toml".into()];
+    project.hold = vec![":(exclude,icase)*models.toml".into()];
+    let held = setup.shop.held(&setup.id, &head).unwrap();
+    assert_eq!(held, ["Models.toml", "sub/models.toml"]);
+    let project = setup.shop.projects.get_mut("o/r").unwrap();
+    (project.always_held, project.hold) = (vec![], vec![]);
+    setup.act("rm -r Models.toml sub other.txt; echo x > new.txt");
+    let head = setup.written().head;
 
     // A program may hold more, and one that doesn't work holds everything.
     let mut command = |command: &[&str]| {

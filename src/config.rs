@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex, atomic::AtomicBool},
     time::Duration,
@@ -78,6 +78,9 @@ pub struct Config {
     /// Where Shipru keeps its ledger and its copies of the code.
     /// Has to be said, because a new version that looked in another place would start with an empty record.
     pub folder: PathBuf,
+    /// A file with `router`, `agents` and `roles`, so that one short file says which models work, and in which order.
+    /// It stands beside this one, and in a repository only a person may merge a change to it.
+    models_file: Option<String>,
     /// The variable with a web address to tell when a person is needed. It can be a Slack webhook.
     alerts_env: Option<String>,
     /// Tells a person if fewer issues than this were finished in 24 hours while others waited all that time.
@@ -276,9 +279,57 @@ impl AgentSettings {
     }
 }
 
+/// What `models_file` may hold.
+const MODELS: [&str; 3] = ["router", "agents", "roles"];
+
 impl Config {
+    /// The settings in this file, and in the one that it names.
+    pub fn open(path: &Path) -> Result<Self, Error> {
+        let read = |path: &Path| {
+            fs::read_to_string(path)
+                .map_err(|error| wrong(format!("the settings {} can't be read: {error}", path.display())))
+        };
+        let text = read(path)?;
+        let mut settings: toml::Table = toml::from_str(&text)?;
+        let Some(file) = settings
+            .get("models_file")
+            .and_then(toml::Value::as_str)
+            .map(str::to_owned)
+        else {
+            return Self::read(&text);
+        };
+        // The name becomes a pattern for git, and what it names is what a person has to merge.
+        let plain = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+        let beside = path.with_file_name(&file);
+        if !file.starts_with(|c: char| c.is_ascii_alphanumeric()) || !file.chars().all(plain) || beside.is_symlink() {
+            return Err(wrong(format!(
+                "models_file = {file:?} has to be the plain name of a file beside the settings, and no link"
+            )));
+        }
+        let models: toml::Table = toml::from_str(&read(&beside)?).map_err(|error| wrong(format!("{file}: {error}")))?;
+        for (name, value) in models {
+            if !MODELS.contains(&name.as_str()) {
+                return Err(wrong(format!("{file}: {name} belongs in the other file")));
+            }
+            if settings.insert(name.clone(), value).is_some() {
+                return Err(wrong(format!("{name} stands in both files")));
+            }
+        }
+        settings.try_into::<Self>()?.checked()
+    }
+
     pub fn read(text: &str) -> Result<Self, Error> {
         let config: Self = toml::from_str(text)?;
+        if config.models_file.is_some() {
+            return Err(wrong(
+                "models_file names a second file, so these settings have to come from a file too",
+            ));
+        }
+        config.checked()
+    }
+
+    fn checked(self) -> Result<Self, Error> {
+        let config = self;
         for name in config.roles.write.iter().chain(&config.roles.review) {
             config.agent(name)?;
         }
@@ -519,11 +570,12 @@ impl Config {
             });
             let project = Project {
                 check: repo.check.clone(),
-                hold: ALWAYS_HELD
+                always_held: ALWAYS_HELD
                     .iter()
                     .map(ToString::to_string)
-                    .chain(repo.hold.clone())
+                    .chain(self.models_file.iter().map(|file| format!(":(icase,glob)**/{file}")))
                     .collect(),
+                hold: repo.hold.clone(),
                 hold_command: repo.hold_command.clone(),
                 only_hold_command: repo.only_hold_command.clone(),
                 workflows: repo.workflows,
