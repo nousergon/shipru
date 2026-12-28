@@ -137,9 +137,7 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
     if let Command::Init { router, models } = &cli.command {
         return init(&cli.config, router.as_deref(), models);
     }
-    let text = fs::read_to_string(&cli.config)
-        .map_err(|error| format!("the settings {} can't be read: {error}", cli.config.display()))?;
-    let config = Config::read(&text)?;
+    let config = Config::open(&cli.config)?;
     let ledger = config.folder.join("ledger.db");
     match &cli.command {
         Command::Try { issue, code } => attempt(&config, issue, code)?,

@@ -4,13 +4,13 @@
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex, atomic::AtomicBool},
     time::Duration,
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, de::IgnoredAny};
 use shipru_core::ItemId;
 use thiserror::Error;
 
@@ -78,6 +78,9 @@ pub struct Config {
     /// Where Shipru keeps its ledger and its copies of the code.
     /// Has to be said, because a new version that looked in another place would start with an empty record.
     pub folder: PathBuf,
+    /// A file with `router`, `agents` and `roles`, so that one short file says which models work, and in which order.
+    /// It stands beside this one, and in a repository only a person may merge a change to it.
+    models_file: Option<String>,
     /// The variable with a web address to tell when a person is needed. It can be a Slack webhook.
     alerts_env: Option<String>,
     /// Tells a person if fewer issues than this were finished in 24 hours while others waited all that time.
@@ -276,7 +279,35 @@ impl AgentSettings {
     }
 }
 
+/// What `models_file` may hold.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Models {
+    #[serde(default, rename = "router")]
+    _router: IgnoredAny,
+    #[serde(rename = "agents")]
+    _agents: IgnoredAny,
+    #[serde(rename = "roles")]
+    _roles: IgnoredAny,
+}
+
 impl Config {
+    /// The settings in this file, and in the one that it names.
+    pub fn open(path: &Path) -> Result<Self, Error> {
+        let read = |path: &Path| {
+            fs::read_to_string(path)
+                .map_err(|error| wrong(format!("the settings {} can't be read: {error}", path.display())))
+        };
+        let mut text = read(path)?;
+        let settings = toml::from_str::<toml::Table>(&text)?;
+        if let Some(file) = settings.get("models_file").and_then(toml::Value::as_str) {
+            let models = read(&path.with_file_name(file))?;
+            toml::from_str::<Models>(&models).map_err(|error| wrong(format!("{file}: {error}")))?;
+            text = format!("{text}\n{models}");
+        }
+        Self::read(&text)
+    }
+
     pub fn read(text: &str) -> Result<Self, Error> {
         let config: Self = toml::from_str(text)?;
         for name in config.roles.write.iter().chain(&config.roles.review) {
@@ -522,6 +553,7 @@ impl Config {
                 hold: ALWAYS_HELD
                     .iter()
                     .map(ToString::to_string)
+                    .chain(self.models_file.iter().map(|file| format!("**/{file}")))
                     .chain(repo.hold.clone())
                     .collect(),
                 hold_command: repo.hold_command.clone(),

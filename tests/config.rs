@@ -145,3 +145,30 @@ fn an_update_that_starts_an_empty_record_because_it_looks_in_another_folder() {
     let refused = Config::read(&example).unwrap_err().to_string();
     assert!(refused.contains("missing field `folder`"), "{refused}");
 }
+
+#[test]
+fn a_file_of_models_that_is_ignored_or_changes_something_else() {
+    let folder = TempDir::new().unwrap();
+    let start = WHOLE.find("# Only for agents with a `model`").unwrap();
+    let main = folder.path().join("shipru.toml");
+    let open = |rest: &str, models: &str| {
+        std::fs::write(&main, format!("models_file = \"models.toml\"\n{rest}")).unwrap();
+        std::fs::write(folder.path().join("models.toml"), models).unwrap();
+        let config = Config::open(&main).map_err(|error| error.to_string());
+        config.map(|config| config.with_a_role())
+    };
+    let (rest, models) = WHOLE.split_at(start);
+    assert_eq!(open(rest, models).unwrap(), ["codex", "deepseek"]);
+    for (rest, models, says) in [
+        (WHOLE, models, "duplicate key"),
+        (rest, "level = \"land\"", "models.toml: "),
+        (rest, "[agents]\n[limits]\n[roles]", "unknown field `limits`"),
+        (rest, "[agents]", "missing field `roles`"),
+    ] {
+        let error = open(rest, models).expect_err(says);
+        assert!(error.contains(says), "{error}");
+    }
+    std::fs::remove_file(folder.path().join("models.toml")).unwrap();
+    let error = Config::open(&main).err().unwrap().to_string();
+    assert!(error.contains("models.toml can't be read"), "{error}");
+}
