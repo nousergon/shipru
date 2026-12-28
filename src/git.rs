@@ -331,6 +331,7 @@ impl Repo {
             files: 0,
             added: 0,
             removed: 0,
+            answers: String::new(),
         };
         for line in stat.lines() {
             // Binary files have "-" in place of the numbers.

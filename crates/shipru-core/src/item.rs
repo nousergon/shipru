@@ -170,6 +170,8 @@ pub struct Item {
     pub head: Option<String>,
     /// The writer says that `head` already does what the issue asks, so there is nothing to merge.
     pub no_change: bool,
+    /// What the writer of `head` says about it.
+    pub answers: String,
     /// Why the last draft failed. The next writer gets it.
     pub findings: Option<String>,
     /// The reviews in a row that turned this version down.
@@ -237,6 +239,7 @@ impl Item {
             writer: None,
             head: None,
             no_change: false,
+            answers: String::new(),
             findings: None,
             turned_down: vec![],
             given_up: vec![],
@@ -292,7 +295,13 @@ impl Item {
                 writer: Some(writer.clone()),
                 ..to(Stage::Drafting)
             }),
-            (Stage::Drafting, Event::Committed { head, files, .. }) => Ok(Self {
+            (
+                Stage::Drafting,
+                Event::Committed {
+                    head, files, answers, ..
+                },
+            ) => Ok(Self {
+                answers: answers.clone(),
                 head: Some(head.clone()),
                 no_change: *files == 0,
                 no_verdict: vec![],
@@ -460,6 +469,7 @@ mod tests {
             files: 1,
             added: 1,
             removed: 0,
+            answers: String::new(),
         }
     }
 

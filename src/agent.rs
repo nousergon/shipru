@@ -35,6 +35,8 @@ use crate::{
     sandbox::{Sandbox, room_left},
 };
 
+/// How long each answer to a further question may take. The work is done by then, and is not lost if none comes.
+const FURTHER: Duration = Duration::from_secs(5 * 60);
 /// The protocol's own code for it.
 const QUOTA_EXCEEDED: i32 = -32003;
 
@@ -44,6 +46,8 @@ pub struct Ask<'a> {
     /// The agent's own name for how freely it may act, if it has one.
     pub mode: Option<&'a str>,
     pub prompt: String,
+    /// What to ask in the same session once the work is done, by its last message and the answers so far. `None` ends it.
+    pub further: &'a (dyn Fn(&str, &[String]) -> Option<String> + Sync),
     pub limit: Duration,
     /// How long it may take to answer at all.
     pub start: Duration,
@@ -60,8 +64,10 @@ pub struct Ask<'a> {
 pub struct Heard {
     /// The agent's own name and version.
     pub program: Option<String>,
-    /// Its last message.
+    /// The last message of its work.
     pub text: String,
+    /// What it said to each further question.
+    pub answers: Vec<String>,
     pub tokens: Option<Tokens>,
     /// In millionths of a US dollar.
     pub cost: Option<u64>,
@@ -182,11 +188,31 @@ async fn talk(sandbox: &Sandbox<'_>, ask: &Ask<'_>, heard: &Arc<Mutex<Heard>>) -
                     agent.send_request(mode).block_task().await?;
                 }
                 // Agents report tokens in a field the protocol has not settled yet, so this one is read as plain JSON.
-                let prompt = PromptRequest::new(session, vec![ContentBlock::from(ask.prompt.clone())]);
-                agent
-                    .send_request(UntypedMessage::new("session/prompt", prompt)?)
-                    .block_task()
-                    .await
+                let turn = async |prompt: String| {
+                    let prompt = PromptRequest::new(session.clone(), vec![ContentBlock::from(prompt)]);
+                    let sent = agent.send_request(UntypedMessage::new("session/prompt", prompt)?);
+                    let turn = serde_json::from_value::<Turn>(sent.block_task().await?);
+                    turn.map_err(|_| Error::new(ErrorCode::INTERNAL_ERROR, "it ended without saying how"))
+                };
+                let mut turns = vec![turn(ask.prompt.clone()).await?];
+                let text = std::mem::take(&mut lock(heard).text);
+                let mut answers = vec![];
+                while turns.iter().all(|turn| turn.stop_reason == StopReason::EndTurn)
+                    && let Some(question) = (ask.further)(&text, &answers)
+                {
+                    let Ok(Ok(answer)) = tokio::time::timeout(FURTHER, turn(question)).await else {
+                        warn!(
+                            agent = lock(heard).program,
+                            "the agent gave no answer to a further question"
+                        );
+                        break;
+                    };
+                    turns.push(answer);
+                    answers.push(std::mem::take(&mut lock(heard).text));
+                }
+                let mut heard = lock(heard);
+                (heard.text, heard.answers) = (text, answers);
+                Ok(turns)
             },
         );
 
@@ -201,11 +227,11 @@ async fn talk(sandbox: &Sandbox<'_>, ask: &Ask<'_>, heard: &Arc<Mutex<Heard>>) -
         }
         std::future::pending::<()>().await;
     };
-    let answer = tokio::select! {
-        answer = session => answer,
+    let turns = tokio::select! {
+        turns = session => turns,
         () = listen => return Err(stopped("the agent could not be reached".into())),
     };
-    let answer = answer.map_err(|error| {
+    let turns = turns.map_err(|error| {
         let what = match error.code {
             ErrorCode::AUTH_REQUIRED => Ours::Credential,
             // A plan whose hours or week are used up starts again by itself.
@@ -234,10 +260,15 @@ async fn talk(sandbox: &Sandbox<'_>, ask: &Ask<'_>, heard: &Arc<Mutex<Heard>>) -
         }
     })?;
 
-    let turn: Turn =
-        serde_json::from_value(answer).map_err(|_| stopped("the agent ended without saying how".into()))?;
-    lock(heard).tokens = turn.usage.map(Usage::tokens);
-    match turn.stop_reason {
+    let used = turns.iter().filter_map(|turn| turn.usage.as_ref()).map(Usage::tokens);
+    lock(heard).tokens = used.reduce(|all, turn| Tokens {
+        input: all.input + turn.input,
+        output: all.output + turn.output,
+        cached: all.cached + turn.cached,
+    });
+    // How the work ended. The questions after it change nothing about that.
+    let ended = turns.first().map_or(StopReason::EndTurn, |turn| turn.stop_reason);
+    match ended {
         StopReason::EndTurn => Ok(()),
         reason => {
             let why = match reason {
@@ -292,7 +323,7 @@ struct Usage {
 
 impl Usage {
     /// Agents differ on whether input includes what came from the cache. The total always does.
-    fn tokens(self) -> Tokens {
+    fn tokens(&self) -> Tokens {
         Tokens {
             input: self.total_tokens.saturating_sub(self.output_tokens),
             output: self.output_tokens,

@@ -427,6 +427,7 @@ impl Github {
             offered: false,
             wishes: vec![],
             given_up: vec![],
+            answers: String::new(),
         }
     }
 }
@@ -523,6 +524,7 @@ impl Github {
                 offered: true,
                 wishes: vec![],
                 given_up: vec![],
+                answers: String::new(),
             };
             offers.push((
                 id,

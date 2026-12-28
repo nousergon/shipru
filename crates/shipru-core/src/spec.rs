@@ -38,6 +38,29 @@ fn listed(body: &str) -> impl Iterator<Item = (&str, &str)> {
         })
 }
 
+/// The rules, each a list entry that begins with a bold number such as `1a`, to which an answer has no line like `1a: why`.
+/// The writer is told that form when it is asked.
+pub fn unanswered<'a>(rules: &'a str, answer: &str) -> Vec<&'a str> {
+    let number = |line: &'a str| {
+        let word = line.trim_start().strip_prefix("- **")?.split([' ', '*', ':']).next()?;
+        let word = word.trim_end_matches(|c: char| !c.is_alphanumeric());
+        word.starts_with(|c: char| c.is_ascii_digit()).then_some(word)
+    };
+    let said = |number: &str| {
+        answer.lines().any(|line| {
+            let line = line.trim_start_matches(|c: char| c.is_whitespace() || "-*`\"".contains(c));
+            let after = line.strip_prefix(number).unwrap_or_default();
+            let words = after.trim_start_matches(['*', '`', '"']).strip_prefix(':');
+            words.is_some_and(|words| words.chars().any(char::is_alphanumeric))
+        })
+    };
+    rules
+        .lines()
+        .filter_map(number)
+        .filter(|number| !said(number))
+        .collect()
+}
+
 /// The listed files that a draft left alone, although its writer's answer doesn't say why.
 pub fn left_alone<'a>(listed: &[&'a str], touched: impl Fn(&str) -> bool, answer: &str) -> Vec<&'a str> {
     let ends = |c: char| "`,:;.".contains(c);
