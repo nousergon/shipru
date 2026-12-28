@@ -829,7 +829,7 @@ fn a_review_by_the_family_that_wrote_it_or_for_a_stranger() {
                 }
                 let pull = json!({
                     "number": 9, "title": "Mend it", "body": "As asked", "headRefName": branch, "headRefOid": "c1",
-                    "baseRefName": base, "labels": { "nodes": [{ "name": "review" }] },
+                    "baseRefName": base, "isDraft": branch == "draft", "isCrossRepository": branch == "fork", "labels": { "nodes": [{ "name": "review" }] },
                     "timelineItems": { "nodes": [{
                         "__typename": "LabeledEvent", "id": "L1", "createdAt": "2026-01-01T00:00:00Z",
                         "label": { "name": "review" }, "actor": user(labelled),
@@ -865,6 +865,13 @@ fn a_review_by_the_family_that_wrote_it_or_for_a_stranger() {
     assert!(!elsewhere.issue.body.contains("Badly"), "{}", elsewhere.issue.body);
     assert!(from("fix", "Mend", "old-release", "owner").is_none());
     assert!(from("shipru/7", "Mend", "main", "owner").is_none(), "it had its review");
+    for (branch, follow) in [("fix", true), ("draft", false), ("fork", false)] {
+        assert_eq!(
+            from(branch, "Mend", "main", "owner").unwrap().follow,
+            follow,
+            "{branch}"
+        );
+    }
 }
 
 /// What a browser gets for a path on the page that makes the app.

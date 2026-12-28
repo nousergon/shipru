@@ -239,9 +239,16 @@ async fn talk(sandbox: &Sandbox<'_>, ask: &Ask<'_>, heard: &Arc<Mutex<Heard>>) -
     lock(heard).tokens = turn.usage.map(Usage::tokens);
     match turn.stop_reason {
         StopReason::EndTurn => Ok(()),
-        StopReason::MaxTokens | StopReason::MaxTurnRequests => Err(stopped("the agent reached its own limit".into())),
-        StopReason::Refusal => Err(stopped("the agent refused the task".into())),
-        _ => Err(stopped("the agent gave up".into())),
+        reason => {
+            let why = match reason {
+                StopReason::MaxTokens => "reached the longest answer it may give",
+                StopReason::MaxTurnRequests => "reached its own limit of steps",
+                StopReason::Refusal => "refused the task",
+                _ => "gave up",
+            };
+            warn!(agent = lock(heard).program, why, "the agent ended early");
+            Err(stopped(format!("the agent {why}")))
+        }
     }
 }
 
