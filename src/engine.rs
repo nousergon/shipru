@@ -426,10 +426,16 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
     /// can't be reached keeps no other waiting.
     pub fn admit(&self) -> Result<(), ledger::Error> {
         let mut unseen = BTreeMap::new();
+        let mut labels = HashMap::new();
         for place in self.hub.busy() {
             let listed = self.hub.ready(&place);
             match listed.and_then(|ready| Ok((ready, self.hub.offers(&place)?))) {
-                Ok((ready, offers)) => self.take_in(ready, offers)?,
+                Ok((ready, offers)) => {
+                    let issues = ready.iter().map(|(id, issue)| (id, issue));
+                    let seen = issues.chain(offers.iter().map(|(id, offer)| (id, &offer.issue)));
+                    labels.extend(seen.map(|(id, issue)| (id.clone(), issue.labels.clone())));
+                    self.take_in(ready, offers)?;
+                }
                 Err(trouble) => {
                     warn!(place, fault = ?trouble.what, detail = trouble.detail, "can't list issues");
                     let who = if place.starts_with(LINEAR) { "Linear" } else { "GitHub" };
@@ -437,6 +443,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 }
             }
         }
+        *lock(&self.labels) = labels;
         for (who, what) in &unseen {
             self.alerts.fault(*what, who);
         }
@@ -448,9 +455,6 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
     }
 
     fn take_in(&self, ready: Vec<(ItemId, Issue)>, offers: Vec<(ItemId, Offer)>) -> Result<(), ledger::Error> {
-        let issues = ready.iter().map(|(id, issue)| (id, issue));
-        let seen = issues.chain(offers.iter().map(|(id, offer)| (id, &offer.issue)));
-        lock(&self.labels).extend(seen.map(|(id, issue)| (id.clone(), issue.labels.clone())));
         for (id, issue) in ready {
             if issue.blocked {
                 continue;
