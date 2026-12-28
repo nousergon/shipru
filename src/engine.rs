@@ -312,8 +312,8 @@ pub struct Engine<H, W> {
     resting: Mutex<Resting>,
     /// The sessions now running with a budget: how many each agent has, and what they may still cost together.
     held: Mutex<HashMap<String, (usize, u64)>>,
-    /// The labels of all that waits, from the last look: a new priority counts at once.
-    labels: Mutex<HashMap<ItemId, Vec<String>>>,
+    /// The labels of all that waits, by place, each from the last look that worked: a new priority counts at once.
+    labels: Mutex<HashMap<String, HashMap<ItemId, Vec<String>>>>,
 }
 
 /// A session's part of what its agent may spend. No other session can have it until this one's cost is in the ledger.
@@ -415,7 +415,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         let urgent = &self.settings.priority_labels;
         let newest = lock(&self.labels);
         items.sort_by_key(|item| {
-            let labels = newest.get(&item.id).unwrap_or(&item.labels);
+            let labels = newest
+                .values()
+                .find_map(|seen| seen.get(&item.id))
+                .unwrap_or(&item.labels);
             let place = urgent.iter().position(|label| labels.contains(label));
             (!item.begun, place.unwrap_or(urgent.len()))
         });
@@ -426,14 +429,14 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
     /// can't be reached keeps no other waiting.
     pub fn admit(&self) -> Result<(), ledger::Error> {
         let mut unseen = BTreeMap::new();
-        let mut labels = HashMap::new();
         for place in self.hub.busy() {
             let listed = self.hub.ready(&place);
             match listed.and_then(|ready| Ok((ready, self.hub.offers(&place)?))) {
                 Ok((ready, offers)) => {
                     let issues = ready.iter().map(|(id, issue)| (id, issue));
                     let seen = issues.chain(offers.iter().map(|(id, offer)| (id, &offer.issue)));
-                    labels.extend(seen.map(|(id, issue)| (id.clone(), issue.labels.clone())));
+                    let labels = seen.map(|(id, issue)| (id.clone(), issue.labels.clone())).collect();
+                    lock(&self.labels).insert(place, labels);
                     self.take_in(ready, offers)?;
                 }
                 Err(trouble) => {
@@ -443,7 +446,6 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 }
             }
         }
-        *lock(&self.labels) = labels;
         for (who, what) in &unseen {
             self.alerts.fault(*what, who);
         }
