@@ -312,6 +312,8 @@ pub struct Engine<H, W> {
     resting: Mutex<Resting>,
     /// The sessions now running with a budget: how many each agent has, and what they may still cost together.
     held: Mutex<HashMap<String, (usize, u64)>>,
+    /// The labels of all that waits, from the last look: a new priority counts at once.
+    labels: Mutex<HashMap<ItemId, Vec<String>>>,
 }
 
 /// A session's part of what its agent may spend. No other session can have it until this one's cost is in the ledger.
@@ -341,6 +343,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             alerts,
             resting: Mutex::default(),
             held: Mutex::default(),
+            labels: Mutex::default(),
         }
     }
 
@@ -410,8 +413,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             known && !rests && (item.begun || !paused)
         });
         let urgent = &self.settings.priority_labels;
+        let newest = lock(&self.labels);
         items.sort_by_key(|item| {
-            let place = urgent.iter().position(|label| item.labels.contains(label));
+            let labels = newest.get(&item.id).unwrap_or(&item.labels);
+            let place = urgent.iter().position(|label| labels.contains(label));
             (!item.begun, place.unwrap_or(urgent.len()))
         });
         items.into_iter().map(|item| item.id).collect()
@@ -443,6 +448,9 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
     }
 
     fn take_in(&self, ready: Vec<(ItemId, Issue)>, offers: Vec<(ItemId, Offer)>) -> Result<(), ledger::Error> {
+        let issues = ready.iter().map(|(id, issue)| (id, issue));
+        let seen = issues.chain(offers.iter().map(|(id, offer)| (id, &offer.issue)));
+        lock(&self.labels).extend(seen.map(|(id, issue)| (id.clone(), issue.labels.clone())));
         for (id, issue) in ready {
             if issue.blocked {
                 continue;

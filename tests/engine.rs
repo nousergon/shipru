@@ -1548,13 +1548,12 @@ fn an_urgent_issue_waits_behind_the_others_or_begun_work_is_left_lying() {
     let mut ledger = Ledger::open(&setup.dir.path().join("shipru.db")).unwrap();
     for (number, label) in [(1, "none"), (2, "P1"), (3, "P0"), (4, "none")] {
         let id: ItemId = format!("acme/app#{number}").parse().unwrap();
-        let labels = vec![label.to_owned()];
         ledger
             .record(
                 &id,
                 &Event::Admitted {
                     label: "1".into(),
-                    labels,
+                    labels: vec!["none".into()],
                 },
             )
             .unwrap();
@@ -1569,10 +1568,19 @@ fn an_urgent_issue_waits_behind_the_others_or_begun_work_is_left_lying() {
                 )
                 .unwrap();
         }
-        setup.world.state().issues.insert(id, issue.clone());
+        // Somebody gave it this label while it waited.
+        let labels = vec![label.to_owned()];
+        setup.world.state().issues.insert(
+            id,
+            Issue {
+                labels,
+                ..issue.clone()
+            },
+        );
     }
     drop(ledger);
     let (engine, stop) = (setup.engine(), AtomicBool::new(false));
+    engine.admit().unwrap();
     std::thread::scope(|scope| {
         let run = scope.spawn(|| engine.run(&stop));
         while !run.is_finished() && setup.world.state().opened.len() < 4 {
