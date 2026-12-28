@@ -244,9 +244,10 @@ async fn talk(sandbox: &Sandbox<'_>, ask: &Ask<'_>, heard: &Arc<Mutex<Heard>>) -
                 StopReason::MaxTokens => "reached the longest answer it may give",
                 StopReason::MaxTurnRequests => "reached its own limit of steps",
                 StopReason::Refusal => "refused the task",
-                _ => "gave up",
+                StopReason::Cancelled => "was cancelled",
+                _ => "gave up for a reason that Shipru doesn't know",
             };
-            warn!(agent = lock(heard).program, why, "the agent ended early");
+            warn!(agent = lock(heard).program, why, ?reason, "the agent ended early");
             Err(stopped(format!("the agent {why}")))
         }
     }
