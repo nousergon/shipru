@@ -1177,8 +1177,6 @@ fn reviewing(issue: &Issue, diff: &str, rules: Option<&str>) -> String {
             format!("# The change\n\n{diff}\n\n"),
         )
     };
-    // They are for a change, and a claim that nothing has to change is none.
-    let rules = rules.filter(|_| issue.offered || !diff.is_empty());
     let rules = rules.map_or_else(String::new, |rules| {
         format!(
             "# The rules for every change\n\nThey say when a change is turned down. Where they differ from what stands above, \
