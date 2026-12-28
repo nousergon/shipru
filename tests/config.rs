@@ -182,6 +182,16 @@ fn a_file_of_models_that_is_ignored_or_changes_something_else() {
         let error = open(rest, models).expect_err(says);
         assert!(error.contains(says), "{error}");
     }
+    let named = |name: &str| WHOLE.replacen("folder =", &format!("models_file = {name:?}\nfolder ="), 1);
+    let refused = Config::read(&named("models.toml")).err().unwrap().to_string();
+    assert!(refused.contains("names a second file"), "{refused}");
+    std::os::unix::fs::symlink("models.toml", folder.path().join("link.toml")).unwrap();
+    for name in [":!shipru.toml", "../models.toml", "*.toml", "link.toml", ""] {
+        std::fs::write(&main, named(name)).unwrap();
+        let refused = Config::open(&main).err().unwrap().to_string();
+        assert!(refused.contains("no link"), "{name}: {refused}");
+    }
+    std::fs::write(&main, format!("models_file = \"models.toml\"\n{rest}")).unwrap();
     std::fs::remove_file(folder.path().join("models.toml")).unwrap();
     let error = Config::open(&main).err().unwrap().to_string();
     assert!(error.contains("models.toml can't be read"), "{error}");

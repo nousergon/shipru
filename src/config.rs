@@ -298,13 +298,15 @@ impl Config {
         else {
             return Self::read(&text);
         };
-        if file.contains('/') {
+        // The name becomes a pattern for git, and what it names is what a person has to merge.
+        let plain = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+        let beside = path.with_file_name(&file);
+        if !file.starts_with(|c: char| c.is_ascii_alphanumeric()) || !file.chars().all(plain) || beside.is_symlink() {
             return Err(wrong(format!(
-                "models_file = {file:?} has to stand beside the settings"
+                "models_file = {file:?} has to be the plain name of a file beside the settings, and no link"
             )));
         }
-        let models: toml::Table =
-            toml::from_str(&read(&path.with_file_name(&file))?).map_err(|error| wrong(format!("{file}: {error}")))?;
+        let models: toml::Table = toml::from_str(&read(&beside)?).map_err(|error| wrong(format!("{file}: {error}")))?;
         for (name, value) in models {
             if !MODELS.contains(&name.as_str()) {
                 return Err(wrong(format!("{file}: {name} belongs in the other file")));
@@ -317,7 +319,13 @@ impl Config {
     }
 
     pub fn read(text: &str) -> Result<Self, Error> {
-        toml::from_str::<Self>(text)?.checked()
+        let config: Self = toml::from_str(text)?;
+        if config.models_file.is_some() {
+            return Err(wrong(
+                "models_file names a second file, so these settings have to come from a file too",
+            ));
+        }
+        config.checked()
     }
 
     fn checked(self) -> Result<Self, Error> {
