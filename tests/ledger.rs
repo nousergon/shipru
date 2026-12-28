@@ -203,9 +203,9 @@ fn whoever_asks_again_overtakes_those_who_wait() {
     assert_eq!(numbers, [2, 1]);
 }
 
-/// What has begun comes before what is urgent, so this says that the author hears the verdict at once.
+/// A pause finishes only what has begun, and the author still has to hear the verdict.
 #[test]
-fn a_finished_review_waits_behind_new_work() {
+fn a_pause_keeps_a_finished_review_from_its_author() {
     let (_dir, path) = file();
     let mut ledger = Ledger::open(&path).unwrap();
     let offered = Event::Offered {

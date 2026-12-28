@@ -390,6 +390,7 @@ fn settings() -> Settings {
         pause_file: PathBuf::new(),
         land: vec!["acme/app".into()],
         parallel: 2,
+        reviews: 1,
     }
 }
 
@@ -535,9 +536,8 @@ fn a_crash_does_something_twice_or_never() {
     }
 }
 
-#[test]
-fn a_pull_request_of_others_is_judged_by_its_own_kind_or_twice_or_changed() {
-    let offer = |head: &str, label: &str| Offer {
+fn offer(head: &str, label: &str) -> Offer {
+    Offer {
         issue: Issue {
             label: Some(label.into()),
             // It excuses an issue's change, not a review that somebody asked for.
@@ -548,7 +548,11 @@ fn a_pull_request_of_others_is_judged_by_its_own_kind_or_twice_or_changed() {
         head: head.into(),
         follow: false,
         families: vec!["red".into(), "blue".into()],
-    };
+    }
+}
+
+#[test]
+fn a_pull_request_of_others_is_judged_by_its_own_kind_or_twice_or_changed() {
     for before in [true, false] {
         for calls in 0.. {
             let setup = Setup::new();
@@ -1299,6 +1303,41 @@ fn a_review_that_others_asked_for_waits_until_a_draft_ends() {
         setup.world.state().together = 0;
         assert!(answered);
     });
+}
+
+#[test]
+fn a_draft_with_time_to_spare_goes_before_the_review_that_somebody_waits_for() {
+    let mut setup = Setup::new();
+    (setup.settings.parallel, setup.settings.reviews) = (1, 0);
+    let mut ledger = Ledger::open(&setup.dir.path().join("shipru.db")).unwrap();
+    let draft: ItemId = "acme/app#2".parse().unwrap();
+    for event in [
+        Event::Admitted {
+            label: "1".into(),
+            labels: vec!["P0".into()],
+        },
+        Event::Started {
+            writer: "one".into(),
+            wishes: 0,
+        },
+    ] {
+        ledger.record(&draft, &event).unwrap();
+    }
+    drop(ledger);
+    let issue = setup.world.state().issues.remove(&id()).unwrap();
+    setup.world.state().offer = Some(offer("p1", "1"));
+    setup.world.state().issues.insert(draft, issue);
+    let (engine, stop) = (setup.engine(), AtomicBool::new(false));
+    engine.admit().unwrap();
+    std::thread::scope(|scope| {
+        let run = scope.spawn(|| engine.run(&stop));
+        while !run.is_finished() && setup.world.state().opened.is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        stop.store(true, Ordering::Relaxed);
+        run.join().unwrap().unwrap();
+    });
+    assert_eq!(setup.world.state().changes[0], "comment");
 }
 
 #[test]
