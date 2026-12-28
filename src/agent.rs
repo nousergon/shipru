@@ -35,8 +35,9 @@ use crate::{
     sandbox::{Sandbox, room_left},
 };
 
-/// The protocol's own code for it.
-const QUOTA_EXCEEDED: i32 = -32003;
+const LIMIT_REACHED: i32 = -32003;
+const OUT_OF_CREDIT: i32 = -32004;
+const MODEL_DOWN: i32 = -32005;
 
 /// How to start an agent and what to ask of it.
 pub struct Ask<'a> {
@@ -206,13 +207,7 @@ async fn talk(sandbox: &Sandbox<'_>, ask: &Ask<'_>, heard: &Arc<Mutex<Heard>>) -
         () = listen => return Err(stopped("the agent could not be reached".into())),
     };
     let answer = answer.map_err(|error| {
-        let what = match error.code {
-            ErrorCode::AUTH_REQUIRED => Ours::Credential,
-            // A plan whose hours or week are used up starts again by itself.
-            _ if i32::from(error.code) == QUOTA_EXCEEDED => Ours::Spent,
-            _ if unpaid(&error) => Ours::Unpaid,
-            _ => Ours::AgentStopped,
-        };
+        let fault = agent_fault(&error);
         // The log gets only the names and numbers it gives, because its sentences may repeat the task or a key.
         let program = lock(heard).program.clone();
         let named = error.data.as_ref().map(named).unwrap_or_default();
@@ -224,7 +219,7 @@ async fn talk(sandbox: &Sandbox<'_>, ask: &Ask<'_>, heard: &Arc<Mutex<Heard>>) -
         );
         let complaints = String::from_utf8_lossy(&complaints);
         Failure {
-            fault: Fault::Ours(what),
+            fault,
             detail: format!(
                 "the agent failed: {}{}\n{}",
                 error.message,
@@ -293,8 +288,35 @@ impl Usage {
     }
 }
 
-/// Whether the model wants money before it goes on. The protocol has no code for that, so only the words of the provider
-/// or the name that the agent gave it say so.
+fn agent_fault(error: &Error) -> Fault {
+    use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+    let ours = match error.code {
+        ErrorCode::AUTH_REQUIRED => Ours::Credential,
+        ErrorCode::INVALID_PARAMS | ErrorCode::INVALID_REQUEST => {
+            return Fault::Issue(shipru_core::Issue::InvalidRequest);
+        }
+        code => match i32::from(code) {
+            LIMIT_REACHED => {
+                let reset = error
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get("resetsAt"))
+                    .and_then(Value::as_str)
+                    .and_then(|text| OffsetDateTime::parse(text, &Rfc3339).ok())
+                    .and_then(|date| u64::try_from(date.unix_timestamp_nanos() / 1_000_000).ok());
+                Ours::RateLimited(reset)
+            }
+            OUT_OF_CREDIT => Ours::Unpaid,
+            MODEL_DOWN => Ours::Unreachable,
+            _ if unpaid(error) => Ours::Unpaid,
+            _ => Ours::AgentStopped,
+        },
+    };
+    Fault::Ours(ours)
+}
+
+/// Older agents still report payment trouble in the error text or data.
 fn unpaid(error: &Error) -> bool {
     const SIGNS: [&str; 8] = [
         "insufficient balance",
@@ -347,7 +369,36 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use serde_json::json;
 
-    use super::named;
+    use super::{Error, ErrorCode, Fault, Ours, agent_fault, named};
+
+    #[test]
+    fn explicit_acp_failures_do_not_depend_on_provider_wording() {
+        for (code, fault) in [
+            (ErrorCode::AUTH_REQUIRED, Fault::Ours(Ours::Credential)),
+            (ErrorCode::from(-32004), Fault::Ours(Ours::Unpaid)),
+            (ErrorCode::from(-32005), Fault::Ours(Ours::Unreachable)),
+            (
+                ErrorCode::INVALID_PARAMS,
+                Fault::Issue(shipru_core::Issue::InvalidRequest),
+            ),
+            (
+                ErrorCode::INVALID_REQUEST,
+                Fault::Issue(shipru_core::Issue::InvalidRequest),
+            ),
+        ] {
+            assert_eq!(agent_fault(&Error::new(code, "opaque detail")), fault);
+        }
+    }
+
+    #[test]
+    fn a_limit_keeps_the_provider_reset_time_instead_of_becoming_a_spending_failure() {
+        let error = Error::new(-32003, "opaque detail");
+        assert_eq!(agent_fault(&error), Fault::Ours(Ours::RateLimited(None)));
+        assert_eq!(
+            agent_fault(&error.data(json!({ "resetsAt": "1970-01-01T01:00:02.001+01:00" }))),
+            Fault::Ours(Ours::RateLimited(Some(2001)))
+        );
+    }
 
     #[test]
     fn a_log_that_hides_why_an_agent_failed_or_shows_a_key() {
