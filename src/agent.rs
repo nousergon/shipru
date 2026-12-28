@@ -340,18 +340,22 @@ impl Usage {
 /// Whether the model wants money before it goes on. The protocol has no code for that, so only the words of the provider
 /// or the name that the agent gave it say so.
 fn unpaid(error: &Error) -> bool {
-    const SIGNS: [&str; 8] = [
+    const SIGNS: [&str; 10] = [
         "insufficient balance",
         "insufficient credit",
-        "insufficient_quota",
+        "insufficient quota",
         "credit balance",
+        "available credits",
+        "out of credit",
         "payment required",
         "usage limit",
         "usagelimitexceeded",
         "spendlimitexceeded",
     ];
     let names = error.data.as_ref().map(named).unwrap_or_default();
-    let said = format!("{} {}", error.message, names.join(" ")).to_lowercase();
+    let said = format!("{} {}", error.message, names.join(" "))
+        .to_lowercase()
+        .replace('_', " ");
     said.split(|c: char| !c.is_ascii_alphanumeric())
         .any(|word| word == "402")
         || SIGNS.iter().any(|sign| said.contains(sign))
@@ -391,7 +395,20 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use serde_json::json;
 
-    use super::named;
+    use agent_client_protocol::Error;
+
+    use super::{named, unpaid};
+
+    #[test]
+    fn a_used_up_credit_is_taken_for_an_agent_that_broke() {
+        for (said, empty) in [
+            ("429 credit_balance_exhausted", true),
+            ("You have used all available credits.", true),
+            ("429 rate_limit_exceeded: try again in 20 s", false),
+        ] {
+            assert_eq!(unpaid(&Error::new(-32603, said)), empty, "{said}");
+        }
+    }
 
     #[test]
     fn a_log_that_hides_why_an_agent_failed_or_shows_a_key() {
