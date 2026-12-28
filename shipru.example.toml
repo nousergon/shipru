@@ -111,6 +111,8 @@ review = ["codex", "deepseek"]
 # half of them goes first. `kinds` are labels that tell easy issues from hard ones, and each kind has its own best.
 best_first = true
 kinds = ["easy", "hard"]
+# Your own rules for a change, in a file. Every writer and every reviewer gets them, and they say when a change is turned down.
+# rules_file = "/etc/shipru/rules.md"
 
 # [limits]
 # Issues and reviews worked on at the same time. A place without work costs nothing, so give as many as the machine can

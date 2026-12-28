@@ -231,6 +231,8 @@ struct Roles {
     review_by: ReviewBy,
     #[serde(default)]
     unreviewed_labels: Vec<String>,
+    /// A file with the project's own rules for a change. Every writer and every reviewer goes by them.
+    rules_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -603,7 +605,12 @@ impl Config {
             Ok((repo.name.to_lowercase(), project))
         };
         let minutes = |minutes: u64| Duration::from_secs(minutes * 60);
+        let rules = self.roles.rules_file.as_ref().map(|file| {
+            let text = fs::read_to_string(file);
+            text.map_err(|error| wrong(format!("rules_file {} can't be read: {error}", file.display())))
+        });
         Ok(Shop {
+            rules: rules.transpose()?,
             dir: self.folder.clone(),
             installed: self.folder.join("installed"),
             source,
