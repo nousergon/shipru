@@ -316,8 +316,14 @@ impl Repo {
     /// The changed files that match any of these. Git reads each as a folder, a file or a pattern.
     pub fn touched(&self, default: &str, head: &str, places: &[String]) -> Result<Vec<String>, Trouble> {
         let range = format!("{default}...{head}");
-        // Without a place to look for, git would list every file.
-        if places.is_empty() {
+        // Without a place to look for, git would list every file. One that only leaves files out is none.
+        let only_leaves_out = |place: &String| {
+            let magic = place.strip_prefix(":(").and_then(|rest| rest.split(')').next());
+            place.starts_with(":!")
+                || place.starts_with(":^")
+                || magic.is_some_and(|magic| magic.split(',').any(|word| word == "exclude"))
+        };
+        if places.iter().all(only_leaves_out) {
             return Ok(vec![]);
         }
         let args = ["diff", "--no-ext-diff", "--no-renames", "--name-only", &range, "--"];
