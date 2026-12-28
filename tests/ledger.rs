@@ -195,6 +195,7 @@ fn whoever_asks_again_overtakes_those_who_wait() {
         labels: vec![],
         head: head.into(),
         families: vec![],
+        closes: vec![],
     };
     ledger.record(&item(1), &offered("a")).unwrap();
     ledger.record(&item(2), &offered("b")).unwrap();
@@ -214,6 +215,7 @@ fn a_pause_keeps_a_finished_review_from_its_author() {
         labels: vec![],
         head: "a".into(),
         families: vec![],
+        closes: vec![],
     };
     ledger.record(&item(1), &offered).unwrap();
     assert!(!ledger.unfinished().unwrap()[0].begun);
