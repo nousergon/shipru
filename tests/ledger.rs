@@ -202,3 +202,24 @@ fn whoever_asks_again_overtakes_those_who_wait() {
     let numbers: Vec<_> = waiting.iter().map(|waiting| waiting.id.number()).collect();
     assert_eq!(numbers, [2, 1]);
 }
+
+/// What has begun comes before what is urgent, so this says that the author hears the verdict at once.
+#[test]
+fn a_finished_review_waits_behind_new_work() {
+    let (_dir, path) = file();
+    let mut ledger = Ledger::open(&path).unwrap();
+    let offered = Event::Offered {
+        label: "1".into(),
+        labels: vec![],
+        head: "a".into(),
+        families: vec![],
+    };
+    ledger.record(&item(1), &offered).unwrap();
+    assert!(!ledger.unfinished().unwrap()[0].begun);
+    let work = serde_json::json!({
+        "kind": "worked", "role": "reviewer", "instructions": "", "took": 1,
+        "agent": {"name": "one", "program": "", "model": "", "family": ""},
+    });
+    ledger.record(&item(1), &serde_json::from_value(work).unwrap()).unwrap();
+    assert!(ledger.unfinished().unwrap()[0].begun);
+}
