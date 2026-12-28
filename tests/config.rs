@@ -196,3 +196,27 @@ fn a_file_of_models_that_is_ignored_or_changes_something_else() {
     let error = Config::open(&main).err().unwrap().to_string();
     assert!(error.contains("models.toml can't be read"), "{error}");
 }
+
+#[test]
+fn an_agent_changes_the_rules_that_its_own_work_is_judged_by() {
+    let folder = TempDir::new().unwrap();
+    std::fs::write(folder.path().join("rules.md"), "- **1a** Do little.").unwrap();
+    std::os::unix::fs::symlink("rules.md", folder.path().join("link.md")).unwrap();
+    let shop = |name: &str| {
+        let file = folder.path().join(name);
+        let text = WHOLE.replace("[roles]", &format!("[roles]\nrules_file = {file:?}"));
+        shop_with(&text, |_| true).map_err(|error| error.to_string())
+    };
+    let good = shop("rules.md").unwrap();
+    assert_eq!(good.rules.unwrap(), "- **1a** Do little.");
+    let held = &good.projects.values().next().unwrap().always_held;
+    assert!(held.contains(&":(icase,glob)**/rules.md".into()), "{held:?}");
+    for (name, says) in [
+        ("link.md", "no link"),
+        ("*.md", "plain name"),
+        ("none.md", "can't be read"),
+    ] {
+        let refused = shop(name).err().unwrap();
+        assert!(refused.contains(says), "{refused}");
+    }
+}

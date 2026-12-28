@@ -112,6 +112,7 @@ review = ["codex", "deepseek"]
 best_first = true
 kinds = ["easy", "hard"]
 # Your own rules for a change, in a file. Every writer and every reviewer gets them, and they say when a change is turned down.
+# In a repository, only a person may merge a change to a file with this name.
 # rules_file = "/etc/shipru/rules.md"
 
 # [limits]
