@@ -23,7 +23,8 @@ fn shop_with(text: &str, has: impl Fn(&str) -> bool) -> Result<Shop<()>, Error> 
         _ if !has(name) => None,
         _ => Some(format!("the {name}")),
     };
-    Config::read(text)?.shop((), Arc::default(), variable)
+    let config = Config::read(text)?;
+    config.shop(&config.with_a_role(), (), Arc::default(), variable)
 }
 
 fn refusal(text: &str) -> String {
@@ -44,12 +45,8 @@ fn a_setting_that_is_misspelled_or_can_not_work() {
             "[[repo]]\nname = \"owner/name\"\nlevel = \"land\"\ncheck = \"true\"\n[repo.install]",
             "more than one [[repo]]",
         ),
-        ("[router]", "[agents.x]\nfamily = \"x\"\n[router]", "x runs \"x\""),
-        (
-            "[agents.codex]",
-            "[agents.claude]\nfamily = \"x\"\n[agents.codex]",
-            "npm install -g",
-        ),
+        ("[agents.codex]", "[agents.codex]\nruns = \"x\"", "codex runs \"x\""),
+        ("[agents.codex]", "[agents.codex]\nruns = \"claude\"", "npm install -g"),
         ("price = {", "# price = {", "its cost can't be counted"),
         ("ROUTER_KEY", "MISSING", "needs the variable MISSING"),
         ("review = [\"codex\", \"deepseek\"]", "", "roles.review names no agent"),
@@ -111,6 +108,16 @@ fn a_plan_is_counted_as_money_or_an_api_key_as_none() {
         let shop = shop_with(&text, |name| name == given || name == "ROUTER_KEY");
         assert_eq!(shop.unwrap().programs["codex"].knows_cost, counts, "{given}");
     }
+}
+
+#[test]
+fn an_agent_without_a_role_that_needs_a_sign_in() {
+    let text = WHOLE.replace("[router]", "[agents.claude]\nfamily = \"anthropic\"\n[router]");
+    let without = |name: &str| !name.starts_with("CLAUDE") && !name.starts_with("ANTHROPIC");
+    assert!(!shop_with(&text, without).unwrap().programs.contains_key("claude"));
+    let asked = text.replace("review = [\"codex\"", "review = [\"claude\"");
+    let refused = shop_with(&asked, without).err().unwrap().to_string();
+    assert!(refused.contains("claude needs a sign-in"), "{refused}");
 }
 
 #[test]

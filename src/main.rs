@@ -318,7 +318,7 @@ fn doctor(config: &Config) -> Result<(), Box<dyn Error>> {
         problems.iter().for_each(|problem| println!("      {problem}"));
     };
     let shop = config
-        .shop((), Arc::default(), variable)
+        .shop(&config.with_a_role(), (), Arc::default(), variable)
         .map_err(|error| error.to_string());
     say("agents", shop.as_ref().err().map_or(&[], std::slice::from_ref));
     let tools = shop.map(|shop| shop.tools).unwrap_or_default();
@@ -379,7 +379,7 @@ fn doctor(config: &Config) -> Result<(), Box<dyn Error>> {
 
 fn check(config: &Config, named: &[String]) -> Result<(), Box<dyn Error>> {
     let github = &config.github(variable)?;
-    let mut shop = config.shop(github, stopped_by_signals()?, variable)?;
+    let mut shop = config.shop(&[], github, stopped_by_signals()?, variable)?;
     // A Shipru that runs uses the folder itself.
     shop.dir = config.folder.join("check");
     fs::create_dir_all(&shop.dir)?;
@@ -465,7 +465,7 @@ fn work(config: &Config, ledger: &Path) -> Result<(), Box<dyn Error>> {
             return Err(format!("{repo} is not safe to merge into: {problem}. `shipru doctor` says more").into());
         }
     }
-    let shop = config.shop(github, Arc::clone(&stop), variable)?;
+    let shop = config.shop(&config.with_a_role(), github, Arc::clone(&stop), variable)?;
     fs::create_dir_all(&config.folder)?;
     // Opening it shows that no other Shipru works here.
     let ledger = Ledger::open(ledger)?;
@@ -500,10 +500,11 @@ fn compare(
     let text = fs::read_to_string(tasks).map_err(|error| format!("{} can't be read: {error}", tasks.display()))?;
     let tasks: Vec<Task> = serde_json::from_str(&text).map_err(|error| format!("{}: {error}", tasks.display()))?;
     let folder = folder.canonicalize()?;
-    let mut shop = config.shop(Past(folder.clone()), stopped_by_signals()?, variable)?;
+    let agents = config.writers(agents)?;
+    let names: Vec<_> = agents.iter().map(|agent| agent.name.clone()).collect();
+    let mut shop = config.shop(&names, Past(folder.clone()), stopped_by_signals()?, variable)?;
     shop.dir = folder;
     shop.drop_rooms()?;
-    let agents = config.writers(agents)?;
     let github = &config.github(variable)?;
     compare::run(&github, |id| github.issue(id), &shop, &agents, &tasks, times, book)
         .map_err(|failure| failure.detail.into())
@@ -519,7 +520,7 @@ fn attempt(config: &Config, issue: &Path, code: &Path) -> Result<(), Box<dyn Err
     }
     fs::create_dir_all(&folder)?;
     let local = &Local::new(code.canonicalize()?, folder.clone(), &text);
-    let mut shop = config.shop(local, Arc::clone(&stop), variable)?;
+    let mut shop = config.shop(&config.with_a_role(), local, Arc::clone(&stop), variable)?;
     shop.dir.clone_from(&folder);
     // Nobody has reviewed the code here, so nothing else may run what it installs.
     shop.installed = folder.join("installed");
