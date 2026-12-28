@@ -237,6 +237,7 @@ struct Roles {
 #[serde(deny_unknown_fields, default)]
 struct LimitSettings {
     parallel: usize,
+    reviews: usize,
     one_check: bool,
     attempts: u32,
     write_minutes: u64,
@@ -249,6 +250,7 @@ impl Default for LimitSettings {
     fn default() -> Self {
         Self {
             parallel: 2,
+            reviews: 1,
             one_check: false,
             attempts: 3,
             write_minutes: 60,
@@ -532,6 +534,7 @@ impl Config {
             pause_file: self.pause_file(),
             land: self.lands().map(str::to_lowercase).collect(),
             parallel: self.limits.parallel,
+            reviews: self.limits.reviews,
         })
     }
 

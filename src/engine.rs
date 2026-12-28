@@ -263,8 +263,10 @@ pub struct Settings {
     pub pause_file: PathBuf,
     /// The repositories where Shipru asks GitHub to merge. In any other a person does.
     pub land: Vec<String>,
-    /// Items worked on at the same time. One more review of someone else's pull request goes on beside them.
+    /// Items worked on at the same time.
     pub parallel: usize,
+    /// Places beside those that only review what others offer: whoever waits for that shouldn't wait for a draft to end.
+    pub reviews: usize,
 }
 
 /// Why GitHub will not merge a change, however long we wait.
@@ -351,11 +353,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
     pub fn run(&self, stop: &AtomicBool) -> Result<(), ledger::Error> {
         let queue = Queue::default();
         std::thread::scope(|scope| {
-            // The first only reviews what others offer: whoever waits for that shouldn't wait for a draft to end.
-            let workers: Vec<_> = (0..=self.settings.parallel.max(1))
+            let workers: Vec<_> = (0..self.settings.reviews + self.settings.parallel.max(1))
                 .map(|place| {
                     let queue = &queue;
-                    log::spawn(scope, move || self.work(queue, place == 0, stop))
+                    log::spawn(scope, move || self.work(queue, place < self.settings.reviews, stop))
                 })
                 .collect();
             let mut result = Ok(());
@@ -404,7 +405,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         Ok(())
     }
 
-    /// What has begun is finished first. Then the most urgent, then the oldest.
+    /// What is closest to its end goes first, so a review comes before a draft. Then the most urgent, then the oldest.
     fn in_order(&self, mut items: Vec<Waiting>) -> Vec<ItemId> {
         let paused = self.settings.pause_file.exists();
         items.retain(|item| {
@@ -420,7 +421,14 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 .find_map(|seen| seen.get(&item.id))
                 .unwrap_or(&item.labels);
             let place = urgent.iter().position(|label| labels.contains(label));
-            (!item.begun, place.unwrap_or(urgent.len()))
+            let left = match item.stage {
+                Stage::Landing => 0,
+                Stage::Reviewing => 1,
+                Stage::Checking => 2,
+                _ if item.begun => 3,
+                _ => 4,
+            };
+            (left, place.unwrap_or(urgent.len()))
         });
         items.into_iter().map(|item| item.id).collect()
     }

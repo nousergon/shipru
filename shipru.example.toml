@@ -113,8 +113,11 @@ best_first = true
 kinds = ["easy", "hard"]
 
 # [limits]
-# Issues worked on at the same time. One more review that somebody asked for with `review_label` goes on beside them.
+# Issues and reviews worked on at the same time. A place without work costs nothing, so give as many as the machine can
+# carry. What is closest to its end goes first: a review comes before a draft.
 # parallel = 2
+# Places beside those that only review, so that nobody waits there for a draft to end.
+# reviews = 1
 # Runs only one check or install at a time all the same, for a machine with room for one. A model's answer takes none.
 # one_check = true
 # A check that takes longer counts as failed.
