@@ -727,11 +727,11 @@ fn an_empty_account_looks_like_a_broken_agent() {
 }
 
 #[test]
-fn a_plan_that_starts_again_by_itself_asks_a_person_for_money() {
+fn a_plan_limit_is_recorded_separately_from_a_spending_limit() {
     let mut setup = Setup::new("echo new > new.txt", "Done");
     let error = r#"{"code":-32003,"message":"You've hit your session limit","data":{"errorKind":"rate_limit"}}"#;
     setup.agent().env.push(("UNPAID".into(), error.into()));
-    assert_eq!(fault(setup.write()).0, Fault::Ours(Ours::Spent));
+    assert_eq!(fault(setup.write()).0, Fault::Ours(Ours::RateLimited(None)));
 }
 
 #[test]

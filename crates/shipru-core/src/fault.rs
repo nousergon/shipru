@@ -32,6 +32,9 @@ pub enum Ours {
     Unpaid,
     /// The agent has used what it may spend in a day. The operator set that, so nothing is wrong.
     Spent,
+    /// The model reached its provider's limit. The reset, if known, is Unix milliseconds. It is not recorded, so that the
+    /// ledger and the metrics have one word for it, as for every other fault.
+    RateLimited(#[serde(skip)] Option<u64>),
     /// The sandbox could not start.
     Sandbox,
     /// Our own copy of the code could not be read or changed.
@@ -56,6 +59,7 @@ impl Ours {
             Self::OutOfTime => "the agent takes too long",
             Self::Unpaid => "its account is out of money, or its plan is used up",
             Self::Spent => "it has used its money for the day",
+            Self::RateLimited(_) => "the model reached its limit",
             Self::Sandbox => "the sandbox can't start",
             Self::Git => "its copy of the code can't be used",
             Self::Disk => "the disk is nearly full",
@@ -94,11 +98,14 @@ pub enum Issue {
     LabelledByStranger,
     /// It lists a file as if it were there, and it isn't. Often another change has to come first.
     FileMissing,
+    /// The agent rejected the request as invalid.
+    InvalidRequest,
 }
 
 impl Issue {
     pub fn words(self) -> &'static str {
         match self {
+            Self::InvalidRequest => "the agent rejected the request as invalid",
             Self::NoAcceptance => "the issue has no \"Acceptance\" section that says how to tell it is done",
             Self::ChangedAfterLabel => "its words were changed after it was labelled",
             Self::LabelledByStranger => "whoever labelled it may not change this repository",
@@ -130,5 +137,13 @@ mod tests {
             Issue::missing_from("## Why\nx\n### Acceptance criteria\r\n\r\n- it works"),
             None
         );
+    }
+
+    #[test]
+    fn a_limit_is_recorded_as_an_object_where_every_other_fault_is_a_word() {
+        let recorded = serde_json::to_value(Fault::Ours(Ours::RateLimited(Some(1)))).unwrap();
+        assert_eq!(recorded, serde_json::json!({ "whose": "ours", "what": "rate_limited" }));
+        let read: Fault = serde_json::from_value(recorded).unwrap();
+        assert_eq!(read, Fault::Ours(Ours::RateLimited(None)));
     }
 }

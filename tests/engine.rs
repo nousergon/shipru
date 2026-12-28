@@ -796,7 +796,7 @@ fn a_fail_without_a_defect_costs_the_draft_an_attempt() {
 }
 
 #[test]
-fn a_model_that_is_down_is_blamed_on_the_item() {
+fn a_model_that_is_down_does_not_charge_the_draft_an_attempt() {
     let setup = Setup::new();
     setup.world.state().writes = vec![ours(Ours::Unreachable)];
     setup.drive();
@@ -805,11 +805,74 @@ fn a_model_that_is_down_is_blamed_on_the_item() {
         ["one writes, told None", "two writes, told None"]
     );
     assert_eq!((setup.item().stage, setup.item().failed_drafts), (Stage::Landed, 0));
+}
 
+#[test]
+fn refused_sign_ins_leave_the_item_waiting_without_charging_an_attempt() {
     let setup = Setup::new();
     setup.world.state().writes = vec![ours(Ours::Credential), ours(Ours::Credential)];
     setup.drive();
     assert_eq!((setup.item().stage, setup.item().failed_drafts), (Stage::Drafting, 0));
+}
+
+#[test]
+fn a_model_at_its_limit_rests_and_the_next_model_can_finish() {
+    let setup = Setup::new();
+    let reset = SystemTime::now() + Duration::from_secs(7200);
+    let millis = reset.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis();
+    setup.world.state().writes = vec![ours(Ours::RateLimited(Some(millis.try_into().unwrap())))];
+    setup.drive();
+    assert_eq!(
+        setup.world.state().asked[..2],
+        ["one writes, told None", "two writes, told None"]
+    );
+    assert_eq!((setup.item().stage, setup.item().failed_drafts), (Stage::Landed, 0));
+}
+
+#[test]
+fn an_invalid_request_stops_before_another_agent_and_alerts_once() {
+    let inbox = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let mut setup = Setup::new();
+    setup.alerts = Some(format!("http://{}", inbox.server_addr()));
+    setup.world.state().writes = vec![Failure {
+        fault: Fault::Issue(shipru_core::Issue::InvalidRequest),
+        detail: "do not include upstream error text".into(),
+    }];
+    let alerts = heard(&inbox, || setup.drive());
+    assert_eq!(setup.world.state().asked, ["one writes, told None"]);
+    assert_eq!((setup.item().stage, setup.item().failed_drafts), (Stage::Stopped, 0));
+    assert_eq!(alerts.len(), 1);
+    assert!(alerts[0].contains("stopped_invalid_request"));
+    assert!(alerts[0].contains("report the bug"));
+    assert!(!alerts[0].contains("do not include upstream error text"));
+}
+
+#[test]
+fn an_invalid_request_is_told_as_stopped_before_the_issue_says_so() {
+    let mut told = 0;
+    for calls in 0.. {
+        let inbox = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let mut setup = Setup::new();
+        setup.alerts = Some(format!("http://{}", inbox.server_addr()));
+        setup.world.state().writes = vec![Failure {
+            fault: Fault::Issue(shipru_core::Issue::InvalidRequest),
+            detail: String::new(),
+        }];
+        setup.world.state().fuse = Some((calls, true));
+        let mut crashed = false;
+        let alerts = heard(&inbox, || {
+            crashed = catch_unwind(AssertUnwindSafe(|| setup.drive())).is_err();
+        });
+        assert!(
+            alerts.is_empty() || setup.changes() == ["comment"],
+            "crash at call {calls}"
+        );
+        told += alerts.len();
+        if !crashed {
+            break;
+        }
+    }
+    assert_eq!(told, 1);
 }
 
 #[test]

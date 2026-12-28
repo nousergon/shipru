@@ -554,7 +554,22 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                         (Some(agent), _) => agent.clone(),
                         (None, _) => id.to_string(),
                     };
-                    lock(&self.resting).failed(who, Instant::now());
+                    let now = Instant::now();
+                    let reset = match failure.fault {
+                        Fault::Ours(Ours::RateLimited(Some(millis))) => {
+                            let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+                            Duration::from_millis(millis)
+                                .checked_sub(elapsed)
+                                .and_then(|delay| now.checked_add(delay))
+                        }
+                        _ => None,
+                    };
+                    let mut resting = lock(&self.resting);
+                    if let Some(reset) = reset {
+                        resting.until_reset(who, reset, now);
+                    } else {
+                        resting.failed(who, now);
+                    }
                 } else if !ours {
                     lock(&self.resting).0.remove(&id.to_string());
                 }
@@ -1007,8 +1022,9 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         }
         if session.result.is_ok() {
             let mut resting = lock(&self.resting);
-            resting.0.remove(agent);
-            resting.0.remove(&only_for(id.repo(), agent));
+            let now = Instant::now();
+            resting.succeeded(agent, now);
+            resting.succeeded(&only_for(id.repo(), agent), now);
         }
         // If no session ran, the agent had no part in the failure.
         let agent = ran.then(|| agent.to_owned());
@@ -1348,8 +1364,27 @@ impl Resting {
     /// Twice as long after each failure, up to an hour.
     fn failed(&mut self, who: String, now: Instant) {
         let (times, until) = self.0.entry(who).or_insert((0, now));
+        if *times == 0 && *until > now {
+            return; // Only the provider's reset can end this rest.
+        }
         *until = now + REST * 2_u32.pow((*times).min(6));
         *times += 1;
+    }
+
+    fn until_reset(&mut self, who: String, reset: Instant, now: Instant) {
+        let (times, until) = self.0.entry(who).or_insert((0, now));
+        *until = if *times == 0 { (*until).max(reset) } else { reset };
+        *times = 0;
+    }
+
+    fn succeeded(&mut self, who: &str, now: Instant) {
+        if self
+            .0
+            .get(who)
+            .is_some_and(|(times, until)| *times != 0 || *until <= now)
+        {
+            self.0.remove(who);
+        }
     }
 
     fn has(&self, who: &str, now: Instant) -> bool {
@@ -1399,6 +1434,18 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_in_flight_success_does_not_clear_a_provider_reset() {
+        let mut resting = Resting::default();
+        let now = Instant::now();
+        let reset = now + Duration::from_secs(7200);
+        resting.until_reset("model".into(), reset, now);
+        resting.succeeded("model", now);
+        resting.failed("model".into(), now);
+        assert!(resting.has("model", reset - Duration::from_millis(1)));
+        assert!(!resting.has("model", reset));
+    }
 
     #[test]
     fn a_fault_that_lasts_for_days_is_met_again_every_minute() {
