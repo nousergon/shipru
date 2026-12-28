@@ -427,7 +427,10 @@ impl<S: Source> Workshop for Shop<S> {
         let lists = lists.filter(|list| !left(list));
         let places: Vec<String> = project.hold.iter().chain(lists).cloned().collect();
         let mut held = repo.touched(&default, head, &project.always_held)?;
-        held.extend(repo.touched(&default, head, &places)?);
+        // Settings that only leave files out hold none. Git would take every other file.
+        if places.iter().any(|place| !leaves_out(place)) {
+            held.extend(repo.touched(&default, head, &places)?);
+        }
         let but = left(WORKFLOWS).then(|| format!(":(exclude){WORKFLOWS}"));
         let github: Vec<String> = [".github".into()].into_iter().chain(but).collect();
         held.extend(repo.touched(&default, head, &github)?);
@@ -1080,6 +1083,14 @@ fn writing(issue: &Issue, findings: Option<&str>) -> String {
         );
     }
     prompt
+}
+
+/// Whether this pattern of git only takes files out of what the others name.
+fn leaves_out(place: &str) -> bool {
+    let magic = place.strip_prefix(":(").and_then(|rest| rest.split(')').next());
+    place.starts_with(":!")
+        || place.starts_with(":^")
+        || magic.is_some_and(|magic| magic.split(',').any(|word| word == "exclude"))
 }
 
 const LEFT_ALONE: &str = "The issue lists these files, and the last draft left them as they are without a reason";
