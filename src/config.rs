@@ -480,15 +480,25 @@ impl Config {
         })
     }
 
-    /// `variable` reads Shipru's own environment.
+    /// The agents that write or review.
+    pub fn with_a_role(&self) -> Vec<String> {
+        let mut names = [self.roles.write.as_slice(), &self.roles.review].concat();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// Only these `agents` can work there, so no other needs to be installed or signed in. `variable` reads Shipru's own
+    /// environment.
     pub fn shop<S>(
         &self,
+        agents: &[String],
         source: S,
         stop: Arc<AtomicBool>,
         variable: impl Fn(&str) -> Option<String>,
     ) -> Result<Shop<S>, Error> {
         let mut programs = HashMap::new();
-        for name in self.agents.keys() {
+        for name in agents {
             programs.insert(name.clone(), self.program(name, &variable)?);
         }
         let path = variable("PATH").unwrap_or_default();
