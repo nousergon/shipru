@@ -555,6 +555,7 @@ mod tests {
             labels: vec![],
             head: head.into(),
             families: vec![],
+            closes: vec![],
         };
         let answered = Event::Answered {
             head: "a".into(),
