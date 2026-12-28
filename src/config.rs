@@ -85,6 +85,9 @@ pub struct Config {
     alerts_env: Option<String>,
     /// Tells a person if fewer issues than this were finished in 24 hours while others waited all that time.
     finished_a_day: Option<u32>,
+    /// The time zone of the calendar days in `shipru metrics`, such as `Europe/Berlin`. Without it, UTC.
+    #[serde(default = "utc_zone")]
+    metrics_zone: String,
     #[serde(default)]
     github: GithubSettings,
     linear: Option<LinearSettings>,
@@ -484,6 +487,10 @@ impl Config {
         self.folder.join("compare")
     }
 
+    pub fn metrics_zone(&self) -> &str {
+        &self.metrics_zone
+    }
+
     /// Each agent and its model, as the record of its work names it.
     pub fn models(&self) -> BTreeMap<String, String> {
         let model = |(name, agent): (&String, &AgentSettings)| (name.clone(), agent.model(name));
@@ -777,6 +784,10 @@ fn observe() -> Level {
 
 fn ready() -> String {
     "ready".into()
+}
+
+fn utc_zone() -> String {
+    "UTC".into()
 }
 
 fn other_family() -> ReviewBy {

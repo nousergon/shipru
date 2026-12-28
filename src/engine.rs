@@ -960,7 +960,19 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             return Ok(Next::Later);
         };
 
-        let session = self.workshop.review(id, issue, head, &reviewer.name, allowance.budget);
+        let mut session = self.workshop.review(id, issue, head, &reviewer.name, allowance.budget);
+        let known = match &session.result {
+            Ok(Verdict::Pass) => Some(0),
+            Ok(Verdict::Fail { findings }) if !findings.is_empty() => {
+                Some(u32::try_from(findings.len()).unwrap_or(u32::MAX))
+            }
+            _ => None,
+        };
+        if let (Some(work), Some(findings)) = (session.work.as_mut(), known)
+            && work.findings.is_none()
+        {
+            work.findings = Some(findings);
+        }
         let verdict = self.finish(id, &reviewer.name, session);
         drop(allowance);
         let failed = |fault, detail| {

@@ -617,7 +617,7 @@ fn a_pull_request_of_others_is_judged_by_its_own_kind_or_twice_or_changed() {
     setup.drive();
     assert_eq!(setup.item().stage, Stage::Stopped, "nobody else may review it");
     let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
-    let total = shipru::metrics::Metrics::of(&reader.entries().unwrap(), 0, 0).total;
+    let total = shipru::metrics::Metrics::of(&reader.entries().unwrap(), 0, 0, "UTC").total;
     assert_eq!((total.reviewed, total.taken, total.faults.draft), (3, 0, 0));
 }
 

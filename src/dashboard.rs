@@ -81,7 +81,7 @@ impl Dashboard {
             Err(ledger::Error::Missing(_)) => vec![],
             Err(error) => return Err(error.into()),
         };
-        let mut unfinished = Metrics::of(&entries, 0, now).rounds;
+        let mut unfinished = Metrics::of(&entries, 0, now, self.config.metrics_zone()).rounds;
         unfinished.retain(|round| round.ended.is_none());
         let models = self.config.models();
         let book = Book::open(&self.config.comparisons())?;
@@ -92,7 +92,7 @@ impl Dashboard {
             "state": state,
             // What is still open counts however long ago it was taken.
             "unfinished": unfinished,
-            "metrics": Metrics::of(&entries, since, now),
+            "metrics": Metrics::of(&entries, since, now, self.config.metrics_zone()),
             "comparison": comparison,
         }))
     }

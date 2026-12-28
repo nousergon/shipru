@@ -4,10 +4,12 @@
 use std::{
     collections::BTreeMap,
     fmt::{self, Write},
+    fs,
+    path::Path,
 };
 
 use serde::Serialize;
-use shipru_core::{Event, Fault, MergedBy, Ours, Role, Stage, StopReason, Tokens, Work};
+use shipru_core::{Draft, Event, Fault, MergedBy, Ours, Role, Stage, StopReason, Tokens, Work};
 
 use crate::ledger::Entry;
 
@@ -20,6 +22,8 @@ pub struct Metrics {
     pub total: Total,
     /// What each model did, as a writer and as a reviewer.
     pub models: Vec<Model>,
+    /// One row per calendar day, model, role, complexity, kind and repository, in local time.
+    pub days: Vec<Day>,
     pub rounds: Vec<Round>,
 }
 
@@ -61,6 +65,106 @@ pub struct Round {
     /// Somebody sent it back to work: an earlier round had stopped, or an agent had begun in it.
     #[serde(skip)]
     again: bool,
+    #[serde(skip)]
+    repository: String,
+    #[serde(skip)]
+    started: Option<u64>,
+    #[serde(skip)]
+    works: Vec<TimedWork>,
+    #[serde(skip)]
+    failed_review: bool,
+}
+
+#[derive(Debug, Clone)]
+struct TimedWork {
+    at: u64,
+    work: Work,
+    /// Whether a review passed and how many findings it had, when that is known.
+    verdict: Option<(bool, u32)>,
+}
+
+/// Sums and counts for one day and one model in one role, with no ratios or medians.
+#[derive(Debug, Serialize)]
+pub struct Day {
+    pub date: String,
+    pub model: Option<String>,
+    pub role: Role,
+    pub complexity: Option<String>,
+    pub kind: Option<String>,
+    pub repository: String,
+    pub attempts: u32,
+    pub merged: u32,
+    pub withdrawn: u32,
+    pub stopped: u32,
+    /// Merged with no failed review before it.
+    pub first_review_passed: u32,
+    /// Sum of tries over the attempts.
+    pub redone: u32,
+    pub sessions: u32,
+    pub unknown_cost_sessions: u32,
+    pub tokens_in: u64,
+    /// Part of `tokens_in`.
+    pub tokens_cached: u64,
+    pub tokens_out: u64,
+    /// Millionths of a US dollar, from known sessions only.
+    pub cost_microusd: u64,
+    pub seconds: u64,
+    pub seconds_count: u32,
+    pub landed_band: LandedBand,
+    pub lines_added: u32,
+    pub lines_removed: u32,
+    pub aged_count: u32,
+    pub aged_kept_lines: u32,
+    pub aged_added_lines: u32,
+    pub verdicts_pass: u32,
+    pub verdicts_fail: u32,
+    pub findings: u64,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct LandedBand {
+    pub under_1h: u32,
+    #[serde(rename = "1_to_4h")]
+    pub one_to_four_h: u32,
+    #[serde(rename = "4_to_24h")]
+    pub four_to_24_h: u32,
+    pub over_24h: u32,
+}
+
+impl Default for Day {
+    fn default() -> Self {
+        Self {
+            date: String::new(),
+            model: None,
+            role: Role::Writer,
+            complexity: None,
+            kind: None,
+            repository: String::new(),
+            attempts: 0,
+            merged: 0,
+            withdrawn: 0,
+            stopped: 0,
+            first_review_passed: 0,
+            redone: 0,
+            sessions: 0,
+            unknown_cost_sessions: 0,
+            tokens_in: 0,
+            tokens_cached: 0,
+            tokens_out: 0,
+            cost_microusd: 0,
+            seconds: 0,
+            seconds_count: 0,
+            landed_band: LandedBand::default(),
+            lines_added: 0,
+            lines_removed: 0,
+            aged_count: 0,
+            aged_kept_lines: 0,
+            aged_added_lines: 0,
+            verdicts_pass: 0,
+            verdicts_fail: 0,
+            findings: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -175,9 +279,361 @@ impl Faults {
     }
 }
 
+impl LandedBand {
+    fn add(&mut self, seconds: u64) {
+        if seconds < 3600 {
+            self.under_1h += 1;
+        } else if seconds < 4 * 3600 {
+            self.one_to_four_h += 1;
+        } else if seconds <= 24 * 3600 {
+            self.four_to_24_h += 1;
+        } else {
+            self.over_24h += 1;
+        }
+    }
+}
+
+impl Day {
+    fn add_work(&mut self, work: &Work) {
+        self.sessions += 1;
+        if let Some(tokens) = work.tokens {
+            self.tokens_in += tokens.input;
+            self.tokens_cached += tokens.cached;
+            self.tokens_out += tokens.output;
+        }
+        match work.cost {
+            Some(cost) => self.cost_microusd += cost,
+            None => self.unknown_cost_sessions += 1,
+        }
+    }
+
+    fn add_review(&mut self, timed: &TimedWork) {
+        self.add_work(&timed.work);
+        self.seconds += u64::from(timed.work.took.0);
+        if let Some((pass, findings)) = timed.verdict {
+            if pass {
+                self.verdicts_pass += 1;
+            } else {
+                self.verdicts_fail += 1;
+                self.findings += u64::from(findings);
+            }
+        }
+    }
+}
+
+type DayKey = (String, Option<String>, bool, Option<String>, Option<String>, String);
+
+fn day_for<'a>(
+    days: &'a mut BTreeMap<DayKey, Day>,
+    date: String,
+    model: Option<String>,
+    role: Role,
+    complexity: Option<String>,
+    kind: Option<String>,
+    repository: &str,
+) -> &'a mut Day {
+    let key = (
+        date.clone(),
+        model.clone(),
+        role == Role::Reviewer,
+        complexity.clone(),
+        kind.clone(),
+        repository.to_owned(),
+    );
+    days.entry(key).or_insert_with(|| Day {
+        date,
+        model,
+        role,
+        complexity,
+        kind,
+        repository: repository.to_owned(),
+        ..Day::default()
+    })
+}
+
+fn label(labels: &[String], prefix: &str) -> Option<String> {
+    labels
+        .iter()
+        .find_map(|label| label.strip_prefix(prefix).map(str::to_owned))
+}
+
+fn attempt_model(round: &Round) -> Option<String> {
+    round
+        .versions
+        .last()
+        .map(|version| version.model.clone())
+        .filter(|model| !model.is_empty())
+        .or_else(|| {
+            round
+                .works
+                .iter()
+                .rev()
+                .find(|timed| timed.work.role == Role::Writer)
+                .map(|timed| timed.work.agent.model.clone())
+        })
+}
+
+fn days(rounds: &[Round], zone: &Zone) -> Vec<Day> {
+    let mut days: BTreeMap<DayKey, Day> = BTreeMap::new();
+    for round in rounds {
+        let complexity = label(&round.labels, "complexity:");
+        let kind = label(&round.labels, "kind:");
+        if !round.offered {
+            for timed in &round.works {
+                if timed.work.role != Role::Writer {
+                    continue;
+                }
+                let at = round.ended.unwrap_or(timed.at);
+                let date = zone.date(at);
+                let model = Some(timed.work.agent.model.clone());
+                let day = day_for(
+                    &mut days,
+                    date,
+                    model,
+                    Role::Writer,
+                    complexity.clone(),
+                    kind.clone(),
+                    &round.repository,
+                );
+                day.add_work(&timed.work);
+            }
+            if let Some(ended) = round.ended {
+                let date = zone.date(ended);
+                let day = day_for(
+                    &mut days,
+                    date,
+                    attempt_model(round),
+                    Role::Writer,
+                    complexity.clone(),
+                    kind.clone(),
+                    &round.repository,
+                );
+                day.attempts += 1;
+                day.redone += round.tries;
+                let start = round.started.unwrap_or(round.taken);
+                let seconds = ended.saturating_sub(start) / 1000;
+                day.seconds += seconds;
+                day.seconds_count += 1;
+                if round.stage == Stage::Landed.name() {
+                    day.merged += 1;
+                    day.first_review_passed += u32::from(!round.failed_review);
+                    day.lines_added += round.added;
+                    day.lines_removed += round.removed;
+                    day.landed_band.add(seconds);
+                    if let Some(aged) = round.aged {
+                        day.aged_count += 1;
+                        day.aged_kept_lines += aged.kept;
+                        day.aged_added_lines += aged.added;
+                    }
+                } else if round.stage == Stage::Withdrawn.name() {
+                    day.withdrawn += 1;
+                } else if round.stage == Stage::Stopped.name() {
+                    day.stopped += 1;
+                }
+            }
+        }
+        for timed in &round.works {
+            if timed.work.role != Role::Reviewer {
+                continue;
+            }
+            let date = zone.date(timed.at);
+            let model = Some(timed.work.agent.model.clone());
+            let day = day_for(
+                &mut days,
+                date,
+                model,
+                Role::Reviewer,
+                complexity.clone(),
+                kind.clone(),
+                &round.repository,
+            );
+            day.add_review(timed);
+        }
+    }
+    days.into_values().collect()
+}
+
+/// The operator's calendar date, read from the system's TZif files. Unknown names are UTC.
+#[derive(Debug, Clone)]
+struct Zone {
+    transitions: Vec<(i64, i32)>,
+    initial: i32,
+}
+
+impl Zone {
+    fn parse(name: &str) -> Self {
+        let name = name.trim();
+        if name.is_empty()
+            || ["UTC", "Etc/UTC", "GMT", "Etc/GMT", "Z"]
+                .iter()
+                .any(|plain| name.eq_ignore_ascii_case(plain))
+        {
+            return Self::fixed(0);
+        }
+        if let Some(seconds) = fixed_offset(name) {
+            return Self::fixed(seconds);
+        }
+        if name.eq_ignore_ascii_case("local") {
+            return fs::read("/etc/localtime")
+                .ok()
+                .and_then(|bytes| Self::from_tzif(&bytes))
+                .unwrap_or(Self::fixed(0));
+        }
+        if name.starts_with('/') || name.split('/').any(|part| part == ".." || part.is_empty()) {
+            return Self::fixed(0);
+        }
+        let dirs = [
+            std::env::var("TZDIR").ok(),
+            Some("/usr/share/zoneinfo".to_owned()),
+            Some("/usr/lib/zoneinfo".to_owned()),
+            Some("/usr/share/lib/zoneinfo".to_owned()),
+        ];
+        for dir in dirs.into_iter().flatten() {
+            let path = Path::new(&dir).join(name);
+            if let Ok(bytes) = fs::read(path)
+                && let Some(zone) = Self::from_tzif(&bytes)
+            {
+                return zone;
+            }
+        }
+        Self::fixed(0)
+    }
+
+    fn fixed(offset: i32) -> Self {
+        Self {
+            transitions: vec![],
+            initial: offset,
+        }
+    }
+
+    fn offset(&self, seconds: i64) -> i32 {
+        match self.transitions.partition_point(|(at, _)| *at <= seconds) {
+            0 => self.initial,
+            n => self
+                .transitions
+                .get(n - 1)
+                .map_or(self.initial, |(_, offset)| *offset),
+        }
+    }
+
+    fn date(&self, ms: u64) -> String {
+        let seconds = i64::try_from(ms / 1000).unwrap_or(i64::MAX);
+        let local = seconds.saturating_add(i64::from(self.offset(seconds)));
+        let (year, month, day) = civil(local.div_euclid(86_400));
+        format!("{year:04}-{month:02}-{day:02}")
+    }
+
+    fn from_tzif(bytes: &[u8]) -> Option<Self> {
+        let (next, first) = parse_tzif_block(bytes, 0, false)?;
+        if bytes.get(4).is_some_and(|version| *version >= b'2')
+            && let Some((_, second)) = parse_tzif_block(bytes, next, true)
+        {
+            return Some(second);
+        }
+        Some(first)
+    }
+}
+
+fn fixed_offset(text: &str) -> Option<i32> {
+    let (sign, rest) = match text.as_bytes().first()? {
+        b'+' => (1_i32, text.get(1..)?),
+        b'-' => (-1_i32, text.get(1..)?),
+        _ => {
+            let rest = text
+                .strip_prefix("UTC")
+                .or_else(|| text.strip_prefix("GMT"))
+                .or_else(|| text.strip_prefix("utc"))
+                .or_else(|| text.strip_prefix("gmt"))?;
+            match rest.as_bytes().first()? {
+                b'+' => (1_i32, rest.get(1..)?),
+                b'-' => (-1_i32, rest.get(1..)?),
+                _ => return None,
+            }
+        }
+    };
+    let (hours, minutes) = match rest.split_once(':') {
+        Some((hours, minutes)) => (hours, minutes),
+        None if rest.len() == 4 => (rest.get(..2)?, rest.get(2..)?),
+        None => (rest, "0"),
+    };
+    let hours: i32 = hours.parse().ok()?;
+    let minutes: i32 = minutes.parse().ok()?;
+    if hours > 24 || minutes > 59 {
+        return None;
+    }
+    Some(sign * (hours * 3600 + minutes * 60))
+}
+
+fn parse_tzif_block(bytes: &[u8], at: usize, wide: bool) -> Option<(usize, Zone)> {
+    let magic_end = at.checked_add(4)?;
+    if bytes.get(at..magic_end)? != b"TZif" {
+        return None;
+    }
+    let mut counts = [0_usize; 6];
+    for (i, count) in counts.iter_mut().enumerate() {
+        let start = at.checked_add(20)?.checked_add(i.checked_mul(4)?)?;
+        let raw: [u8; 4] = bytes.get(start..start.checked_add(4)?)?.try_into().ok()?;
+        *count = usize::try_from(u32::from_be_bytes(raw)).ok()?;
+    }
+    let [isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt] = counts;
+    let mut p = at.checked_add(20)?;
+    let time_size = if wide { 8 } else { 4 };
+    let mut times = Vec::with_capacity(timecnt.min(bytes.len()));
+    for _ in 0..timecnt {
+        let end = p.checked_add(time_size)?;
+        let raw = bytes.get(p..end)?;
+        let time = if wide {
+            i64::from_be_bytes(raw.try_into().ok()?)
+        } else {
+            i64::from(i32::from_be_bytes(raw.try_into().ok()?))
+        };
+        times.push(time);
+        p = end;
+    }
+    let indices = bytes.get(p..p.checked_add(timecnt)?)?;
+    p = p.checked_add(timecnt)?;
+    let mut offsets = Vec::with_capacity(typecnt.min(bytes.len()));
+    for _ in 0..typecnt {
+        let end = p.checked_add(4)?;
+        let raw: [u8; 4] = bytes.get(p..end)?.try_into().ok()?;
+        offsets.push(i32::from_be_bytes(raw));
+        p = end.checked_add(2)?;
+    }
+    let leap_size = if wide { 12 } else { 8 };
+    p = p
+        .checked_add(charcnt)?
+        .checked_add(leapcnt.checked_mul(leap_size)?)?
+        .checked_add(isstdcnt)?
+        .checked_add(isutcnt)?;
+    if p > bytes.len() {
+        return None;
+    }
+    let initial = offsets.first().copied().unwrap_or(0);
+    let mut transitions = Vec::with_capacity(timecnt.min(bytes.len()));
+    for (time, index) in times.into_iter().zip(indices.iter().copied()) {
+        let offset = *offsets.get(usize::from(index))?;
+        transitions.push((time, offset));
+    }
+    Some((p, Self { transitions, initial }))
+}
+
+/// Days since 1970-01-01 to a Gregorian year, month and day.
+fn civil(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    (y + i64::from(month <= 2), month, day)
+}
+
 impl Metrics {
     /// `entries` are in order within each item. Only rounds taken at `since` or later count.
-    pub fn of(entries: &[Entry], since: u64, now: u64) -> Self {
+    pub fn of(entries: &[Entry], since: u64, now: u64, zone: impl AsRef<str>) -> Self {
         let mut rounds: Vec<Round> = vec![];
         for (n, entry) in entries.iter().enumerate() {
             if let Event::Admitted { labels, .. } | Event::Relabelled { labels, .. } = &entry.event {
@@ -203,12 +659,19 @@ impl Metrics {
             }
         }
         rounds.retain(|round| round.taken >= since);
+        let zone = Zone::parse(zone.as_ref());
+        let days = days(&rounds, &zone);
         Self {
             format: FORMAT,
             total: total(&rounds),
             models: models(&rounds),
+            days,
             rounds,
         }
+    }
+
+    pub fn of_with_zone(entries: &[Entry], since: u64, now: u64, zone: &str) -> Self {
+        Self::of(entries, since, now, zone)
     }
 }
 
@@ -230,6 +693,9 @@ fn land_the_round_of(head: &str, rounds: &mut Vec<Round>) {
     (landed.ended, landed.why, landed.again) = (None, None, true);
     for round in later {
         landed.drafts += round.drafts;
+        landed.started = landed.started.or(round.started);
+        landed.failed_review |= round.failed_review;
+        landed.works.extend(round.works);
         landed.sessions.extend(round.sessions);
         for failed in round.failures {
             landed.faults.add(failed.fault);
@@ -266,6 +732,10 @@ impl Round {
             sessions: vec![],
             versions: vec![],
             again: false,
+            repository: entry.id.repo().to_owned(),
+            started: None,
+            works: vec![],
+            failed_review: false,
         }
     }
 
@@ -295,7 +765,10 @@ impl Round {
             _ => (self.trouble, self.tries) = (None, 0),
         }
         match &entry.event {
-            Event::Started { wishes, .. } => self.again |= *wishes > 0,
+            Event::Started { wishes, .. } => {
+                self.started.get_or_insert(entry.at);
+                self.again |= *wishes > 0;
+            }
             Event::Committed {
                 head,
                 files,
@@ -319,13 +792,66 @@ impl Round {
                     added: *added,
                 });
             }
-            Event::Worked(work) => self.sessions.push(work.clone()),
-            Event::Failed { fault, .. } => {
+            Event::Worked(work) => {
+                self.sessions.push(work.clone());
+                let mut verdict = None;
+                if work.role == Role::Reviewer
+                    && let Some(findings) = work.findings
+                {
+                    let pass = findings == 0;
+                    if !pass {
+                        self.failed_review = true;
+                    }
+                    verdict = Some((pass, findings));
+                }
+                self.works.push(TimedWork {
+                    at: entry.at,
+                    work: work.clone(),
+                    verdict,
+                });
+            }
+            Event::Approved { .. } => {
+                if let Some(last) = self
+                    .works
+                    .iter_mut()
+                    .rev()
+                    .find(|one| one.work.role == Role::Reviewer && one.verdict.is_none())
+                {
+                    last.verdict = Some((true, 0));
+                }
+            }
+            Event::Failed { fault, detail, .. } => {
                 self.faults.add(*fault);
                 self.failures.push(Failed {
                     stage: before,
                     fault: *fault,
                 });
+                if matches!(fault, Fault::Draft(Draft::ReviewFindings)) {
+                    self.failed_review = true;
+                    if let Some(last) = self
+                        .works
+                        .iter_mut()
+                        .rev()
+                        .find(|one| one.work.role == Role::Reviewer && one.verdict.is_none())
+                    {
+                        let findings = last.work.findings.unwrap_or_else(|| {
+                            u32::try_from(detail.lines().filter(|line| !line.trim().is_empty()).count())
+                                .unwrap_or(u32::MAX)
+                        });
+                        last.verdict = Some((false, findings));
+                    }
+                }
+                if matches!(fault, Fault::Ours(Ours::NoVerdict))
+                    && let Some(last) = self
+                        .works
+                        .iter_mut()
+                        .rev()
+                        .find(|one| one.work.role == Role::Reviewer)
+                    && last.verdict == Some((true, 0))
+                    && last.work.findings == Some(0)
+                {
+                    last.verdict = None;
+                }
             }
             Event::Stopped { why } => self.why = Some(*why),
             Event::CaughtUp { head } => {
@@ -665,7 +1191,7 @@ mod tests {
         };
         let paid = work(Role::Writer, "a \"b\"\\c", Some(1_500_000));
         let all = entries("o/r#1", &[admitted, started, paid, work(Role::Writer, "x", None)]);
-        let text = Metrics::of(&all, 0, 9000).prometheus();
+        let text = Metrics::of(&all, 0, 9000, "UTC").prometheus();
         for line in [
             "# TYPE shipru_issues_ended_total counter",
             "shipru_issues_open 1",
@@ -719,7 +1245,7 @@ mod tests {
         let same = [&drafted[..4], &[committed("a")]].concat();
         for (between, drafts) in [(twice, 1), (drafted, 2), (replaced, 2), (same, 2)] {
             let events = [&first[..], &between, std::slice::from_ref(&merged)].concat();
-            let metrics = Metrics::of(&entries("o/r#1", &events), 0, 9000);
+            let metrics = Metrics::of(&entries("o/r#1", &events), 0, 9000, "UTC");
             assert_eq!((metrics.total.landed, metrics.total.withdrawn), (1, 0));
             assert_eq!((metrics.rounds[0].edited, metrics.rounds[0].drafts), (false, drafts));
             let good = metrics.models.iter().find(|one| one.model == "good").unwrap();
@@ -778,7 +1304,7 @@ mod tests {
                 merged(second),
             ];
             let events = [std::slice::from_ref(&admitted), &first[..], &rest].concat();
-            let total = Metrics::of(&entries("o/r#1", &events), 0, 9000).total;
+            let total = Metrics::of(&entries("o/r#1", &events), 0, 9000, "UTC").total;
             assert_eq!((total.landed, total.unaided), (1, unaided), "{first:?}");
         }
         let asked = Event::Started {
@@ -791,7 +1317,7 @@ mod tests {
         };
         let passed = Event::CheckPassed { head: "b".into() };
         let events = [admitted, asked, committed("b"), passed, approved, merged("b")];
-        let total = Metrics::of(&entries("o/r#1", &events), 0, 9000).total;
+        let total = Metrics::of(&entries("o/r#1", &events), 0, 9000, "UTC").total;
         assert_eq!((total.landed, total.unaided), (1, 0));
     }
 
@@ -860,7 +1386,7 @@ mod tests {
 
         let Metrics {
             total, models, rounds, ..
-        } = Metrics::of(&all, 0, 9000);
+        } = Metrics::of(&all, 0, 9000, "UTC");
         assert_eq!(
             (total.taken, total.landed, total.unaided, total.unfinished),
             (3, 2, 1, 1)
@@ -900,11 +1426,11 @@ mod tests {
         );
         assert_eq!(rounds[0].seconds.values().sum::<u64>(), 16);
         assert_eq!(rounds[2].seconds["ready"], 9, "the wait until now is missing");
-        assert!(Metrics::of(&all, 1, 9000).rounds.is_empty());
+        assert!(Metrics::of(&all, 1, 9000, "UTC").rounds.is_empty());
 
         // What still goes wrong shows, and what is over doesn't.
         let stuck = &all[..7];
-        let round = &Metrics::of(stuck, 0, 9000).rounds[0];
+        let round = &Metrics::of(stuck, 0, 9000, "UTC").rounds[0];
         assert_eq!((round.trouble, round.tries), (Some(Ours::AgentStopped), 1));
         assert_eq!((rounds[0].trouble, rounds[0].tries), (None, 0));
     }
