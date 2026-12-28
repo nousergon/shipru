@@ -55,7 +55,12 @@ pub enum Event {
     /// The code at this commit already did what the issue asks, and that was reviewed. Nothing was merged.
     AlreadyDone { head: String },
     /// The pull request that somebody offered has its answer.
-    Answered { head: String },
+    Answered {
+        head: String,
+        /// The label at that time: put on again before the answer, it asked for no other.
+        #[serde(default)]
+        label: Option<String>,
+    },
     /// The operator's own program has the verdict on this commit, for this pull request.
     Told { head: String, pull: u64 },
     /// Two weeks after it landed: how many of the lines it added were still there, unchanged.
