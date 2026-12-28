@@ -112,7 +112,8 @@ impl Reader {
         Ok(replay(&self.0, &id.to_string(), |_| ())?.map(|(item, _)| item))
     }
 
-    /// The items Shipru still has work on, oldest first.
+    /// The items Shipru still has work on. Whoever asked first comes first, and an item that was asked for anew waits
+    /// behind the others.
     pub fn unfinished(&self) -> Result<Vec<Waiting>, Error> {
         let mut latest = self.0.prepare_cached(
             "SELECT e.item, e.to_stage, taken.event ->> 'labels', taken.at,
@@ -123,7 +124,7 @@ impl Reader {
                  SELECT max(seq) FROM entry WHERE item = e.item AND kind IN ('admitted', 'relabelled', 'offered')
              )
              WHERE e.seq = (SELECT max(seq) FROM entry WHERE item = e.item)
-             ORDER BY (SELECT min(id) FROM entry WHERE item = e.item)",
+             ORDER BY taken.id",
         )?;
         let mut rows = latest.query([])?;
         let mut waiting = vec![];

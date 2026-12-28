@@ -184,3 +184,21 @@ fn a_kill_leaves_the_ledger_locked_or_broken() {
     child.wait().unwrap();
     assert_eq!(Ledger::open(&path).unwrap().verify().unwrap()[&Stage::Ready], 1);
 }
+
+#[test]
+fn whoever_asks_again_overtakes_those_who_wait() {
+    let (_dir, path) = file();
+    let mut ledger = Ledger::open(&path).unwrap();
+    let offered = |head: &str| Event::Offered {
+        label: "1".into(),
+        labels: vec![],
+        head: head.into(),
+        families: vec![],
+    };
+    ledger.record(&item(1), &offered("a")).unwrap();
+    ledger.record(&item(2), &offered("b")).unwrap();
+    ledger.record(&item(1), &offered("c")).unwrap();
+    let waiting = ledger.unfinished().unwrap();
+    let numbers: Vec<_> = waiting.iter().map(|waiting| waiting.id.number()).collect();
+    assert_eq!(numbers, [2, 1]);
+}
