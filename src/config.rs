@@ -575,7 +575,9 @@ impl Config {
         }
         let rules = self.roles.rules_file.as_ref().map(|file| {
             let bad = |why: &str| wrong(format!("rules_file {} {why}", file.display()));
-            let name = plain(file).ok_or_else(|| bad("has to have a plain name and be no link"))?;
+            // A link on the way there could be turned to other rules without a change to a file of this name.
+            let straight = plain(file).filter(|_| !file.ancestors().any(Path::is_symlink));
+            let name = straight.ok_or_else(|| bad("has to have a plain name, with no link on the way there"))?;
             let text = fs::read_to_string(file).map_err(|error| bad(&format!("can't be read: {error}")))?;
             Ok::<_, Error>((name, text))
         });

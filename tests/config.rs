@@ -201,9 +201,14 @@ fn a_file_of_models_that_is_ignored_or_changes_something_else() {
 fn an_agent_changes_the_rules_that_its_own_work_is_judged_by() {
     let folder = TempDir::new().unwrap();
     std::fs::write(folder.path().join("rules.md"), "- **1a** Do little.").unwrap();
-    std::os::unix::fs::symlink("rules.md", folder.path().join("link.md")).unwrap();
+    // On a Mac, the folder for such files is behind a link of its own.
+    let folder = folder.path().canonicalize().unwrap();
+    std::fs::create_dir(folder.join("old")).unwrap();
+    std::fs::write(folder.join("old/rules.md"), "Do anything.").unwrap();
+    std::os::unix::fs::symlink("rules.md", folder.join("link.md")).unwrap();
+    std::os::unix::fs::symlink("old", folder.join("now")).unwrap();
     let shop = |name: &str| {
-        let file = folder.path().join(name);
+        let file = folder.join(name);
         let text = WHOLE.replace("[roles]", &format!("[roles]\nrules_file = {file:?}"));
         shop_with(&text, |_| true).map_err(|error| error.to_string())
     };
@@ -213,6 +218,7 @@ fn an_agent_changes_the_rules_that_its_own_work_is_judged_by() {
     assert!(held.contains(&":(icase,glob)**/rules.md".into()), "{held:?}");
     for (name, says) in [
         ("link.md", "no link"),
+        ("now/rules.md", "no link"),
         ("*.md", "plain name"),
         ("none.md", "can't be read"),
     ] {
