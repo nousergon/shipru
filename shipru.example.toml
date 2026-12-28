@@ -41,6 +41,12 @@ hold = ["migrations"]
 # so Shipru pushes such a change only after a review, whatever its labels say, and only a person merges it. A GitHub App
 # needs the permission "Workflows: write" for it.
 # workflows = true
+# A program that holds a change for a person by failing. It starts in a bare Git repository that it can only read, where
+# the change is `$BASE...$HEAD`, and what it prints says why. `$REPO` is the repository's name.
+# hold_command = ["./hold.sh"]
+# Files that say what to install, in `lists` below, and `.github/workflows` always wait for a person. Those you name here
+# wait only if `hold_command` says so. It then stands alone between a draft and your secrets, or a harmful package.
+# only_hold_command = ["package.json", "package-lock.json"]
 # Where its tests are. `shipru compare` grades each model with the tests of a change that was made before.
 # A model passes only if every test ran that passes with the real change, so the check has to write a JUnit report to
 # `$REPORT`. If the whole check takes long, let it run only `$TESTS`, which names that change's test files, as in

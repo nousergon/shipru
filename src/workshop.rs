@@ -93,6 +93,8 @@ pub struct Project {
     pub hold: Vec<String>,
     /// A program that looks at a change, and holds it for a person by failing. What it prints says why.
     pub hold_command: Vec<String>,
+    /// Folders and files that wait for a person only if that program says so.
+    pub only_hold_command: Vec<String>,
     /// Whether a draft may change GitHub's workflow files.
     pub workflows: bool,
     /// Where its tests are, for comparing models.
@@ -109,8 +111,8 @@ pub struct Project {
 #[derive(Debug, Clone)]
 pub struct Install {
     pub command: String,
-    /// Files that say what to install. A person merges a change to them. Its check runs without what it adds, because
-    /// whatever the install command runs has a network.
+    /// Files that say what to install. A person merges a change to them, unless `only_hold_command` names them. Its check
+    /// runs without what it adds, because whatever the install command runs has a network.
     pub lists: Vec<String>,
     pub hosts: Vec<Host>,
 }
@@ -419,8 +421,13 @@ impl<S: Source> Workshop for Shop<S> {
         let (repo, default) = self.update(id)?;
         let project = self.project(id)?;
         let lists = project.install.iter().flat_map(|install| &install.lists);
-        let places: Vec<String> = project.hold.iter().chain(lists).cloned().collect();
-        let mut held = repo.touched(&default, head, &places)?;
+        let places: Vec<String> = lists.cloned().chain([".github".into()]).collect();
+        let judged = repo.touched(&default, head, &project.only_hold_command)?;
+        let mut held = repo.touched(&default, head, &project.hold)?;
+        let more = repo.touched(&default, head, &places)?;
+        held.extend(more.into_iter().filter(|file| !judged.contains(file)));
+        held.sort();
+        held.dedup();
         if let Some((program, args)) = project.hold_command.split_first() {
             let room = self.room(id, "hold")?;
             let sandbox = Sandbox {
