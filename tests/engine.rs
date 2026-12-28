@@ -295,9 +295,9 @@ impl Workshop for &World {
     fn writers(&self, _: &ItemId) -> Result<Vec<String>, Trouble> {
         Ok(self.call(|s| s.wrote.clone()))
     }
-    fn start_again(&self, _: &ItemId) -> Result<(), Trouble> {
+    fn start_again(&self, _: &ItemId) -> Result<bool, Trouble> {
         self.call(|s| s.wrote.clear());
-        Ok(())
+        Ok(true)
     }
     fn changes_workflows(&self, _: &ItemId, _: &str) -> Result<bool, Failure> {
         Ok(self.call(|s| s.held.iter().any(|file| file.starts_with(".github/workflows"))))
@@ -831,7 +831,7 @@ fn a_draft_that_reviews_turned_down_twice_is_mended_for_ever() {
     ] {
         for calls in 0.. {
             let mut setup = Setup::new();
-            setup.settings.attempts = 5;
+            setup.settings.attempts = 2;
             setup.world.state().reviews = [last.clone(), vec![fail("c"), fail("b")]].concat();
             setup.world.state().fuse = Some((calls, true));
             let crashed = catch_unwind(AssertUnwindSafe(|| setup.drive())).is_err();

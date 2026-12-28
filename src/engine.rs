@@ -220,8 +220,9 @@ pub trait Workshop: Sync {
     fn held(&self, id: &ItemId, head: &str) -> Result<Vec<String>, Failure>;
     /// Every agent that wrote into the branch of this item. A new draft builds on the last one.
     fn writers(&self, id: &ItemId) -> Result<Vec<String>, Trouble>;
-    /// Lets the next draft begin from the default branch, with nothing of the last one.
-    fn start_again(&self, id: &ItemId) -> Result<(), Trouble>;
+    /// Lets the next draft begin from the default branch, with nothing of the last one. `false` if that would drop what a
+    /// person wrote.
+    fn start_again(&self, id: &ItemId) -> Result<bool, Trouble>;
     /// Whether it changes workflow files. GitHub runs those with the repository's secrets as soon as they are pushed, so
     /// nothing may leave this machine before a review has passed it.
     fn changes_workflows(&self, id: &ItemId, head: &str) -> Result<bool, Failure>;
@@ -873,14 +874,14 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
     }
 
     fn draft(&self, id: &ItemId, item: &Item, issue: &Issue) -> Result<Next, Interrupted> {
-        if item.failed_drafts >= self.settings.attempts {
-            return self.stop(id, item, StopReason::OutOfAttempts);
-        }
         // A version that needs a third repair has the wrong design, and each repair adds to it.
         let anew = self.is_turned_down(item);
         if anew && !item.given_up.is_empty() {
             self.workshop.start_again(id)?;
             return self.stop(id, item, StopReason::TurnedDown);
+        }
+        if !anew && item.failed_drafts >= self.settings.attempts {
+            return self.stop(id, item, StopReason::OutOfAttempts);
         }
         // A draft that nobody may review can't land, so it isn't written. It builds on what others wrote before it.
         let wrote = if anew { vec![] } else { self.workshop.writers(id)? };
@@ -911,8 +912,8 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             return Ok(Next::Later);
         };
 
-        if anew {
-            self.workshop.start_again(id)?;
+        if anew && !self.workshop.start_again(id)? {
+            return self.stop(id, item, StopReason::TurnedDown);
         }
         let item = self.record(
             id,
@@ -1397,7 +1398,7 @@ fn explain(why: StopReason, last: &str) -> String {
     let (what, next) = match why {
         StopReason::OutOfAttempts => ("every draft failed", "Make the issue clearer or smaller"),
         StopReason::TurnedDown => (
-            "reviews turned down this change, and also the version that began anew",
+            "reviews turned this change down as often as they may",
             "Think the issue through again or split it",
         ),
         StopReason::NoAgent => (

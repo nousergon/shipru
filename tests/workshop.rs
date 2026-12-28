@@ -569,13 +569,16 @@ fn a_writer_is_forgotten_whose_lines_the_next_draft_keeps() {
     );
     git(&repo, &["update-ref", draft, old.trim()]);
     assert_eq!(writers(&setup), ["fake", "other", "?"]);
+    // It may be a person's, so a change that begins anew doesn't drop it.
+    assert!(!setup.shop.start_again(&setup.id).unwrap());
+    assert_eq!(writers(&setup), ["fake", "other", "?"]);
 }
 
 #[test]
 fn a_change_that_begins_anew_keeps_the_last_draft_or_its_writer() {
     let mut setup = Setup::new("echo mine > kept.txt; echo new > new.txt", "Done");
     let given_up = setup.written().head;
-    setup.shop.start_again(&setup.id).unwrap();
+    assert!(setup.shop.start_again(&setup.id).unwrap());
     assert!(setup.shop.writers(&setup.id).unwrap().is_empty());
 
     let issue = Issue {

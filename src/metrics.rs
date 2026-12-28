@@ -106,6 +106,8 @@ pub struct Total {
     pub taken: u32,
     pub landed: u32,
     pub unaided: u32,
+    /// Issues whose change was begun anew, because reviews had turned its first version down.
+    pub redone: u32,
     /// The code already did what the issue asks, and a reviewer agreed.
     pub already_done: u32,
     /// Other people's pull requests that got a review. They are in no other number here but the faults of ours and `used`.
@@ -362,6 +364,7 @@ impl fmt::Display for Metrics {
             taken,
             landed,
             unaided,
+            redone,
             already_done,
             stopped,
             withdrawn,
@@ -370,7 +373,7 @@ impl fmt::Display for Metrics {
         } = self.total;
         writeln!(
             out,
-            "{taken} taken: {landed} landed ({unaided} unaided), {already_done} already done, {stopped} stopped, {withdrawn} withdrawn, {unfinished} unfinished"
+            "{taken} taken: {landed} landed ({unaided} unaided), {already_done} already done, {stopped} stopped, {withdrawn} withdrawn, {unfinished} unfinished. {redone} begun anew"
         )?;
         let Faults { ours, draft, issue } = self.total.faults;
         writeln!(out, "Failures: {ours} ours, {draft} the draft's, {issue} the issue's")?;
@@ -453,6 +456,8 @@ impl Metrics {
         );
         let help = "Issues that landed without anyone's help.";
         family("issues_unaided_total", "counter", help, one(total.unaided));
+        let help = "Issues begun anew, because reviews had turned the first version down.";
+        family("issues_redone_total", "counter", help, one(total.redone));
         family(
             "issues_open",
             "gauge",
@@ -553,6 +558,7 @@ fn total(rounds: &[Round]) -> Total {
         }
         total.taken += 1;
         total.unaided += u32::from(round.unaided);
+        total.redone += u32::from(round.redone);
         let landed = round.stage == Stage::Landed.name();
         *(match round.stage {
             _ if landed => &mut total.landed,
@@ -794,7 +800,7 @@ mod tests {
         let asked = Event::Started {
             writer: "a".into(),
             wishes: 1,
-            anew: false,
+            anew: true,
         };
         let approved = Event::Approved {
             head: "b".into(),
@@ -803,7 +809,7 @@ mod tests {
         let passed = Event::CheckPassed { head: "b".into() };
         let events = [admitted, asked, committed("b"), passed, approved, merged("b")];
         let total = Metrics::of(&entries("o/r#1", &events), 0, 9000).total;
-        assert_eq!((total.landed, total.unaided), (1, 0));
+        assert_eq!((total.landed, total.unaided, total.redone), (1, 0, 1));
     }
 
     #[test]

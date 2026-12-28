@@ -414,7 +414,7 @@ impl<S: Source> Workshop for Shop<S> {
         self.update(id)?.0.kept(commit, then)
     }
 
-    fn start_again(&self, id: &ItemId) -> Result<(), Trouble> {
+    fn start_again(&self, id: &ItemId) -> Result<bool, Trouble> {
         let (repo, default) = self.update(id)?;
         repo.start_again(&id.key(), &default)
     }

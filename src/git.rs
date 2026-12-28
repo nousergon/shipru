@@ -24,6 +24,8 @@ use crate::engine::{Change, Trouble};
 
 /// How much history an agent gets to read.
 const HISTORY: &str = "50";
+/// Who wrote a commit that doesn't say it, such as a person's.
+const UNKNOWN: &str = "?";
 /// Git's own name for a folder with nothing in it.
 const EMPTY: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 /// Where GitHub's workflow files are.
@@ -135,16 +137,21 @@ impl Repo {
         self.join(&format!("{default}^{{tree}}"), last, default)
     }
 
-    /// Lets the next draft begin from the default branch.
-    pub fn start_again(&self, key: &str, default: &str) -> Result<(), Trouble> {
-        match self.last(key)? {
-            Some(last) => self.forget(key, &self.over(&last, default)?),
-            None => Ok(()),
+    /// Lets the next draft begin from the default branch. `false` if a person wrote into the issue's branch: their work is
+    /// never dropped.
+    pub fn start_again(&self, key: &str, default: &str) -> Result<bool, Trouble> {
+        let Some(last) = self.last(key)? else {
+            return Ok(true);
+        };
+        if self.writers(key)?.iter().any(|writer| writer == UNKNOWN) {
+            return Ok(false);
         }
+        self.forget(key, &self.over(&last, default)?)?;
+        Ok(true)
     }
 
     /// Who wrote what an issue's branch holds, as each commit says in its message. The next draft builds on all of it.
-    /// One that doesn't say it, such as one of a release before 0.1, gives "?".
+    /// One that doesn't say it, such as one of a release before 0.1, gives `UNKNOWN`.
     pub fn writers(&self, key: &str) -> Result<Vec<String>, Trouble> {
         let Some(last) = self.last(key)? else {
             return Ok(vec![]);
@@ -175,7 +182,7 @@ impl Repo {
         for line in names.lines() {
             let name = Some(line.trim_start_matches("by").trim())
                 .filter(|name| !name.is_empty())
-                .unwrap_or("?");
+                .unwrap_or(UNKNOWN);
             if !writers.iter().any(|known| known == name) {
                 writers.push(name.to_owned());
             }
