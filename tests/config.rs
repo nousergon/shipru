@@ -14,6 +14,10 @@ fn shop(text: &str) -> Result<Shop<()>, Error> {
 }
 
 fn shop_with(text: &str, has: impl Fn(&str) -> bool) -> Result<Shop<()>, Error> {
+    shop_of(&Config::read(text)?, has)
+}
+
+fn shop_of(config: &Config, has: impl Fn(&str) -> bool) -> Result<Shop<()>, Error> {
     let bin = TempDir::new().unwrap();
     for program in ["codex-acp", "pi", "pi-acp"] {
         std::fs::write(bin.path().join(program), "").unwrap();
@@ -23,7 +27,6 @@ fn shop_with(text: &str, has: impl Fn(&str) -> bool) -> Result<Shop<()>, Error> 
         _ if !has(name) => None,
         _ => Some(format!("the {name}")),
     };
-    let config = Config::read(text)?;
     config.shop(&config.with_a_role(), (), Arc::default(), variable)
 }
 
@@ -159,10 +162,21 @@ fn a_file_of_models_that_is_ignored_or_changes_something_else() {
     };
     let (rest, models) = WHOLE.split_at(start);
     assert_eq!(open(rest, models).unwrap(), ["codex", "deepseek"]);
+    let shop = shop_of(&Config::open(&main).unwrap(), |_| true).unwrap();
+    let hold = &shop.projects.values().next().unwrap().hold;
+    for path in ["models.toml", "**/models.toml"] {
+        assert!(hold.contains(&path.to_owned()), "only a person merges {path}: {hold:?}");
+    }
+    // A table on one line stands at the top of its own file, not in the last table of the other.
+    let one_line = toml::from_str::<toml::Table>(models).unwrap();
+    let one_line: String = one_line
+        .iter()
+        .map(|(name, value)| format!("{name} = {value}\n"))
+        .collect();
+    assert_eq!(open(rest, &one_line).unwrap(), ["codex", "deepseek"]);
     for (rest, models, says) in [
-        (WHOLE, models, "duplicate key"),
-        (rest, "level = \"land\"", "models.toml: "),
-        (rest, "[agents]\n[limits]\n[roles]", "unknown field `limits`"),
+        (WHOLE, models, "stands in both files"),
+        (rest, "level = \"land\"", "models.toml: level belongs"),
         (rest, "[agents]", "missing field `roles`"),
     ] {
         let error = open(rest, models).expect_err(says);

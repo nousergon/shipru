@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use serde::{Deserialize, de::IgnoredAny};
+use serde::Deserialize;
 use shipru_core::ItemId;
 use thiserror::Error;
 
@@ -280,16 +280,7 @@ impl AgentSettings {
 }
 
 /// What `models_file` may hold.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Models {
-    #[serde(default, rename = "router")]
-    _router: IgnoredAny,
-    #[serde(rename = "agents")]
-    _agents: IgnoredAny,
-    #[serde(rename = "roles")]
-    _roles: IgnoredAny,
-}
+const MODELS: [&str; 3] = ["router", "agents", "roles"];
 
 impl Config {
     /// The settings in this file, and in the one that it names.
@@ -298,18 +289,39 @@ impl Config {
             fs::read_to_string(path)
                 .map_err(|error| wrong(format!("the settings {} can't be read: {error}", path.display())))
         };
-        let mut text = read(path)?;
-        let settings = toml::from_str::<toml::Table>(&text)?;
-        if let Some(file) = settings.get("models_file").and_then(toml::Value::as_str) {
-            let models = read(&path.with_file_name(file))?;
-            toml::from_str::<Models>(&models).map_err(|error| wrong(format!("{file}: {error}")))?;
-            text = format!("{text}\n{models}");
+        let text = read(path)?;
+        let mut settings: toml::Table = toml::from_str(&text)?;
+        let Some(file) = settings
+            .get("models_file")
+            .and_then(toml::Value::as_str)
+            .map(str::to_owned)
+        else {
+            return Self::read(&text);
+        };
+        if file.contains('/') {
+            return Err(wrong(format!(
+                "models_file = {file:?} has to stand beside the settings"
+            )));
         }
-        Self::read(&text)
+        let models: toml::Table =
+            toml::from_str(&read(&path.with_file_name(&file))?).map_err(|error| wrong(format!("{file}: {error}")))?;
+        for (name, value) in models {
+            if !MODELS.contains(&name.as_str()) {
+                return Err(wrong(format!("{file}: {name} belongs in the other file")));
+            }
+            if settings.insert(name.clone(), value).is_some() {
+                return Err(wrong(format!("{name} stands in both files")));
+            }
+        }
+        settings.try_into::<Self>()?.checked()
     }
 
     pub fn read(text: &str) -> Result<Self, Error> {
-        let config: Self = toml::from_str(text)?;
+        toml::from_str::<Self>(text)?.checked()
+    }
+
+    fn checked(self) -> Result<Self, Error> {
+        let config = self;
         for name in config.roles.write.iter().chain(&config.roles.review) {
             config.agent(name)?;
         }
@@ -553,7 +565,11 @@ impl Config {
                 hold: ALWAYS_HELD
                     .iter()
                     .map(ToString::to_string)
-                    .chain(self.models_file.iter().map(|file| format!("**/{file}")))
+                    .chain(
+                        self.models_file
+                            .iter()
+                            .flat_map(|file| [file.clone(), format!("**/{file}")]),
+                    )
                     .chain(repo.hold.clone())
                     .collect(),
                 hold_command: repo.hold_command.clone(),
