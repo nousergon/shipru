@@ -28,11 +28,7 @@ use crate::{
 };
 
 /// Files that decide what may merge, so no agent's change to them merges by itself. The same goes for `.github`.
-const ALWAYS_HELD: [&str; 3] = [
-    ":(icase,glob)CODEOWNERS",
-    ":(icase,glob)docs/CODEOWNERS",
-    ":(icase,glob)**/shipru.toml",
-];
+const ALWAYS_HELD: [&str; 4] = ["CODEOWNERS", "docs/CODEOWNERS", "shipru.toml", "**/shipru.toml"];
 
 #[derive(Debug, Error)]
 pub enum Error {
