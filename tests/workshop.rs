@@ -65,8 +65,9 @@ impl Setup {
         let project = Project {
             check: "echo checking; grep -q . kept.txt".into(),
             env: vec![],
-            hold: vec![".github".into(), "*.lock".into()],
+            hold: vec!["*.lock".into()],
             hold_command: vec![],
+            only_hold_command: vec![],
             workflows: false,
             tests: vec![],
             test_settings: vec![],
@@ -852,6 +853,23 @@ fn a_change_to_the_rules_that_merges_by_itself() {
     let head = setup.written().head;
     let held = setup.shop.held(&setup.id, &head).unwrap();
     assert_eq!(held, [".github/dependabot.yml", "a/b.lock"]);
+
+    // Left to a program. What decides who may merge isn't, whatever the settings say.
+    setup.shop.projects.get_mut("o/r").unwrap().workflows = true;
+    setup.act("mkdir .github/workflows; echo x > .github/workflows/ci.yml; echo x > .github/CODEOWNERS");
+    let head = setup.written().head;
+    assert_eq!(setup.shop.held(&setup.id, &head).unwrap().len(), 4);
+    let project = setup.shop.projects.get_mut("o/r").unwrap();
+    let install = Install {
+        command: "true".into(),
+        lists: vec!["*.yml".into()],
+        hosts: vec![],
+    };
+    project.install = Some(install);
+    project.only_hold_command = vec!["*.yml".into(), ".github/workflows".into()];
+    let held = setup.shop.held(&setup.id, &head).unwrap();
+    assert_eq!(held, [".github/CODEOWNERS", ".github/dependabot.yml", "a/b.lock"]);
+
     setup.act("rm -r .github a; echo x > new.txt");
     let head = setup.written().head;
     assert!(setup.shop.held(&setup.id, &head).unwrap().is_empty());

@@ -58,6 +58,16 @@ fn a_setting_that_is_misspelled_or_can_not_work() {
             "[linear]\nkey_env = \"K\"\npeople = []\nteams = { ENG = \"o/r\" }\n[router]",
             "linear.teams.ENG: o/r has no [[repo]]",
         ),
+        (
+            "# only_hold_command = [\"package.json\"",
+            "only_hold_command = [\"package.json\"",
+            "needs a hold_command",
+        ),
+        (
+            "# only_hold_command = [\"package.json\"",
+            "only_hold_command = [\"CODEOWNERS\"",
+            "not \"CODEOWNERS\"",
+        ),
     ] {
         let text = WHOLE.replace(from, to);
         assert!(refusal(&text).contains(says), "{}", refusal(&text));

@@ -19,6 +19,7 @@ use crate::{
     alone,
     compare::Choice,
     engine::{Agent, ReviewBy, Settings},
+    git::WORKFLOWS,
     github::{self, App, Github, Labels, Linear, SignIn},
     installed,
     pi::{self, Price},
@@ -26,14 +27,8 @@ use crate::{
     workshop::{Install, Limits, Program, Project, Shop, SignInFile},
 };
 
-/// Files that decide what may merge, so no agent's change to them merges by itself.
-const ALWAYS_HELD: [&str; 5] = [
-    ".github",
-    "CODEOWNERS",
-    "docs/CODEOWNERS",
-    "shipru.toml",
-    "**/shipru.toml",
-];
+/// Files that decide what may merge, so no agent's change to them merges by itself. The same goes for `.github`.
+const ALWAYS_HELD: [&str; 4] = ["CODEOWNERS", "docs/CODEOWNERS", "shipru.toml", "**/shipru.toml"];
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -141,7 +136,7 @@ struct Repository {
     /// command writes to and the others read.
     #[serde(default)]
     env: BTreeMap<String, String>,
-    /// Folders, files and patterns that only a person may merge a change to, besides `ALWAYS_HELD`.
+    /// Folders, files and patterns that only a person may merge a change to, besides `ALWAYS_HELD` and `.github`.
     #[serde(default)]
     hold: Vec<String>,
     /// A program and its arguments. It starts in a bare Git repository that it can only read, where the change is
@@ -152,6 +147,9 @@ struct Repository {
     /// Lets a draft change GitHub's workflow files. Nothing of it is pushed before a review, and a person merges it.
     #[serde(default)]
     workflows: bool,
+    /// What waits for a person only if `hold_command` says so: files of `install.lists`, and `WORKFLOWS`.
+    #[serde(default)]
+    only_hold_command: Vec<String>,
     /// Where its tests are: folders, files and patterns. Only `shipru compare` needs it.
     #[serde(default)]
     tests: Vec<String>,
@@ -301,6 +299,20 @@ impl Config {
             }
             if repo.workflows && config.roles.review_by == ReviewBy::Off {
                 return Err(wrong("workflows = true needs a review, and review_by is \"off\""));
+            }
+            let lists = repo.install.iter().flat_map(|install| &install.lists);
+            let known: Vec<_> = lists.map(String::as_str).chain([WORKFLOWS]).collect();
+            if let Some(other) = repo
+                .only_hold_command
+                .iter()
+                .find(|file| !known.contains(&file.as_str()))
+            {
+                return Err(wrong(format!(
+                    "only_hold_command may name files of install.lists and {WORKFLOWS:?}, not {other:?}"
+                )));
+            }
+            if repo.hold_command.is_empty() && !repo.only_hold_command.is_empty() {
+                return Err(wrong("only_hold_command needs a hold_command"));
             }
             let same = |other: &&Repository| other.name.eq_ignore_ascii_case(&repo.name);
             if config.repo.iter().filter(same).count() > 1 {
@@ -503,6 +515,7 @@ impl Config {
                     .chain(repo.hold.clone())
                     .collect(),
                 hold_command: repo.hold_command.clone(),
+                only_hold_command: repo.only_hold_command.clone(),
                 workflows: repo.workflows,
                 tests: repo.tests.clone(),
                 test_settings: repo.test_settings.clone(),
