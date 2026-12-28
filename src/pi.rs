@@ -21,7 +21,8 @@ pub struct Price {
 
 /// Pi's own settings files, with the router as its only provider.
 pub fn files(url: &str, key_variable: Option<&str>, model: &str, price: Option<Price>) -> [(&'static str, String); 2] {
-    let mut entry = json!({ "id": model });
+    // Pi's own default, 16384, ends a session in the middle of a long thought.
+    let mut entry = json!({ "id": model, "maxTokens": 65536 });
     if let Some(Price { input, output, cached }) = price {
         entry["cost"] = json!({ "input": input, "output": output, "cacheRead": cached, "cacheWrite": input });
     }

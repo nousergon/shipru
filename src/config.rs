@@ -279,7 +279,7 @@ impl AgentSettings {
     }
 }
 
-/// What `models_file` may hold.
+/// What `models_file` may hold, besides tables for other programs, whose names begin with `x-`.
 const MODELS: [&str; 3] = ["router", "agents", "roles"];
 
 impl Config {
@@ -308,6 +308,10 @@ impl Config {
         }
         let models: toml::Table = toml::from_str(&read(&beside)?).map_err(|error| wrong(format!("{file}: {error}")))?;
         for (name, value) in models {
+            // As in Docker Compose, another program's part of the file.
+            if name.starts_with("x-") {
+                continue;
+            }
             if !MODELS.contains(&name.as_str()) {
                 return Err(wrong(format!("{file}: {name} belongs in the other file")));
             }

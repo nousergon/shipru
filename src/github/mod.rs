@@ -94,7 +94,7 @@ query($owner: String!, $name: String!, $label: String!, $after: String) {
   repository(owner: $owner, name: $name) {
     defaultBranchRef { name }
     offers: pullRequests(labels: [$label], states: OPEN, first: 5, after: $after) { pageInfo { hasNextPage endCursor } nodes {
-      number title body headRefName headRefOid baseRefName
+      number title body headRefName headRefOid baseRefName isDraft isCrossRepository
       labels(first: 100) { nodes { name } }
       userContentEdits(first: 50) { nodes { editedAt editor { login __typename } } }
       timelineItems(last: 100, itemTypes: [LABELED_EVENT, RENAMED_TITLE_EVENT]) { nodes {
@@ -527,6 +527,7 @@ impl Github {
                 Offer {
                     issue,
                     head: node.head_ref_oid,
+                    follow: !node.is_draft && !node.is_cross_repository,
                     families,
                 },
             ));
@@ -1052,6 +1053,8 @@ struct OfferNode {
     head_ref_name: String,
     head_ref_oid: String,
     base_ref_name: String,
+    is_draft: bool,
+    is_cross_repository: bool,
     labels: Nodes<Name>,
     user_content_edits: Nodes<Edit>,
     timeline_items: Nodes<Happened>,

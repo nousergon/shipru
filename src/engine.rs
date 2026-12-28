@@ -89,6 +89,8 @@ pub struct Offer {
     /// What it says it does, and the issues it closes.
     pub issue: Issue,
     pub head: String,
+    /// New commits get a new review by themselves. Not in a draft, nor from a fork, where anyone may push.
+    pub follow: bool,
     /// Whose models wrote it, as far as its own words tell.
     pub families: Vec<String>,
 }
@@ -460,7 +462,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             let label = offer.issue.label.as_deref();
             let new = match self.item(&id)? {
                 None => label.is_some(),
-                Some(item) => !item.stage.unfinished() && label.is_some_and(|label| label != item.label),
+                Some(item) => {
+                    let pushed = offer.follow && item.head.as_ref() != Some(&offer.head);
+                    !item.stage.unfinished() && label.is_some_and(|label| pushed || label != item.label)
+                }
             };
             if new {
                 self.record(&id, &offered(offer))?;

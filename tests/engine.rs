@@ -546,6 +546,7 @@ fn a_pull_request_of_others_is_judged_by_its_own_kind_or_twice_or_changed() {
             ..Issue::default()
         },
         head: head.into(),
+        follow: false,
         families: vec!["red".into(), "blue".into()],
     };
     for before in [true, false] {
@@ -586,7 +587,7 @@ fn a_pull_request_of_others_is_judged_by_its_own_kind_or_twice_or_changed() {
         }],
     })];
     setup.drive();
-    // The label is still on, and only putting it on again asks for more.
+    // The label is still on, and in a draft or a fork only putting it on again asks for more.
     setup.world.state().offer = Some(offer("p2", "1"));
     setup.drive();
     assert_eq!(setup.world.state().comments.len(), 1);
@@ -597,6 +598,18 @@ fn a_pull_request_of_others_is_judged_by_its_own_kind_or_twice_or_changed() {
     setup.drive();
     assert_eq!(setup.world.state().comments.len(), 2);
     assert!(setup.world.state().comments[1].contains("PASS at head p3"));
+    let mut fixed = offer("p3", "2");
+    fixed.follow = true;
+    for (head, comments) in [("p3", 2), ("p3b", 3)] {
+        fixed.head = head.into();
+        setup.world.state().offer = Some(fixed.clone());
+        setup.drive();
+        assert_eq!(
+            setup.world.state().comments.len(),
+            comments,
+            "new commits wait for nobody"
+        );
+    }
     let mut own = offer("p4", "3");
     setup.world.state().offer = Some(own.clone());
     own.families.push("green".into());
@@ -605,7 +618,7 @@ fn a_pull_request_of_others_is_judged_by_its_own_kind_or_twice_or_changed() {
     assert_eq!(setup.item().stage, Stage::Stopped, "nobody else may review it");
     let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
     let total = shipru::metrics::Metrics::of(&reader.entries().unwrap(), 0, 0).total;
-    assert_eq!((total.reviewed, total.taken, total.faults.draft), (2, 0, 0));
+    assert_eq!((total.reviewed, total.taken, total.faults.draft), (3, 0, 0));
 }
 
 #[test]
@@ -682,6 +695,7 @@ fn a_verdict_that_the_operators_program_never_gets_or_that_names_the_wrong_revie
             ..Issue::default()
         },
         head: "p1".into(),
+        follow: false,
         families: vec!["red".into(), "blue".into()],
     });
     setup.world.state().reviews = vec![Ok(Verdict::Fail {
@@ -1273,6 +1287,7 @@ fn a_review_that_others_asked_for_waits_until_a_draft_ends() {
         setup.world.state().offer = Some(Offer {
             issue: Issue { offered: true, ..issue },
             head: "p1".into(),
+            follow: false,
             families: vec!["red".into()],
         });
         engine.admit().unwrap();
