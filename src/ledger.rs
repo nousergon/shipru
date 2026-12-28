@@ -117,7 +117,7 @@ impl Reader {
     pub fn unfinished(&self) -> Result<Vec<Waiting>, Error> {
         let mut latest = self.0.prepare_cached(
             "SELECT e.item, e.to_stage, taken.event ->> 'labels', taken.at,
-                 EXISTS (SELECT 1 FROM entry WHERE item = e.item AND kind = 'started' AND seq > taken.seq),
+                 EXISTS (SELECT 1 FROM entry WHERE item = e.item AND kind IN ('started', 'worked') AND seq > taken.seq),
                  e.at, taken.kind = 'offered'
              FROM entry AS e
              JOIN entry AS taken ON taken.item = e.item AND taken.seq = (
