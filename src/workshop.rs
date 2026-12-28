@@ -28,7 +28,7 @@ use crate::{
     agent::{self, Ask, Heard},
     alone,
     engine::{Change, Failure, Issue, Session, Trouble, Workshop},
-    git::{Extra, Remote, Repo},
+    git::{Extra, Remote, Repo, WORKFLOWS},
     pi, report,
     sandbox::{Host, Net, Output, Sandbox, room_left},
 };
@@ -93,7 +93,7 @@ pub struct Project {
     pub hold: Vec<String>,
     /// A program that looks at a change, and holds it for a person by failing. What it prints says why.
     pub hold_command: Vec<String>,
-    /// Folders and files that wait for a person only if that program says so.
+    /// Which of `Install::lists`, and whether `WORKFLOWS`, wait for a person only if that program says so.
     pub only_hold_command: Vec<String>,
     /// Whether a draft may change GitHub's workflow files.
     pub workflows: bool,
@@ -420,12 +420,14 @@ impl<S: Source> Workshop for Shop<S> {
     fn held(&self, id: &ItemId, head: &str) -> Result<Vec<String>, Failure> {
         let (repo, default) = self.update(id)?;
         let project = self.project(id)?;
+        let left = |place: &str| project.only_hold_command.iter().any(|named| named == place);
         let lists = project.install.iter().flat_map(|install| &install.lists);
-        let places: Vec<String> = lists.cloned().chain([".github".into()]).collect();
-        let judged = repo.touched(&default, head, &project.only_hold_command)?;
-        let mut held = repo.touched(&default, head, &project.hold)?;
-        let more = repo.touched(&default, head, &places)?;
-        held.extend(more.into_iter().filter(|file| !judged.contains(file)));
+        let lists = lists.filter(|list| !left(list));
+        let places: Vec<String> = project.hold.iter().chain(lists).cloned().collect();
+        let mut held = repo.touched(&default, head, &places)?;
+        let but = left(WORKFLOWS).then(|| format!(":(exclude){WORKFLOWS}"));
+        let github: Vec<String> = [".github".into()].into_iter().chain(but).collect();
+        held.extend(repo.touched(&default, head, &github)?);
         held.sort();
         held.dedup();
         if let Some((program, args)) = project.hold_command.split_first() {

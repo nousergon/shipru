@@ -26,6 +26,8 @@ use crate::engine::{Change, Trouble};
 const HISTORY: &str = "50";
 /// Git's own name for a folder with nothing in it.
 const EMPTY: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+/// Where GitHub's workflow files are.
+pub const WORKFLOWS: &str = ".github/workflows";
 
 /// Where a repository comes from, and the sign-in for it if it needs one.
 pub struct Remote {
@@ -337,7 +339,7 @@ impl Repo {
             "--name-only",
             &range,
             "--",
-            ".github/workflows",
+            WORKFLOWS,
         ])?;
         Ok(names
             .lines()

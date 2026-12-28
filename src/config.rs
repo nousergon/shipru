@@ -19,6 +19,7 @@ use crate::{
     alone,
     compare::Choice,
     engine::{Agent, ReviewBy, Settings},
+    git::WORKFLOWS,
     github::{self, App, Github, Labels, Linear, SignIn},
     installed,
     pi::{self, Price},
@@ -26,8 +27,6 @@ use crate::{
     workshop::{Install, Limits, Program, Project, Shop, SignInFile},
 };
 
-/// Where GitHub's workflow files are.
-const WORKFLOWS: &str = ".github/workflows";
 /// Files that decide what may merge, so no agent's change to them merges by itself. The same goes for `.github`.
 const ALWAYS_HELD: [&str; 4] = ["CODEOWNERS", "docs/CODEOWNERS", "shipru.toml", "**/shipru.toml"];
 

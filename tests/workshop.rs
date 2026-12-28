@@ -860,10 +860,15 @@ fn a_change_to_the_rules_that_merges_by_itself() {
     let head = setup.written().head;
     assert_eq!(setup.shop.held(&setup.id, &head).unwrap().len(), 4);
     let project = setup.shop.projects.get_mut("o/r").unwrap();
-    project.hold.push(".github/CODEOWNERS".into());
-    project.only_hold_command = vec![".github".into()];
+    let install = Install {
+        command: "true".into(),
+        lists: vec!["*.yml".into()],
+        hosts: vec![],
+    };
+    project.install = Some(install);
+    project.only_hold_command = vec!["*.yml".into(), ".github/workflows".into()];
     let held = setup.shop.held(&setup.id, &head).unwrap();
-    assert_eq!(held, [".github/CODEOWNERS", "a/b.lock"]);
+    assert_eq!(held, [".github/CODEOWNERS", ".github/dependabot.yml", "a/b.lock"]);
 
     setup.act("rm -r .github a; echo x > new.txt");
     let head = setup.written().head;
