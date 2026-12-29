@@ -328,7 +328,9 @@ impl Reader {
 
     /// Computes every item again, and shows each entry on the way.
     fn each(&self, mut show: impl FnMut(Entry)) -> Result<Vec<Item>, Error> {
-        let mut ids = self.0.prepare("SELECT item FROM readable GROUP BY item ORDER BY min(id)")?;
+        let mut ids = self
+            .0
+            .prepare("SELECT item FROM readable GROUP BY item ORDER BY min(id)")?;
         let mut rows = ids.query([])?;
         let mut items = vec![];
         while let Some(row) = rows.next()? {
@@ -479,7 +481,8 @@ fn replay(db: &Connection, id: &str, mut show: impl FnMut(Entry)) -> Result<Opti
             Ok(event) => Some(event),
             Err(error) if error.classify() == serde_json::error::Category::Data => {
                 // A typed decoder can stop at a data error before reaching broken JSON later in the row.
-                serde_json::from_str::<serde::de::IgnoredAny>(&event).map_err(|_| wrong("invalid event JSON".into()))?;
+                serde_json::from_str::<serde::de::IgnoredAny>(&event)
+                    .map_err(|_| wrong("invalid event JSON".into()))?;
                 newer = true;
                 None
             }

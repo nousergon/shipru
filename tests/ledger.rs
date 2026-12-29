@@ -127,7 +127,10 @@ fn a_damaged_ledger_is_used() {
     let wrong_link = r#"INSERT INTO entry (item, seq, at, from_stage, to_stage, event)
         VALUES ('acme/app#1', 4, 0, 'drafting', 'ready', '{"kind":"future_event"}')"#;
     let later_wrong_link = format!("{after_newer}{wrong_link}");
-    let later_gap = format!("{after_newer}{}", wrong_link.replace("4, 0, 'drafting'", "5, 0, 'ready'"));
+    let later_gap = format!(
+        "{after_newer}{}",
+        wrong_link.replace("4, 0, 'drafting'", "5, 0, 'ready'")
+    );
     for sql in [not_ours, gone, broken, &later_wrong_link, &later_gap] {
         let (_dir, path) = file();
         drafting(&path);
@@ -205,7 +208,10 @@ fn an_older_release_cannot_start_after_a_step_back() {
     };
     let status = command(&["status"]);
     assert!(status.starts_with("acme/app#3  drafting"), "{status}");
-    assert!(!status.contains("acme/app#1") && !status.contains("acme/app#2"), "{status}");
+    assert!(
+        !status.contains("acme/app#1") && !status.contains("acme/app#2"),
+        "{status}"
+    );
     let metrics: serde_json::Value = serde_json::from_str(&command(&["metrics", "--json"])).unwrap();
     assert_eq!(metrics["rounds"].as_array().unwrap().len(), 1);
     assert_eq!(metrics["rounds"][0]["item"], item(3).to_string());
