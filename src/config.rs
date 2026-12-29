@@ -110,7 +110,7 @@ struct GithubSettings {
     token_env: Option<String>,
     /// A repository whose issues may ask for a change in any other, with a line like `Repo: owner/name`.
     tracker: Option<String>,
-    /// Accounts whose label counts although they have no access of their own, such as `name[bot]`.
+    /// Accounts whose label counts in every repository although they have no access of their own, such as `name[bot]`.
     trusted: Vec<String>,
 }
 
@@ -132,6 +132,9 @@ struct LinearSettings {
 struct Repository {
     name: String,
     level: Option<Level>,
+    /// Accounts whose label counts here, in addition to `github.trusted`.
+    #[serde(default)]
+    trusted: Vec<String>,
     /// One command. Its exit code is the answer. `$BASE` is the newest commit without the change. `$TESTS` may
     /// name test files, so that it runs only those: in `shipru compare`, and to see whether tests that failed also fail
     /// without the change. Both need a `JUnit` report in `$REPORT`.
@@ -452,7 +455,10 @@ impl Config {
         let mut github = Github::new(
             github::API,
             sign_in,
-            &self.repo.iter().map(|repo| repo.name.clone()).collect::<Vec<_>>(),
+            self.repo
+                .iter()
+                .map(|repo| (repo.name.clone(), repo.trusted.clone()))
+                .collect(),
             settings.tracker.as_deref(),
             Labels {
                 ready: self.ready_label.clone(),
@@ -461,7 +467,7 @@ impl Config {
                 review: self.review_label.clone(),
                 written_by: self.written_by.clone(),
             },
-            settings.trusted.clone(),
+            &settings.trusted,
             self.folder.clone(),
         );
         github.tell_verdicts_to(self.verdict_command.clone());

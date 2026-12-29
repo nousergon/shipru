@@ -53,7 +53,7 @@ impl Setup {
         let github = Github::new(
             &format!("http://{}", server.server_addr()),
             sign_in,
-            &["o/r".into(), "o/other".into()],
+            vec![("o/r".into(), vec![]), ("O/Other".into(), vec!["triage[bot]".into()])],
             Some("o/r"),
             Labels {
                 ready: "ready".into(),
@@ -64,7 +64,7 @@ impl Setup {
                     .map(|(text, family)| (text.to_owned(), family.to_owned()))
                     .into(),
             },
-            vec!["sorter[bot]".into()],
+            &["sorter[bot]".into()],
             folder.path().into(),
         );
         Self {
@@ -186,6 +186,35 @@ fn a_stranger_who_gets_their_words_to_an_agent() {
     ] {
         let setup = Setup::with(issue.clone(), json!([]));
         assert_eq!((&setup.github).issue(&id()).unwrap().problem, problem, "{issue}");
+    }
+}
+
+#[test]
+fn an_app_whose_label_counts_in_the_wrong_repository() {
+    for (login, id, named, problem) in [
+        ("Triage", "o/other#7", None, None),
+        ("Triage", "o/r#7", None, Some(Issue::LabelledByStranger)),
+        ("Triage", "o/r#7:o/other", Some("o/other"), None),
+        ("sorter", "o/other#7", None, None),
+    ] {
+        let mut app = issue(json!({ "login": login, "__typename": "Bot" }), json!([]), &[]);
+        if let Some(repo) = named {
+            app["body"] = format!("Repo: {repo}\n\n{}", app["body"].as_str().unwrap()).into();
+        }
+        let setup = Setup::with(app, json!([]));
+        let found = (&setup.github).issue(&id.parse().unwrap()).unwrap();
+        assert!(found.open && found.label.is_some(), "{id}");
+        assert_eq!(found.problem, problem, "{login} in {id}");
+    }
+}
+
+#[test]
+fn a_user_with_the_name_of_a_trusted_app() {
+    let target = "o/other#7".parse().unwrap();
+    for login in ["triage", "triage[BOT]"] {
+        let setup = Setup::with(issue(user(login), json!([]), &[]), json!([]));
+        let refused = (&setup.github).issue(&target).unwrap();
+        assert_eq!(refused.problem, Some(Issue::LabelledByStranger), "{login}");
     }
 }
 
