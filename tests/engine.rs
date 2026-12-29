@@ -61,6 +61,8 @@ struct State {
     /// What people asked for, and how much of that each session heard.
     wishes: Vec<String>,
     heard: Vec<usize>,
+    /// How many earlier reviews each reviewer was told of.
+    earlier: Vec<usize>,
     /// A person merges, before GitHub does what it was asked to.
     clicked: bool,
     /// GitHub merges while it is being asked not to.
@@ -377,6 +379,7 @@ impl Workshop for &World {
     fn review(&self, _: &ItemId, issue: &Issue, head: &str, reviewer: &str, _: Option<u64>) -> Session<Verdict> {
         self.call(|s| {
             s.heard.push(issue.wishes.len());
+            s.earlier.push(issue.heard.len());
             s.asked.push(format!("{reviewer} reviews {head}"));
             s.offer = s.pushed.take().or(s.offer.take());
             Session {
@@ -484,6 +487,7 @@ impl Setup {
             wishes: vec![],
             given_up: vec![],
             answers: String::new(),
+            heard: vec![],
         };
         world.state().issues.insert(id(), issue);
         Self {
@@ -1212,6 +1216,7 @@ fn two_rejected_offers() -> Setup {
             setup.world.state().reviews = vec![fail("wrong")];
             setup.drive_item(&id);
             assert_eq!(setup.item_at(&id).turned_down.len(), round);
+            assert_eq!(setup.world.state().earlier.last(), Some(&(round - 1)));
         }
     }
     setup

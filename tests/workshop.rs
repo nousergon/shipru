@@ -16,7 +16,7 @@ use shipru::{
     git::{Remote, Repo},
     workshop::{Install, Limits, Program, Project, Shop, Source},
 };
-use shipru_core::{Draft, Fault, Finding, ItemId, Ours, Tokens, Verdict};
+use shipru_core::{Draft, Fault, Finding, ItemId, Ours, Tokens, TurnedDown, Verdict};
 use tempfile::TempDir;
 
 struct Folder(PathBuf);
@@ -153,6 +153,7 @@ fn issue() -> Issue {
         wishes: vec![],
         given_up: vec![],
         answers: String::new(),
+        heard: vec![],
     }
 }
 
@@ -678,6 +679,42 @@ fn a_pull_request_from_a_fork_that_the_reviewer_never_sees() {
     };
     let session = setup.shop.review(&setup.id, &offered, tree.trim(), "fake", None);
     assert_eq!(session.result.unwrap(), Verdict::Pass);
+}
+
+#[test]
+fn a_second_review_searches_the_whole_change_again() {
+    let mut setup = Setup::new("echo three >> kept.txt", r#"{\"verdict\":\"pass\"}"#);
+    let first = setup.written().head;
+    setup.act("echo four >> kept.txt");
+    let head = setup.written().head;
+    let turned_down = |head: &str| TurnedDown {
+        head: head.into(),
+        by: None,
+        findings: "kept.txt:3: three is one too few".into(),
+    };
+    // Without what was found, and what changed since, it can't keep to them. It would hang and run out of time.
+    setup.shop.limits.review = Duration::from_secs(10);
+    for (heard, reviewer) in [
+        (
+            vec![&first],
+            r#"grep -q "one too few" "$HOME/prompt" && grep -qF -- '\n three' "$HOME/prompt""#,
+        ),
+        // Asked again about the same commit.
+        (
+            vec![&first, &head],
+            r#"grep -q "one too few" "$HOME/prompt" && grep -q "the same as in the last" "$HOME/prompt""#,
+        ),
+        // A push that threw the commit away. What changed since can't be told, so it is a first review.
+        (vec![&"0".repeat(40)], r#"! grep -q "one too few" "$HOME/prompt""#),
+    ] {
+        let again = Issue {
+            heard: heard.into_iter().map(|head| turned_down(head)).collect(),
+            ..issue()
+        };
+        setup.act(&format!("{reviewer} || sleep 60"));
+        let session = setup.shop.review(&setup.id, &again, &head, "fake", None);
+        assert_eq!(session.result.unwrap(), Verdict::Pass, "{reviewer}");
+    }
 }
 
 #[test]
