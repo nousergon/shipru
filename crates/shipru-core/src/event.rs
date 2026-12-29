@@ -38,7 +38,7 @@ pub enum Event {
         /// How many requests of people on its pull request it gets with the issue.
         #[serde(default)]
         wishes: usize,
-        /// It begins from the default branch, because reviews turned the version before it down too often.
+        /// Until release 76, Shipru gave up a version that reviews turned down too often and began anew by itself.
         #[serde(default)]
         anew: bool,
     },
