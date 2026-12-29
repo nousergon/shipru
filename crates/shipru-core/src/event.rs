@@ -17,6 +17,9 @@ pub enum Event {
         head: String,
         /// Whose models wrote it, as far as its own words tell. Empty if a person did.
         families: Vec<String>,
+        /// The issues it closes, as their addresses.
+        #[serde(default)]
+        closes: Vec<String>,
     },
     /// A writer took the item, or took over from one that could not finish.
     Started {
@@ -24,6 +27,9 @@ pub enum Event {
         /// How many requests of people on its pull request it gets with the issue.
         #[serde(default)]
         wishes: usize,
+        /// It begins from the default branch, because reviews turned the version before it down too often.
+        #[serde(default)]
+        anew: bool,
     },
     /// The writer's change was committed. With no files in it, the writer says that this commit needs no change.
     Committed {
@@ -31,6 +37,9 @@ pub enum Event {
         files: u32,
         added: u32,
         removed: u32,
+        /// What its writer says about it, for whoever reviews it.
+        #[serde(default)]
+        answers: String,
     },
     /// The project's check passed on this commit.
     CheckPassed { head: String },
@@ -46,7 +55,12 @@ pub enum Event {
     /// The code at this commit already did what the issue asks, and that was reviewed. Nothing was merged.
     AlreadyDone { head: String },
     /// The pull request that somebody offered has its answer.
-    Answered { head: String },
+    Answered {
+        head: String,
+        /// The label at that time: put on again before the answer, it asked for no other.
+        #[serde(default)]
+        label: Option<String>,
+    },
     /// The operator's own program has the verdict on this commit, for this pull request.
     Told { head: String, pull: u64 },
     /// Two weeks after it landed: how many of the lines it added were still there, unchanged.
@@ -102,6 +116,8 @@ pub enum Unreviewed {
 pub enum StopReason {
     /// The drafts used every attempt.
     OutOfAttempts,
+    /// Too many reviews in a row turned it down, and for Shipru's own work also the version that replaced it.
+    TurnedDown,
     /// No configured agent may take it.
     NoAgent,
     /// Every reviewer was asked and none gave a verdict.

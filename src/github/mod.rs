@@ -103,7 +103,7 @@ query($owner: String!, $name: String!, $label: String!, $after: String) {
         ... on RenamedTitleEvent { createdAt actor { login __typename } }
       } }
       commits(last: 100) { nodes { commit { message } } }
-      closingIssuesReferences(first: 5) { nodes {
+      closingIssuesReferences(first: 5) { nodes { url
         title body
         userContentEdits(first: 50) { nodes { editedAt editor { login __typename } } }
         timelineItems(last: 50, itemTypes: [RENAMED_TITLE_EVENT]) { nodes {
@@ -426,6 +426,8 @@ impl Github {
             problem,
             offered: false,
             wishes: vec![],
+            given_up: vec![],
+            answers: String::new(),
         }
     }
 }
@@ -511,6 +513,7 @@ impl Github {
                 }
                 let _ = write!(body, "\n\n## The issue it closes: {}\n\n{}", issue.title, issue.body);
             }
+            let closes = node.closes.nodes.into_iter().map(|issue| issue.url).collect();
             let issue = Issue {
                 label: Some(format!("{} {}", event.created_at, event.id)),
                 title: node.title,
@@ -521,6 +524,8 @@ impl Github {
                 problem,
                 offered: true,
                 wishes: vec![],
+                given_up: vec![],
+                answers: String::new(),
             };
             offers.push((
                 id,
@@ -529,6 +534,7 @@ impl Github {
                     head: node.head_ref_oid,
                     follow: !node.is_draft && !node.is_cross_repository,
                     families,
+                    closes,
                 },
             ));
         }
@@ -1076,6 +1082,7 @@ struct Message {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Closes {
+    url: String,
     title: String,
     body: String,
     user_content_edits: Nodes<Edit>,

@@ -295,6 +295,10 @@ impl Workshop for &World {
     fn writers(&self, _: &ItemId) -> Result<Vec<String>, Trouble> {
         Ok(self.call(|s| s.wrote.clone()))
     }
+    fn start_again(&self, _: &ItemId) -> Result<bool, Trouble> {
+        self.call(|s| s.wrote.clear());
+        Ok(true)
+    }
     fn changes_workflows(&self, _: &ItemId, _: &str) -> Result<bool, Failure> {
         Ok(self.call(|s| s.held.iter().any(|file| file.starts_with(".github/workflows"))))
     }
@@ -312,7 +316,9 @@ impl Workshop for &World {
         }
         self.call(|s| {
             s.heard.push(issue.wishes.len());
-            s.asked.push(format!("{writer} writes, told {findings:?}"));
+            let anew = issue.given_up.iter().map(|text| format!(" and {text}"));
+            let anew: String = anew.collect();
+            s.asked.push(format!("{writer} writes, told {findings:?}{anew}"));
             if let Some(failure) = s.writes.pop() {
                 return Session {
                     work: Some(work(writer, Role::Writer)),
@@ -328,6 +334,7 @@ impl Workshop for &World {
                     files: u32::from(!s.already_done),
                     added: 1,
                     removed: 0,
+                    answers: String::new(),
                 }),
             }
         })
@@ -386,10 +393,12 @@ fn settings() -> Settings {
         review_by: ReviewBy::OtherFamily,
         unreviewed_labels: vec!["small".into()],
         attempts: 2,
+        review_rounds: 2,
         finished_a_day: None,
         pause_file: PathBuf::new(),
         land: vec!["acme/app".into()],
         parallel: 2,
+        reviews: 1,
     }
 }
 
@@ -441,6 +450,8 @@ impl Setup {
             problem: None,
             offered: false,
             wishes: vec![],
+            given_up: vec![],
+            answers: String::new(),
         };
         world.state().issues.insert(id(), issue);
         Self {
@@ -535,9 +546,8 @@ fn a_crash_does_something_twice_or_never() {
     }
 }
 
-#[test]
-fn a_pull_request_of_others_is_judged_by_its_own_kind_or_twice_or_changed() {
-    let offer = |head: &str, label: &str| Offer {
+fn offer(head: &str, label: &str) -> Offer {
+    Offer {
         issue: Issue {
             label: Some(label.into()),
             // It excuses an issue's change, not a review that somebody asked for.
@@ -548,7 +558,12 @@ fn a_pull_request_of_others_is_judged_by_its_own_kind_or_twice_or_changed() {
         head: head.into(),
         follow: false,
         families: vec!["red".into(), "blue".into()],
-    };
+        closes: vec!["issue 7".into()],
+    }
+}
+
+#[test]
+fn a_pull_request_of_others_is_judged_by_its_own_kind_or_twice_or_changed() {
     for before in [true, false] {
         for calls in 0.. {
             let setup = Setup::new();
@@ -603,6 +618,10 @@ fn a_pull_request_of_others_is_judged_by_its_own_kind_or_twice_or_changed() {
     for (head, comments) in [("p3", 2), ("p3b", 3)] {
         fixed.head = head.into();
         setup.world.state().offer = Some(fixed.clone());
+        // Its author puts the label on again while the review runs, which asks for no second one.
+        fixed.issue.label = Some(format!("{head} again"));
+        setup.world.state().pushed = (head == "p3b").then(|| fixed.clone());
+        setup.drive();
         setup.drive();
         assert_eq!(
             setup.world.state().comments.len(),
@@ -617,7 +636,7 @@ fn a_pull_request_of_others_is_judged_by_its_own_kind_or_twice_or_changed() {
     setup.drive();
     assert_eq!(setup.item().stage, Stage::Stopped, "nobody else may review it");
     let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
-    let total = shipru::metrics::Metrics::of(&reader.entries().unwrap(), 0, 0, "UTC").total;
+    let total = shipru::metrics::Metrics::of(&reader.entries().unwrap(), 0, 0).total;
     assert_eq!((total.reviewed, total.taken, total.faults.draft), (3, 0, 0));
 }
 
@@ -697,6 +716,7 @@ fn a_verdict_that_the_operators_program_never_gets_or_that_names_the_wrong_revie
         head: "p1".into(),
         follow: false,
         families: vec!["red".into(), "blue".into()],
+        closes: vec![],
     });
     setup.world.state().reviews = vec![Ok(Verdict::Fail {
         findings: vec![Finding {
@@ -798,6 +818,145 @@ fn a_retry_opens_a_second_pull_request_or_forgets_the_findings() {
             "three reviews c2"
         ]
     );
+}
+
+fn fail(problem: &str) -> Result<Verdict, Failure> {
+    Ok(Verdict::Fail {
+        findings: vec![Finding {
+            file: "a".into(),
+            line: 3,
+            problem: problem.into(),
+        }],
+    })
+}
+
+#[test]
+fn a_draft_that_reviews_turned_down_twice_is_mended_for_ever() {
+    // The last answer comes first: a review that only the new version gets.
+    for (last, stage, asked) in [
+        (vec![], Stage::Landed, 6),
+        (vec![fail("e"), fail("d")], Stage::Stopped, 8),
+    ] {
+        for calls in 0.. {
+            let mut setup = Setup::new();
+            setup.settings.attempts = 2;
+            setup.world.state().reviews = [last.clone(), vec![fail("c"), fail("b")]].concat();
+            setup.world.state().fuse = Some((calls, true));
+            let crashed = catch_unwind(AssertUnwindSafe(|| setup.drive())).is_err();
+            setup.world.state().fuse = None;
+            setup.drive();
+            assert_eq!(setup.item().stage, stage, "crash at call {calls}");
+            let state = setup.world.state();
+            if crashed {
+                continue;
+            }
+            assert_eq!(state.asked.len(), asked);
+            // It hears of both, builds on nothing of theirs, and so everyone else may review it.
+            assert_eq!(
+                state.asked[4..6],
+                ["one writes, told None and a:3: b and a:3: c", "two reviews c3"]
+            );
+            let told = state.comments.iter().any(|text| text.contains("a:3: d\na:3: e"));
+            assert_eq!(told, stage == Stage::Stopped, "{:?}", state.comments);
+            break;
+        }
+    }
+}
+
+#[test]
+fn a_pull_request_that_was_turned_down_twice_is_reviewed_for_ever_or_a_wrong_finding_stands() {
+    let setup = Setup::new();
+    setup.world.state().issues.clear();
+    let ask = |head: &str, label: &str, reviews: Vec<Result<Verdict, Failure>>| {
+        let mut offer = offer(head, label);
+        (offer.follow, offer.families) = (true, vec!["red".into()]);
+        let before = {
+            let mut state = setup.world.state();
+            (state.offer, state.reviews) = (Some(offer), reviews);
+            (state.asked.len(), state.comments.len())
+        };
+        setup.drive();
+        let state = setup.world.state();
+        (state.asked[before.0..].join(" "), state.comments[before.1..].join("\n"))
+    };
+    ask("p1", "1", vec![fail("b")]);
+    let (_, told) = ask("p2", "1", vec![fail("c")]);
+    assert!(told.contains("FAIL at head p2") && told.contains("Start again from the issue"));
+    // Another repair gets no answer, unless somebody asks for one.
+    assert_eq!(ask("p3", "1", vec![]), (String::new(), String::new()));
+    let (asked, told) = ask("p3", "2", vec![]);
+    assert!(asked.is_empty() && told.contains("a:3: b\na:3: c"), "{asked} {told}");
+
+    // Who doubts a finding asks again about the same commit, and somebody else judges.
+    let (asked, _) = ask("p2", "3", vec![fail("c")]);
+    assert_eq!(asked, "three reviews p2");
+    let (asked, told) = ask("p2", "4", vec![]);
+    assert!(asked.is_empty() && told.contains("no further review"), "nobody is left");
+
+    let setup = Setup::new();
+    setup.world.state().issues.clear();
+    for (head, label, review, asked) in [
+        ("p1", "1", fail("b"), "two reviews p1"),
+        ("p2", "1", fail("c"), "two reviews p2"),
+        ("p2", "2", Ok(Verdict::Pass), "three reviews p2"),
+        ("p3", "2", fail("d"), "two reviews p3"),
+    ] {
+        let mut offer = offer(head, label);
+        (offer.follow, offer.families) = (true, vec!["red".into()]);
+        setup.world.state().offer = Some(offer);
+        setup.world.state().reviews = vec![review];
+        setup.drive();
+        assert_eq!(setup.world.state().asked.last().unwrap(), asked);
+    }
+}
+
+#[test]
+fn an_issue_whose_versions_all_fail_gets_one_new_pull_request_after_the_other() {
+    let setup = Setup::new();
+    setup.world.state().issues.clear();
+    let give_up = |number: u32| {
+        let mut ledger = Ledger::open(&setup.dir.path().join("shipru.db")).unwrap();
+        for _ in 0..2 {
+            let offered = Event::Offered {
+                label: "1".into(),
+                labels: vec![],
+                head: "o1".into(),
+                families: vec![],
+                closes: vec!["issue 7".into()],
+            };
+            let failed = Event::Failed {
+                fault: Fault::Draft(Draft::ReviewFindings),
+                detail: "wrong".into(),
+                agent: Some("two".into()),
+            };
+            let answered = Event::Answered {
+                head: "o1".into(),
+                label: None,
+            };
+            for event in [offered, failed, answered] {
+                ledger
+                    .record(&format!("acme/app#{number}").parse().unwrap(), &event)
+                    .unwrap();
+            }
+        }
+    };
+    give_up(100);
+    for (head, words) in [("p1", "a:3: b"), ("p2", "write that as a new issue")] {
+        let mut offer = offer(head, head);
+        offer.families = vec!["red".into()];
+        setup.world.state().offer = Some(offer);
+        setup.world.state().reviews = vec![fail("b")];
+        setup.drive();
+        assert!(setup.world.state().comments.last().unwrap().contains(words));
+    }
+
+    // The third one isn't even read.
+    let asked = setup.world.state().asked.len();
+    give_up(101);
+    setup.world.state().offer = Some(offer("p3", "p3"));
+    setup.drive();
+    let state = setup.world.state();
+    assert_eq!((setup.item().stage, state.asked.len()), (Stage::Stopped, asked));
 }
 
 #[test]
@@ -1289,6 +1448,7 @@ fn a_review_that_others_asked_for_waits_until_a_draft_ends() {
             head: "p1".into(),
             follow: false,
             families: vec!["red".into()],
+            closes: vec![],
         });
         engine.admit().unwrap();
         let answered = (0..500).any(|_| {
@@ -1299,6 +1459,42 @@ fn a_review_that_others_asked_for_waits_until_a_draft_ends() {
         setup.world.state().together = 0;
         assert!(answered);
     });
+}
+
+#[test]
+fn a_draft_with_time_to_spare_goes_before_the_review_that_somebody_waits_for() {
+    let mut setup = Setup::new();
+    (setup.settings.parallel, setup.settings.reviews) = (1, 0);
+    let mut ledger = Ledger::open(&setup.dir.path().join("shipru.db")).unwrap();
+    let draft: ItemId = "acme/app#2".parse().unwrap();
+    for event in [
+        Event::Admitted {
+            label: "1".into(),
+            labels: vec!["P0".into()],
+        },
+        Event::Started {
+            writer: "one".into(),
+            wishes: 0,
+            anew: false,
+        },
+    ] {
+        ledger.record(&draft, &event).unwrap();
+    }
+    drop(ledger);
+    let issue = setup.world.state().issues.remove(&id()).unwrap();
+    setup.world.state().offer = Some(offer("p1", "1"));
+    setup.world.state().issues.insert(draft, issue);
+    let (engine, stop) = (setup.engine(), AtomicBool::new(false));
+    engine.admit().unwrap();
+    std::thread::scope(|scope| {
+        let run = scope.spawn(|| engine.run(&stop));
+        while !run.is_finished() && setup.world.state().opened.is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        stop.store(true, Ordering::Relaxed);
+        run.join().unwrap().unwrap();
+    });
+    assert_eq!(setup.world.state().changes[0], "comment");
 }
 
 #[test]
@@ -1564,6 +1760,7 @@ fn an_urgent_issue_waits_behind_the_others_or_begun_work_is_left_lying() {
                     &Event::Started {
                         writer: "one".into(),
                         wishes: 0,
+                        anew: false,
                     },
                 )
                 .unwrap();
@@ -1590,7 +1787,7 @@ fn an_urgent_issue_waits_behind_the_others_or_begun_work_is_left_lying() {
         run.join().unwrap().unwrap();
     });
     let opened: Vec<_> = setup.world.state().opened.iter().map(ItemId::number).collect();
-    assert_eq!(opened, [4, 3, 2, 1]);
+    assert_eq!(opened, [3, 2, 4, 1]);
 }
 
 #[test]

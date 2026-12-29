@@ -84,6 +84,7 @@ impl Setup {
             programs: HashMap::from([("fake".into(), program)]),
             projects: HashMap::from([("o/r".into(), project)]),
             tools: vec![tools()],
+            rules: None,
             helper: None,
             limits: Limits {
                 start: minute,
@@ -150,6 +151,8 @@ fn issue() -> Issue {
         problem: None,
         offered: false,
         wishes: vec![],
+        given_up: vec![],
+        answers: String::new(),
     }
 }
 
@@ -346,6 +349,7 @@ fn the_issue_overrules_what_a_person_asked_for_since() {
     let issue = Issue {
         body: "## Acceptance\n- `a.txt::works` passes".into(),
         wishes: vec!["ada: call it b, as the workshop does".into()],
+        given_up: vec![],
         ..issue()
     };
     let reason = "UNCHANGED: works, ada wants b.txt";
@@ -369,10 +373,50 @@ fn the_issue_overrules_what_a_person_asked_for_since() {
 }
 
 #[test]
+fn a_writer_or_reviewer_does_not_hear_the_rules_or_an_answer_is_missing() {
+    let mut setup = Setup::new("", "");
+    setup.shop.rules = Some("- **1a Small.** Do little.\n  - **1b:** Break nothing.\n".into());
+    // It leaves one answer out, and is asked for that one again.
+    setup.act(
+        r#"case $(cat "$HOME/prompt") in
+        *"reviewer: 1a, 1b."*) echo late > b.txt; SAY='- **1a**: one line' ;;
+        *"reviewer: 1b."*) SAY='1b: nothing else reads it' ;;
+        *"Do little"*) echo b > b.txt; SAY='Done' ;;
+        esac"#,
+    );
+    let session = setup.write();
+    assert_eq!(session.work.unwrap().tokens.unwrap().output, 30);
+    let change = session.result.unwrap();
+    // What it did to its work while it was asked counts no more.
+    assert_eq!(setup.show(&format!("{}:b.txt", change.head)), "b\n");
+    assert_eq!(change.answers, "- **1a**: one line\n1b: nothing else reads it");
+
+    let issue = Issue {
+        answers: change.answers,
+        ..issue()
+    };
+    setup.act(
+        r#"grep -q "Do little" "$HOME/prompt" && grep -q "nothing else reads" "$HOME/prompt" && SAY='{\"verdict\":\"pass\"}'"#,
+    );
+    let session = setup.shop.review(&setup.id, &issue, &change.head, "fake", None);
+    assert_eq!(session.result.unwrap(), Verdict::Pass);
+
+    // It runs out of time over an answer. The work was done by then.
+    setup.act(r#"grep -q reviewer: "$HOME/prompt" && sleep 20; echo d > d.txt; SAY='1a: d'"#);
+    setup.shop.limits.write = Duration::from_secs(3);
+    assert_eq!(setup.written().answers, "");
+
+    // It repeats a setting that may be a key. The reviewer hears nothing of that.
+    let mut setup = Setup::new("echo c > c.txt", "1a: the agent has this in a setting");
+    setup.shop.rules = Some("- **1a Small.** Do little.\n".into());
+    assert_eq!(setup.written().answers, "");
+}
+
+#[test]
 fn a_claim_that_nothing_has_to_change_is_lost_or_covers_up_a_draft() {
     let mut setup = Setup::new("", "It is there. \\n\\n**ALREADY DONE**");
     let change = setup.written();
-    assert_eq!(change.files, 0);
+    assert_eq!((change.files, change.answers.as_str()), (0, ""));
     assert_eq!(setup.show(&format!("{}:kept.txt", change.head)), "one\ntwo\n");
     // The reviewer has no change to look at, so it must hear what to look for instead.
     setup.act(r#"grep -q "nothing has to change" "$HOME/prompt" && SAY='{\"verdict\":\"pass\"}'"#);
@@ -567,6 +611,29 @@ fn a_writer_is_forgotten_whose_lines_the_next_draft_keeps() {
     );
     git(&repo, &["update-ref", draft, old.trim()]);
     assert_eq!(writers(&setup), ["fake", "other", "?"]);
+    // It may be a person's, so a change that begins anew doesn't drop it.
+    assert!(!setup.shop.start_again(&setup.id).unwrap());
+    assert_eq!(writers(&setup), ["fake", "other", "?"]);
+}
+
+#[test]
+fn a_change_that_begins_anew_keeps_the_last_draft_or_its_writer() {
+    let mut setup = Setup::new("echo mine > kept.txt; echo new > new.txt", "Done");
+    let given_up = setup.written().head;
+    assert!(setup.shop.start_again(&setup.id).unwrap());
+    assert!(setup.shop.writers(&setup.id).unwrap().is_empty());
+
+    let issue = Issue {
+        given_up: vec!["a:3: wrong".into()],
+        ..issue()
+    };
+    setup.act(r#"grep -q "a:3: wrong" "$HOME/prompt" && ! test -e new.txt && echo three >> kept.txt"#);
+    let change = setup.shop.write(&setup.id, &issue, "fake", None, None).result.unwrap();
+    assert_eq!((change.files, change.added, change.removed), (1, 1, 0));
+    assert_eq!(setup.shop.writers(&setup.id).unwrap(), ["fake"]);
+    // GitHub takes it without force, and the pull request stays the same.
+    assert_eq!(setup.show(&format!("{}^^:new.txt", change.head)), "new\n");
+    assert_ne!(given_up, change.head);
 }
 
 #[test]
@@ -623,6 +690,28 @@ fn a_reviewer_that_changes_what_it_reviews() {
     let session = setup.review(&head);
     assert_eq!(session.result.unwrap(), Verdict::Pass);
     assert_eq!(session.work.unwrap().findings, Some(0));
+}
+
+#[test]
+fn a_whole_review_is_lost_because_of_one_quotation_mark() {
+    let mut setup = Setup::new("echo three >> kept.txt", "Done");
+    let head = setup.written().head;
+    let say = |problem: &str| {
+        format!(
+            r#"SAY='{{\"verdict\":\"fail\",\"findings\":[{{\"file\":\"kept.txt\",\"line\":3,\"problem\":\"{problem}\"}}]}}'"#
+        )
+    };
+    let (broken, whole) = (say(r#"\"three\" is wrong"#), say("three is wrong"));
+    setup.act(&format!(
+        r#"if grep -q "right form" "$HOME/prompt"; then {whole}; else {broken}; fi"#
+    ));
+    let Verdict::Fail { findings } = setup.review(&head).result.unwrap() else {
+        panic!("it passed")
+    };
+    assert_eq!(findings[0].problem, "three is wrong");
+    // It is asked only once.
+    setup.act(&broken);
+    assert_eq!(fault(setup.review(&head)).0, Fault::Ours(Ours::NoVerdict));
 }
 
 #[test]
@@ -1024,6 +1113,7 @@ fn a_model_that_is_graded_by_its_own_tests_or_finds_the_answer() {
         programs,
         projects: setup.shop.projects.clone(),
         tools: setup.shop.tools.clone(),
+        rules: None,
         helper: None,
         limits: setup.shop.limits,
         stop: Arc::default(),

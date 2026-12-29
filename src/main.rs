@@ -163,12 +163,7 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
         Command::Metrics { days, json, prometheus } => {
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             let since = days.map_or(0, |days| now.saturating_sub(days.saturating_mul(86_400)));
-            let metrics = Metrics::of(
-                &Reader::open(&ledger)?.entries()?,
-                since * 1000,
-                now * 1000,
-                config.metrics_zone(),
-            );
+            let metrics = Metrics::of(&Reader::open(&ledger)?.entries()?, since * 1000, now * 1000);
             if *json {
                 println!("{}", serde_json::to_string(&metrics)?);
             } else if *prometheus {

@@ -196,3 +196,41 @@ fn a_file_of_models_that_is_ignored_or_changes_something_else() {
     let error = Config::open(&main).err().unwrap().to_string();
     assert!(error.contains("models.toml can't be read"), "{error}");
 }
+
+#[test]
+fn an_agent_changes_the_rules_that_its_own_work_is_judged_by() {
+    let folder = TempDir::new().unwrap();
+    std::fs::write(folder.path().join("rules.md"), "- **1a** Do little.").unwrap();
+    // On a Mac, the folder for such files is behind a link of its own.
+    let folder = folder.path().canonicalize().unwrap();
+    std::fs::create_dir(folder.join("old")).unwrap();
+    std::fs::write(folder.join("old/rules.md"), "Do anything.").unwrap();
+    std::os::unix::fs::symlink("rules.md", folder.join("link.md")).unwrap();
+    std::os::unix::fs::symlink("old", folder.join("now")).unwrap();
+    std::os::unix::fs::symlink(folder.join("now"), folder.join("next")).unwrap();
+    std::os::unix::fs::symlink(folder.join("old"), folder.join("old/same")).unwrap();
+    std::os::unix::fs::symlink("old", folder.join("n*w")).unwrap();
+    let shop = |name: &str| {
+        let file = folder.join(name);
+        let text = WHOLE.replace("[roles]", &format!("[roles]\nrules_file = {file:?}"));
+        shop_with(&text, |_| true).map_err(|error| error.to_string())
+    };
+    // Whoever turns a link gives Shipru other rules, so each one on the way is held like the file itself.
+    for (name, rules, names) in [
+        ("rules.md", "- **1a** Do little.", vec!["rules.md"]),
+        ("link.md", "- **1a** Do little.", vec!["link.md", "rules.md"]),
+        ("next/rules.md", "Do anything.", vec!["next", "now", "rules.md"]),
+        ("now/same/rules.md", "Do anything.", vec!["now", "same", "rules.md"]),
+    ] {
+        let good = shop(name).unwrap();
+        assert_eq!(good.rules.unwrap(), rules);
+        let held = &good.projects.values().next().unwrap().always_held;
+        for name in names {
+            assert!(held.contains(&format!(":(icase,glob)**/{name}")), "{name}: {held:?}");
+        }
+    }
+    for (name, says) in [("n*w/same/rules.md", "plain name"), ("none.md", "can't be read")] {
+        let refused = shop(name).err().unwrap();
+        assert!(refused.contains(says), "{refused}");
+    }
+}

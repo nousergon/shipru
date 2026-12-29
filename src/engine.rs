@@ -30,8 +30,11 @@ use crate::{
 /// How often one change is brought up to date and reviewed again. Few ever need three.
 const CATCH_UPS: u32 = 10;
 
-/// How long an agent that failed us rests at first, and how often an unmerged pull request is looked at.
+/// How long an agent that failed us rests at first, how soon an item that has to wait is looked at again, and how often
+/// GitHub is asked for new ones.
 const REST: Duration = Duration::from_secs(60);
+/// The longest time until a waiting item is looked at again. Each look asks GitHub, which answers only so often in an hour.
+const LATER: Duration = Duration::from_secs(8 * 60);
 
 const HOUR: Duration = Duration::from_secs(60 * 60);
 
@@ -81,6 +84,10 @@ pub struct Issue {
     pub offered: bool,
     /// What people who may change the repository asked for on its pull request, oldest first.
     pub wishes: Vec<String>,
+    /// What reviews found in an earlier version, which was given up.
+    pub given_up: Vec<String>,
+    /// What the writer of the change says about it.
+    pub answers: String,
 }
 
 /// Somebody else's pull request that waits for a review.
@@ -93,6 +100,8 @@ pub struct Offer {
     pub follow: bool,
     /// Whose models wrote it, as far as its own words tell.
     pub families: Vec<String>,
+    /// The addresses of the issues it closes.
+    pub closes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,6 +202,7 @@ pub struct Change {
     pub files: u32,
     pub added: u32,
     pub removed: u32,
+    pub answers: String,
 }
 
 /// The agents, the sandbox and the local copies of the code.
@@ -218,6 +228,9 @@ pub trait Workshop: Sync {
     fn held(&self, id: &ItemId, head: &str) -> Result<Vec<String>, Failure>;
     /// Every agent that wrote into the branch of this item. A new draft builds on the last one.
     fn writers(&self, id: &ItemId) -> Result<Vec<String>, Trouble>;
+    /// Lets the next draft begin from the default branch, with nothing of the last one. `false` if that would drop what a
+    /// person wrote.
+    fn start_again(&self, id: &ItemId) -> Result<bool, Trouble>;
     /// Whether it changes workflow files. GitHub runs those with the repository's secrets as soon as they are pushed, so
     /// nothing may leave this machine before a review has passed it.
     fn changes_workflows(&self, id: &ItemId, head: &str) -> Result<bool, Failure>;
@@ -257,14 +270,18 @@ pub struct Settings {
     pub unreviewed_labels: Vec<String>,
     /// Failed drafts before the item stops.
     pub attempts: u32,
+    /// Reviews in a row that may turn one version down.
+    pub review_rounds: usize,
     /// Tells a person if fewer were finished in 24 hours while others waited all that time.
     pub finished_a_day: Option<u32>,
     /// While this file is there, no new issue is begun.
     pub pause_file: PathBuf,
     /// The repositories where Shipru asks GitHub to merge. In any other a person does.
     pub land: Vec<String>,
-    /// Items worked on at the same time. One more review of someone else's pull request goes on beside them.
+    /// Items worked on at the same time.
     pub parallel: usize,
+    /// Places beside those that only review what others offer: whoever waits for that shouldn't wait for a draft to end.
+    pub reviews: usize,
 }
 
 /// Why GitHub will not merge a change, however long we wait.
@@ -351,11 +368,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
     pub fn run(&self, stop: &AtomicBool) -> Result<(), ledger::Error> {
         let queue = Queue::default();
         std::thread::scope(|scope| {
-            // The first only reviews what others offer: whoever waits for that shouldn't wait for a draft to end.
-            let workers: Vec<_> = (0..=self.settings.parallel.max(1))
+            let workers: Vec<_> = (0..self.settings.reviews + self.settings.parallel.max(1))
                 .map(|place| {
                     let queue = &queue;
-                    log::spawn(scope, move || self.work(queue, place == 0, stop))
+                    log::spawn(scope, move || self.work(queue, place < self.settings.reviews, stop))
                 })
                 .collect();
             let mut result = Ok(());
@@ -393,18 +409,19 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         while !stop.load(Ordering::Relaxed) {
             let mut unfinished = self.ledger().unfinished()?;
             unfinished.retain(|item| item.offered || !only_offers);
-            let Some(id) = queue.take(self.in_order(unfinished)) else {
+            let Some(id) = queue.take(self.in_order(unfinished), Instant::now()) else {
                 queue.wait(stop, Duration::from_secs(1));
                 continue;
             };
             let next = self.step(&id);
-            queue.give_back(&id, matches!(next, Ok(Next::Later)));
+            queue.give_back(&id, matches!(next, Ok(Next::Later)), Instant::now());
             next?;
         }
         Ok(())
     }
 
-    /// What has begun is finished first. Then the most urgent, then the oldest.
+    /// What is closest to its end goes first, so a review comes before a draft. Then the most urgent, then
+    /// what was begun, then the oldest.
     fn in_order(&self, mut items: Vec<Waiting>) -> Vec<ItemId> {
         let paused = self.settings.pause_file.exists();
         items.retain(|item| {
@@ -420,7 +437,13 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 .find_map(|seen| seen.get(&item.id))
                 .unwrap_or(&item.labels);
             let place = urgent.iter().position(|label| labels.contains(label));
-            (!item.begun, place.unwrap_or(urgent.len()))
+            let left = match item.stage {
+                Stage::Landing => 0,
+                Stage::Reviewing => 1,
+                Stage::Checking => 2,
+                _ => 3,
+            };
+            (left, place.unwrap_or(urgent.len()), !item.begun)
         });
         items.into_iter().map(|item| item.id).collect()
     }
@@ -477,7 +500,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             let new = match self.item(&id)? {
                 None => label.is_some(),
                 Some(item) => {
-                    let pushed = offer.follow && item.head.as_ref() != Some(&offer.head);
+                    let pushed = offer.follow && !self.is_turned_down(&item) && item.head.as_ref() != Some(&offer.head);
                     !item.stage.unfinished() && label.is_some_and(|label| pushed || label != item.label)
                 }
             };
@@ -573,7 +596,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                         (Some(agent), _) => agent.clone(),
                         (None, _) => id.to_string(),
                     };
-                    lock(&self.resting).failed(who, Instant::now());
+                    lock(&self.resting).again(who, Instant::now(), HOUR);
                 } else if !ours {
                     lock(&self.resting).0.remove(&id.to_string());
                 }
@@ -621,10 +644,20 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             return Ok(Next::Again);
         }
         if item.stage == Stage::Reviewing {
+            if self.rivals_turned_down(id)? >= VERSIONS {
+                return self.stop(id, item, StopReason::TurnedDown);
+            }
+            // Asked again about the same commit, another reviewer judges whether the findings are right.
+            if self.is_turned_down(item) && item.turned_down.iter().all(|one| one.head != head) {
+                return self.stop(id, item, StopReason::TurnedDown);
+            }
             return self.review(id, item, &offer.issue, head, false);
         }
         let mark = format!("review-{}-{head}", item.label);
         let (word, text) = match &item.findings {
+            Some(findings) if self.is_turned_down(item) => {
+                ("FAIL", format!("{findings}\n\n{}", self.instead(id, item)?))
+            }
             Some(findings) => ("FAIL", findings.clone()),
             None => ("PASS", self.reviewed(item, &[])),
         };
@@ -635,7 +668,11 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 self.hub.comment(id, &mark, &comment).map(|()| true)
             })?;
         }
-        self.record(id, &Event::Answered { head: head.to_owned() })?;
+        let answered = Event::Answered {
+            head: head.to_owned(),
+            label: offer.issue.label,
+        };
+        self.record(id, &answered)?;
         Ok(Next::Finished)
     }
 
@@ -710,6 +747,8 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             issue.wishes = self.hub.wishes(id)?;
         }
 
+        issue.given_up.clone_from(&item.given_up);
+        issue.answers.clone_from(&item.answers);
         let head = item.head.as_deref().unwrap_or_default();
         match item.stage {
             Stage::Ready if issue.blocked => Ok(Next::Later),
@@ -853,11 +892,17 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
     }
 
     fn draft(&self, id: &ItemId, item: &Item, issue: &Issue) -> Result<Next, Interrupted> {
-        if item.failed_drafts >= self.settings.attempts {
+        // A version that needs a third repair has the wrong design, and each repair adds to it.
+        let anew = self.is_turned_down(item);
+        if anew && !item.given_up.is_empty() {
+            self.workshop.start_again(id)?;
+            return self.stop(id, item, StopReason::TurnedDown);
+        }
+        if !anew && item.failed_drafts >= self.settings.attempts {
             return self.stop(id, item, StopReason::OutOfAttempts);
         }
         // A draft that nobody may review can't land, so it isn't written. It builds on what others wrote before it.
-        let wrote = self.workshop.writers(id)?;
+        let wrote = if anew { vec![] } else { self.workshop.writers(id)? };
         let before = self.barred(&wrote);
         let usable = |writer: &&Agent| {
             !writer.not_for.iter().any(|label| issue.labels.contains(label))
@@ -885,16 +930,24 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             return Ok(Next::Later);
         };
 
-        self.record(
+        if anew && !self.workshop.start_again(id)? {
+            return self.stop(id, item, StopReason::TurnedDown);
+        }
+        let item = self.record(
             id,
             &Event::Started {
                 writer: writer.name.clone(),
                 wishes: issue.wishes.len(),
+                anew,
             },
         )?;
+        let issue = Issue {
+            given_up: item.given_up,
+            ..issue.clone()
+        };
         let mut session = self
             .workshop
-            .write(id, issue, &writer.name, item.findings.as_deref(), allowance.budget);
+            .write(id, &issue, &writer.name, item.findings.as_deref(), allowance.budget);
         // There was room when it began, and there is again now. Asked the same way, it would do the same for the same money.
         if let (Some(_), Err(failure)) = (&session.work, &mut session.result)
             && failure.fault == Fault::Ours(Ours::Disk)
@@ -910,6 +963,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             files,
             added,
             removed,
+            answers,
         } = change?;
         self.record(
             id,
@@ -918,6 +972,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 files,
                 added,
                 removed,
+                answers,
             },
         )?;
         Ok(Next::Again)
@@ -944,12 +999,19 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         let Some(families) = families else {
             return self.stop(id, item, StopReason::NoAgent);
         };
+        // Whoever found the fault would find it again.
+        let judged = |agent: &Agent| {
+            let same = item.turned_down.iter().filter(|one| one.head == head);
+            same.filter_map(|one| one.by.as_ref()).any(|by| *by == agent.name)
+        };
         let mut left = self
             .reviewers(&families)
-            .filter(|agent| !item.no_verdict.contains(&agent.name))
+            .filter(|agent| !item.no_verdict.contains(&agent.name) && !judged(agent))
             .peekable();
         if left.peek().is_none() {
-            let why = if item.no_verdict.is_empty() {
+            let why = if item.turned_down.iter().any(|one| one.head == head) {
+                StopReason::TurnedDown
+            } else if item.no_verdict.is_empty() {
                 StopReason::NoAgent
             } else {
                 StopReason::NoVerdict
@@ -960,19 +1022,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             return Ok(Next::Later);
         };
 
-        let mut session = self.workshop.review(id, issue, head, &reviewer.name, allowance.budget);
-        let known = match &session.result {
-            Ok(Verdict::Pass) => Some(0),
-            Ok(Verdict::Fail { findings }) if !findings.is_empty() => {
-                Some(u32::try_from(findings.len()).unwrap_or(u32::MAX))
-            }
-            _ => None,
-        };
-        if let (Some(work), Some(findings)) = (session.work.as_mut(), known)
-            && work.findings.is_none()
-        {
-            work.findings = Some(findings);
-        }
+        let session = self.workshop.review(id, issue, head, &reviewer.name, allowance.budget);
         let verdict = self.finish(id, &reviewer.name, session);
         drop(allowance);
         let failed = |fault, detail| {
@@ -1001,6 +1051,27 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 failed(Fault::Draft(Draft::ReviewFindings), list.collect::<Vec<_>>().join("\n"))
             }
         }
+    }
+
+    /// Whether this version has had all its reviews.
+    fn is_turned_down(&self, item: &Item) -> bool {
+        item.turned_down.len() >= self.settings.review_rounds
+    }
+
+    /// How many other pull requests for the same issue have had all their reviews.
+    fn rivals_turned_down(&self, id: &ItemId) -> Result<usize, Interrupted> {
+        let rivals = self.ledger().rivals(id)?;
+        let mut count = 0;
+        for rival in rivals {
+            count += usize::from(self.item(&rival)?.is_some_and(|rival| self.is_turned_down(&rival)));
+        }
+        Ok(count)
+    }
+
+    /// What the author of a pull request is to do instead of another repair.
+    fn instead(&self, id: &ItemId, item: &Item) -> Result<&'static str, Interrupted> {
+        let versions = self.rivals_turned_down(id)? + usize::from(self.is_turned_down(item));
+        Ok(if versions < VERSIONS { ANEW } else { RETHINK })
     }
 
     fn changes_workflows(&self, id: &ItemId, head: &str) -> Result<bool, Interrupted> {
@@ -1221,7 +1292,13 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             return Ok(Next::Again);
         }
         let mark = format!("stopped-{}", item.label);
-        let last = match &item.findings {
+        let findings = if why == StopReason::TurnedDown {
+            let all = item.turned_down.iter().map(|one| one.findings.as_str());
+            Some(all.collect::<Vec<_>>().join("\n")).filter(|text| !text.is_empty())
+        } else {
+            item.findings.clone()
+        };
+        let last = match findings {
             Some(_) if self.hub.leaks(id)? => {
                 "\n\nNot everyone who reads this may see the code, so the last problem is only in what `shipru log` shows."
                     .to_owned()
@@ -1229,7 +1306,12 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             Some(text) => format!("\n\nThe last problem:\n\n{text}"),
             None => String::new(),
         };
-        let text = explain(why, &last);
+        let text = if item.offered.is_some() && why == StopReason::TurnedDown {
+            let instead = self.instead(id, item)?;
+            format!("This version gets no further review.{last}\n\n{instead}")
+        } else {
+            explain(why, &last)
+        };
         self.once(
             id,
             Action::Comment,
@@ -1237,7 +1319,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             || self.hub.comment(id, &mark, &text).map(|()| true),
         )?;
         self.record(id, &Event::Stopped { why })?;
-        self.alerts.stopped(&id.to_string(), why);
+        // Its author is told on the pull request, and nobody else has to act.
+        if item.offered.is_none() || why != StopReason::TurnedDown {
+            self.alerts.stopped(&id.to_string(), why);
+        }
         Ok(Next::Finished)
     }
 
@@ -1329,6 +1414,7 @@ fn offered(offer: Offer) -> Event {
         labels: offer.issue.labels,
         head: offer.head,
         families: offer.families,
+        closes: offer.closes,
     }
 }
 
@@ -1340,9 +1426,25 @@ fn introduce(id: &ItemId) -> String {
     )
 }
 
+/// How many versions of a change may be turned down before the issue itself is the problem.
+const VERSIONS: usize = 2;
+
+const RETHINK: &str = "Reviews turned down more than one version of what this issue asks for, so no other version is \
+                       reviewed. Think the issue through again or split it, and write that as a new issue.";
+
+/// What the author of a pull request reads once its reviews are used up.
+const ANEW: &str = "Reviews turned this version down as often as they may, so another repair is not reviewed. Start again from \
+                    the issue, in a new pull request and with a simpler design in which these faults can't happen. If you \
+                    think that a finding is wrong, push nothing, remove the label and add it again: then a reviewer who has \
+                    not judged this commit does.";
+
 fn explain(why: StopReason, last: &str) -> String {
     let (what, next) = match why {
         StopReason::OutOfAttempts => ("every draft failed", "Make the issue clearer or smaller"),
+        StopReason::TurnedDown => (
+            "reviews turned this change down as often as they may",
+            "Think the issue through again or split it",
+        ),
         StopReason::NoAgent => (
             "no agent in the settings may write it and have it reviewed",
             "Change the settings",
@@ -1376,10 +1478,10 @@ fn only_for(repo: &str, agent: &str) -> String {
 struct Resting(HashMap<String, (u32, Instant)>);
 
 impl Resting {
-    /// Twice as long after each failure, up to an hour.
-    fn failed(&mut self, who: String, now: Instant) {
+    /// Twice as long each time, up to this long.
+    fn again(&mut self, who: String, now: Instant, most: Duration) {
         let (times, until) = self.0.entry(who).or_insert((0, now));
-        *until = now + REST * 2_u32.pow((*times).min(6));
+        *until = now + most.min(REST * 2_u32.pow((*times).min(6)));
         *times += 1;
     }
 
@@ -1391,26 +1493,27 @@ impl Resting {
 /// Which items a worker holds, and which wait for something outside.
 #[derive(Default)]
 struct Queue {
-    state: Mutex<(HashSet<ItemId>, HashMap<ItemId, Instant>)>,
+    state: Mutex<(HashSet<ItemId>, Resting)>,
     changed: Condvar,
 }
 
 impl Queue {
-    fn take(&self, unfinished: Vec<ItemId>) -> Option<ItemId> {
+    fn take(&self, unfinished: Vec<ItemId>, now: Instant) -> Option<ItemId> {
         let (held, later) = &mut *lock(&self.state);
-        later.retain(|_, until| *until > Instant::now());
         let id = unfinished
             .into_iter()
-            .find(|id| !held.contains(id) && !later.contains_key(id))?;
+            .find(|id| !held.contains(id) && !later.has(&id.to_string(), now))?;
         held.insert(id.clone());
         Some(id)
     }
 
-    fn give_back(&self, id: &ItemId, later: bool) {
+    fn give_back(&self, id: &ItemId, later: bool, now: Instant) {
         let mut state = lock(&self.state);
         state.0.remove(id);
         if later {
-            state.1.insert(id.clone(), Instant::now() + REST);
+            state.1.again(id.to_string(), now, LATER);
+        } else {
+            state.1.0.remove(&id.to_string());
         }
         drop(state);
         self.wake();
@@ -1437,11 +1540,30 @@ mod tests {
         let (mut now, mut tries) = (start, 0);
         while now < start + DAY {
             if !resting.has("o/r#7", now) {
-                resting.failed("o/r#7".into(), now);
+                resting.again("o/r#7".into(), now, HOUR);
                 tries += 1;
             }
             now += REST;
         }
         assert!((25..35).contains(&tries), "{tries}");
+    }
+
+    #[test]
+    fn many_waiting_items_use_up_what_github_answers_in_an_hour() {
+        let (queue, start) = (Queue::default(), Instant::now());
+        let id: ItemId = "o/r#7".parse().unwrap();
+        let looks = |from: Instant| {
+            let minutes = (0..60).map(|minute| from + REST * minute);
+            let took = minutes.filter(|&now| {
+                let took = queue.take(vec![id.clone()], now);
+                took.inspect(|id| queue.give_back(id, true, now)).is_some()
+            });
+            took.count()
+        };
+        let first = looks(start);
+        assert!((8..12).contains(&first), "{first}");
+        // Once it moved on, its next wait is short again.
+        queue.give_back(&id, false, start + HOUR);
+        assert_eq!(looks(start + HOUR), first);
     }
 }

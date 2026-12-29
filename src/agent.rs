@@ -35,8 +35,14 @@ use crate::{
     sandbox::{Sandbox, room_left},
 };
 
+/// How long each answer to a further question may take. The work is done by then, and is not lost if none comes.
+const FURTHER: Duration = Duration::from_secs(5 * 60);
 /// The protocol's own code for it.
 const QUOTA_EXCEEDED: i32 = -32003;
+
+/// What to ask in the same session once the work is done, by the last message of the work and what the agent said to each
+/// question since. `None` ends it.
+pub type Further<'a> = dyn Fn(&str, &[String]) -> Option<String> + 'a;
 
 /// How to start an agent and what to ask of it.
 pub struct Ask<'a> {
@@ -44,6 +50,7 @@ pub struct Ask<'a> {
     /// The agent's own name for how freely it may act, if it has one.
     pub mode: Option<&'a str>,
     pub prompt: String,
+    pub further: &'a Further<'a>,
     pub limit: Duration,
     /// How long it may take to answer at all.
     pub start: Duration,
@@ -60,8 +67,12 @@ pub struct Ask<'a> {
 pub struct Heard {
     /// The agent's own name and version.
     pub program: Option<String>,
-    /// Its last message.
+    /// The last message of its work.
     pub text: String,
+    /// What it said to each further question.
+    pub answers: Vec<String>,
+    /// The work is done. Whatever ends the session after that takes nothing away from it.
+    done: bool,
     pub tokens: Option<Tokens>,
     /// In millionths of a US dollar.
     pub cost: Option<u64>,
@@ -75,6 +86,7 @@ pub fn ask(sandbox: &Sandbox<'_>, ask: &Ask<'_>) -> (Heard, Result<(), Failure>)
         .map_err(|error| stopped(format!("no runtime: {error}")))
         .and_then(|runtime| runtime.block_on(watch(sandbox, ask, &heard)));
     let heard = std::mem::take(&mut *lock(&heard));
+    let result = if heard.done { Ok(()) } else { result };
     (heard, result)
 }
 
@@ -182,11 +194,36 @@ async fn talk(sandbox: &Sandbox<'_>, ask: &Ask<'_>, heard: &Arc<Mutex<Heard>>) -
                     agent.send_request(mode).block_task().await?;
                 }
                 // Agents report tokens in a field the protocol has not settled yet, so this one is read as plain JSON.
-                let prompt = PromptRequest::new(session, vec![ContentBlock::from(ask.prompt.clone())]);
-                agent
-                    .send_request(UntypedMessage::new("session/prompt", prompt)?)
-                    .block_task()
-                    .await
+                let turn = async |prompt: String| {
+                    let prompt = PromptRequest::new(session.clone(), vec![ContentBlock::from(prompt)]);
+                    let sent = agent.send_request(UntypedMessage::new("session/prompt", prompt)?);
+                    let turn = serde_json::from_value::<Turn>(sent.block_task().await?);
+                    let turn =
+                        turn.map_err(|_| Error::new(ErrorCode::INTERNAL_ERROR, "it ended without saying how"))?;
+                    let mut heard = lock(heard);
+                    if let Some(used) = &turn.usage {
+                        heard.tokens = Some(used.after(heard.tokens.unwrap_or_default()));
+                    }
+                    heard.done |= turn.stop_reason == StopReason::EndTurn;
+                    Ok::<_, Error>(turn.stop_reason)
+                };
+                let ended = turn(ask.prompt.clone()).await?;
+                while lock(heard).done {
+                    let question = {
+                        let heard = lock(heard);
+                        (ask.further)(&heard.text, &heard.answers)
+                    };
+                    let Some(question) = question else { break };
+                    lock(heard).answers.push(String::new());
+                    if !matches!(tokio::time::timeout(FURTHER, turn(question)).await, Ok(Ok(_))) {
+                        warn!(
+                            agent = lock(heard).program,
+                            "the agent gave no answer to a further question"
+                        );
+                        break;
+                    }
+                }
+                Ok(ended)
             },
         );
 
@@ -201,11 +238,11 @@ async fn talk(sandbox: &Sandbox<'_>, ask: &Ask<'_>, heard: &Arc<Mutex<Heard>>) -
         }
         std::future::pending::<()>().await;
     };
-    let answer = tokio::select! {
-        answer = session => answer,
+    let ended = tokio::select! {
+        ended = session => ended,
         () = listen => return Err(stopped("the agent could not be reached".into())),
     };
-    let answer = answer.map_err(|error| {
+    let ended = ended.map_err(|error| {
         let what = match error.code {
             ErrorCode::AUTH_REQUIRED => Ours::Credential,
             // A plan whose hours or week are used up starts again by itself.
@@ -234,10 +271,7 @@ async fn talk(sandbox: &Sandbox<'_>, ask: &Ask<'_>, heard: &Arc<Mutex<Heard>>) -
         }
     })?;
 
-    let turn: Turn =
-        serde_json::from_value(answer).map_err(|_| stopped("the agent ended without saying how".into()))?;
-    lock(heard).tokens = turn.usage.map(Usage::tokens);
-    match turn.stop_reason {
+    match ended {
         StopReason::EndTurn => Ok(()),
         reason => {
             let why = match reason {
@@ -254,15 +288,20 @@ async fn talk(sandbox: &Sandbox<'_>, ask: &Ask<'_>, heard: &Arc<Mutex<Heard>>) -
 }
 
 impl Heard {
+    /// The one that it is saying now.
+    fn message(&mut self) -> &mut String {
+        self.answers.last_mut().unwrap_or(&mut self.text)
+    }
+
     fn note(&mut self, update: SessionUpdate) {
         match update {
             SessionUpdate::AgentMessageChunk(chunk) => {
                 if let ContentBlock::Text(text) = chunk.content {
-                    self.text.push_str(&text.text);
+                    self.message().push_str(&text.text);
                 }
             }
             // What comes after a tool call is a new message.
-            SessionUpdate::ToolCall(_) => self.text.clear(),
+            SessionUpdate::ToolCall(_) => self.message().clear(),
             SessionUpdate::UsageUpdate(usage) => {
                 let dollars = usage.cost.filter(|cost| cost.currency == "USD").map(|cost| cost.amount);
                 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "checked to fit")]
@@ -292,33 +331,36 @@ struct Usage {
 
 impl Usage {
     /// Agents differ on whether input includes what came from the cache. The total always does.
-    fn tokens(self) -> Tokens {
+    fn after(&self, before: Tokens) -> Tokens {
         Tokens {
-            input: self.total_tokens.saturating_sub(self.output_tokens),
-            output: self.output_tokens,
-            cached: self.cached_read_tokens.unwrap_or(0),
+            input: before.input + self.total_tokens.saturating_sub(self.output_tokens),
+            output: before.output + self.output_tokens,
+            cached: before.cached + self.cached_read_tokens.unwrap_or(0),
         }
     }
 }
 
 /// Whether the model wants money before it goes on. The protocol has no code for that, so only the words of the provider
-/// or the name that the agent gave it say so.
+/// or the name that the agent gave it say so. Only their letters count: one writes `usageLimitExceeded`, another
+/// `usage_limit_exceeded` or "usage limit exceeded".
 fn unpaid(error: &Error) -> bool {
-    const SIGNS: [&str; 8] = [
-        "insufficient balance",
-        "insufficient credit",
-        "insufficient_quota",
-        "credit balance",
-        "payment required",
-        "usage limit",
-        "usagelimitexceeded",
-        "spendlimitexceeded",
+    const SIGNS: [&str; 9] = [
+        "insufficientbalance",
+        "insufficientcredit",
+        "insufficientquota",
+        "creditbalance",
+        "availablecredits",
+        "outofcredit",
+        "paymentrequired",
+        "usagelimit",
+        "spendlimit",
     ];
     let names = error.data.as_ref().map(named).unwrap_or_default();
     let said = format!("{} {}", error.message, names.join(" ")).to_lowercase();
+    let letters: String = said.chars().filter(char::is_ascii_alphabetic).collect();
     said.split(|c: char| !c.is_ascii_alphanumeric())
         .any(|word| word == "402")
-        || SIGNS.iter().any(|sign| said.contains(sign))
+        || SIGNS.iter().any(|sign| letters.contains(sign))
 }
 
 /// The names and numbers in what came with an error, such as `usageLimitExceeded` or an HTTP status.
@@ -353,9 +395,23 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    use agent_client_protocol::Error;
     use serde_json::json;
 
-    use super::named;
+    use super::{named, unpaid};
+
+    #[test]
+    fn a_used_up_credit_is_taken_for_an_agent_that_broke() {
+        for (said, empty) in [
+            ("429 credit_balance_exhausted", true),
+            ("spend_limit_exceeded", true),
+            ("spendLimitExceeded", true),
+            ("You have used all available credits.", true),
+            ("429 rate_limit_exceeded: try again in 20 s", false),
+        ] {
+            assert_eq!(unpaid(&Error::new(-32603, said)), empty, "{said}");
+        }
+    }
 
     #[test]
     fn a_log_that_hides_why_an_agent_failed_or_shows_a_key() {

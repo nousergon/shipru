@@ -85,9 +85,6 @@ pub struct Config {
     alerts_env: Option<String>,
     /// Tells a person if fewer issues than this were finished in 24 hours while others waited all that time.
     finished_a_day: Option<u32>,
-    /// The time zone of the calendar days in `shipru metrics`, such as `Europe/Berlin`. Without it, UTC.
-    #[serde(default = "utc_zone")]
-    metrics_zone: String,
     #[serde(default)]
     github: GithubSettings,
     linear: Option<LinearSettings>,
@@ -234,14 +231,20 @@ struct Roles {
     review_by: ReviewBy,
     #[serde(default)]
     unreviewed_labels: Vec<String>,
+    /// A file with the project's own rules for a change. Every writer and every reviewer goes by them. In a repository only a
+    /// person may merge a change to it.
+    rules_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 struct LimitSettings {
     parallel: usize,
+    reviews: usize,
     one_check: bool,
     attempts: u32,
+    /// This many reviews in a row may turn one version of a change down. Then it is not mended again but begun anew.
+    review_rounds: u32,
     write_minutes: u64,
     review_minutes: u64,
     check_minutes: u64,
@@ -252,8 +255,10 @@ impl Default for LimitSettings {
     fn default() -> Self {
         Self {
             parallel: 2,
+            reviews: 1,
             one_check: false,
             attempts: 3,
+            review_rounds: 2,
             write_minutes: 60,
             review_minutes: 30,
             check_minutes: 30,
@@ -285,6 +290,38 @@ impl AgentSettings {
 /// What `models_file` may hold, besides tables for other programs, whose names begin with `x-`.
 const MODELS: [&str; 3] = ["router", "agents", "roles"];
 
+/// The name of a file that decides for Shipru. It becomes a pattern for git, and what it names is what a person has to merge.
+/// `None` if it would fit something else.
+fn plain(file: &Path) -> Option<&str> {
+    let name = file.file_name()?.to_str()?;
+    let fits = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+    let good = name.starts_with(|c: char| c.is_ascii_alphanumeric()) && name.chars().all(fits);
+    good.then_some(name)
+}
+
+/// The name of this file, after those of all links on the way to it. Whoever changes one of these gives Shipru another
+/// file. `None` if one of the names isn't plain. The file has to be there.
+fn on_the_way(file: &Path) -> Option<Vec<String>> {
+    let (mut names, mut path) = (vec![], file.to_owned());
+    // The first link from the root on, so that none before it is passed over.
+    while let Some((link, target)) = path
+        .ancestors()
+        .filter_map(|at| Some((at, fs::read_link(at).ok()?)))
+        .last()
+    {
+        names.push(plain(link)?.to_owned());
+        let rest = path.strip_prefix(link).ok()?;
+        let next = link.with_file_name(target);
+        path = if rest.as_os_str().is_empty() {
+            next
+        } else {
+            next.join(rest)
+        };
+    }
+    names.push(plain(&path)?.to_owned());
+    Some(names)
+}
+
 impl Config {
     /// The settings in this file, and in the one that it names.
     pub fn open(path: &Path) -> Result<Self, Error> {
@@ -301,10 +338,8 @@ impl Config {
         else {
             return Self::read(&text);
         };
-        // The name becomes a pattern for git, and what it names is what a person has to merge.
-        let plain = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
         let beside = path.with_file_name(&file);
-        if !file.starts_with(|c: char| c.is_ascii_alphanumeric()) || !file.chars().all(plain) || beside.is_symlink() {
+        if plain(&beside) != Some(&file) || beside.is_symlink() {
             return Err(wrong(format!(
                 "models_file = {file:?} has to be the plain name of a file beside the settings, and no link"
             )));
@@ -487,10 +522,6 @@ impl Config {
         self.folder.join("compare")
     }
 
-    pub fn metrics_zone(&self) -> &str {
-        &self.metrics_zone
-    }
-
     /// Each agent and its model, as the record of its work names it.
     pub fn models(&self) -> BTreeMap<String, String> {
         let model = |(name, agent): (&String, &AgentSettings)| (name.clone(), agent.model(name));
@@ -535,10 +566,12 @@ impl Config {
             review_by: self.roles.review_by,
             unreviewed_labels: self.roles.unreviewed_labels.clone(),
             attempts: self.limits.attempts,
+            review_rounds: self.limits.review_rounds.max(1) as usize,
             finished_a_day: self.finished_a_day,
             pause_file: self.pause_file(),
             land: self.lands().map(str::to_lowercase).collect(),
             parallel: self.limits.parallel,
+            reviews: self.limits.reviews,
         })
     }
 
@@ -563,6 +596,13 @@ impl Config {
         for name in agents {
             programs.insert(name.clone(), self.program(name, &variable)?);
         }
+        let rules = self.roles.rules_file.as_ref().map(|file| {
+            let bad = |why: &str| wrong(format!("rules_file {} {why}", file.display()));
+            let text = fs::read_to_string(file).map_err(|error| bad(&format!("can't be read: {error}")))?;
+            let names = on_the_way(file).ok_or_else(|| bad("has to have a plain name, and so has every link to it"))?;
+            Ok::<_, Error>((names, text))
+        });
+        let (rules_names, rules) = rules.transpose()?.unzip();
         let path = variable("PATH").unwrap_or_default();
         let project = |repo: &Repository| -> Result<_, Error> {
             let install_command = repo.install.iter().map(|install| install.command.as_str());
@@ -584,7 +624,12 @@ impl Config {
                 always_held: ALWAYS_HELD
                     .iter()
                     .map(ToString::to_string)
-                    .chain(self.models_file.iter().map(|file| format!(":(icase,glob)**/{file}")))
+                    .chain(
+                        self.models_file
+                            .iter()
+                            .chain(rules_names.iter().flatten())
+                            .map(|file| format!(":(icase,glob)**/{file}")),
+                    )
                     .collect(),
                 hold: repo.hold.clone(),
                 hold_command: repo.hold_command.clone(),
@@ -604,6 +649,7 @@ impl Config {
         };
         let minutes = |minutes: u64| Duration::from_secs(minutes * 60);
         Ok(Shop {
+            rules,
             dir: self.folder.clone(),
             installed: self.folder.join("installed"),
             source,
@@ -784,10 +830,6 @@ fn observe() -> Level {
 
 fn ready() -> String {
     "ready".into()
-}
-
-fn utc_zone() -> String {
-    "UTC".into()
 }
 
 fn other_family() -> ReviewBy {

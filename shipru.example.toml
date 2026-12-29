@@ -20,8 +20,6 @@ folder = "shipru-data"
 # Tells you if fewer issues than this were finished in 24 hours while others waited all that time. It needs `alerts_env`,
 # the name of a variable that holds a web address, such as a Slack webhook.
 # finished_a_day = 10
-# The time zone of the calendar days in `shipru metrics`, such as "Europe/Berlin". Without it, UTC.
-# metrics_zone = "Europe/Berlin"
 
 # Takes issues from Linear too. Linear's own GitHub integration links the pull request to the issue and closes the issue
 # after the merge. The title of an issue goes into its pull request, so mind who can read that.
@@ -113,10 +111,17 @@ review = ["codex", "deepseek"]
 # half of them goes first. `kinds` are labels that tell easy issues from hard ones, and each kind has its own best.
 best_first = true
 kinds = ["easy", "hard"]
+# Your own rules for a change, in a file. Every writer and every reviewer gets them, and they say when a change is turned down.
+# A rule that begins like "- **1a" is one that the writer has to answer, and the reviewer reads the answer.
+# In a repository, only a person may merge a change to a file with this name.
+# rules_file = "/etc/shipru/rules.md"
 
 # [limits]
-# Issues worked on at the same time. One more review that somebody asked for with `review_label` goes on beside them.
+# Issues and reviews worked on at the same time. A place without work costs nothing, so give as many as the machine can
+# carry. What is closest to its end goes first: a review comes before a draft.
 # parallel = 2
+# Places beside those that only review, so that nobody waits there for a draft to end.
+# reviews = 1
 # Runs only one check or install at a time all the same, for a machine with room for one. A model's answer takes none.
 # one_check = true
 # A check that takes longer counts as failed.
@@ -124,3 +129,9 @@ kinds = ["easy", "hard"]
 # Begins no step while the disk has less free than this. An agent that builds the project may need a lot more than its code,
 # so its session ends at half of this, and that counts as a failed draft.
 # free_gb = 2
+# An issue stops after this many failed drafts. A version that begins anew, see `review_rounds`, has as many again.
+# attempts = 3
+# So many reviews in a row may turn one version of a change down. Then it is not mended again: Shipru gives its own draft up
+# and begins once more from the default branch, with the findings, unless a person wrote into it. A pull request of somebody else
+# gets no further review.
+# review_rounds = 2
