@@ -38,7 +38,7 @@ pub enum Event {
         /// How many requests of people on its pull request it gets with the issue.
         #[serde(default)]
         wishes: usize,
-        /// It begins from the default branch, because reviews turned the version before it down too often.
+        /// Until release 76, Shipru gave up a version that reviews turned down too often and began anew by itself.
         #[serde(default)]
         anew: bool,
     },
@@ -58,8 +58,6 @@ pub enum Event {
     Approved { head: String, by: String },
     /// The user's settings ask for no review of this commit.
     ReviewSkipped { head: String, why: Unreviewed },
-    /// The pull request's label asks to review a commit excused by the issue's label.
-    ReviewRequested { head: String },
     /// The newest code was merged into a reviewed change, because GitHub takes only changes that have it.
     /// It is a new commit, so it is checked and reviewed again.
     CaughtUp { head: String },
