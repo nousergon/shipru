@@ -210,7 +210,7 @@ struct AgentSettings {
     /// Variables it needs, by name. Their values come from Shipru's own environment.
     #[serde(default)]
     env: Vec<String>,
-    /// More hosts it may reach, such as `example.com:443`.
+    /// More hosts it may reach than its own and the router, such as `example.com:443`.
     #[serde(default)]
     hosts: Vec<String>,
 }
@@ -739,7 +739,6 @@ impl Config {
                 program.command = vec!["pi-acp".into()];
                 from = Some("pi-acp @earendil-works/pi-coding-agent");
                 also = Some("pi".to_owned());
-                program.hosts = vec![address(&router.url)?];
                 program.knows_cost = agent.price.is_some();
                 program.files = pi::files(&router.url, router.key_env.as_deref(), model, agent.price)
                     .map(|(path, text)| (path.into(), text))
@@ -774,6 +773,9 @@ impl Config {
                 ))
             })?;
             program.places.extend(places);
+        }
+        if let Some(router) = &self.router {
+            program.hosts.push(address(&router.url)?);
         }
         for host in &agent.hosts {
             program.hosts.push(address(&format!("tcp://{host}"))?);

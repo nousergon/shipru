@@ -102,6 +102,12 @@ fn a_model_that_can_reach_more_than_its_router() {
 }
 
 #[test]
+fn a_program_that_uses_the_router_too_can_not_reach_it() {
+    let hosts = &shop(WHOLE).unwrap().programs["codex"].hosts;
+    assert!(hosts.iter().any(|host| host.port == 4000), "{hosts:?}");
+}
+
+#[test]
 fn a_plan_is_counted_as_money_or_an_api_key_as_none() {
     let text = WHOLE.replace(
         "[agents.codex]\nfamily = \"openai\"",
@@ -152,7 +158,7 @@ fn an_update_that_starts_an_empty_record_because_it_looks_in_another_folder() {
 #[test]
 fn a_file_of_models_that_is_ignored_or_changes_something_else() {
     let folder = TempDir::new().unwrap();
-    let start = WHOLE.find("# Only for agents with a `model`").unwrap();
+    let start = WHOLE.find("# For agents with a `model`").unwrap();
     let main = folder.path().join("shipru.toml");
     let open = |rest: &str, models: &str| {
         std::fs::write(&main, format!("models_file = \"models.toml\"\n{rest}")).unwrap();
