@@ -912,7 +912,8 @@ fn a_pull_request_that_was_turned_down_twice_is_reviewed_for_ever_or_a_wrong_fin
 
 #[test]
 fn an_issue_whose_versions_all_fail_gets_one_new_pull_request_after_the_other() {
-    let setup = Setup::new();
+    let inbox = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let mut setup = Setup::new();
     setup.world.state().issues.clear();
     let give_up = |number: u32| {
         let mut ledger = Ledger::open(&setup.dir.path().join("shipru.db")).unwrap();
@@ -950,11 +951,15 @@ fn an_issue_whose_versions_all_fail_gets_one_new_pull_request_after_the_other() 
         assert!(setup.world.state().comments.last().unwrap().contains(words));
     }
 
-    // The third one isn't even read.
+    // The third one isn't even read, and a person hears of it.
     let asked = setup.world.state().asked.len();
     give_up(101);
     setup.world.state().offer = Some(offer("p3", "p3"));
-    setup.drive();
+    setup.alerts = Some(format!("http://{}", inbox.server_addr()));
+    let told = heard(&inbox, || {
+        setup.drive();
+    });
+    assert!(told.concat().contains("stopped_turned_down"), "{told:?}");
     let state = setup.world.state();
     assert_eq!((setup.item().stage, state.asked.len()), (Stage::Stopped, asked));
 }

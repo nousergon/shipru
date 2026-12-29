@@ -1315,9 +1315,11 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             || self.hub.has_comment(id, &mark),
             || self.hub.comment(id, &mark, &text).map(|()| true),
         )?;
+        // The author of a version that was turned down starts again. Once the issue has had its versions, a person has
+        // to act.
+        let theirs = item.offered.is_some() && why == StopReason::TurnedDown && self.rivals_turned_down(id)? < VERSIONS;
         self.record(id, &Event::Stopped { why })?;
-        // Its author is told on the pull request, and nobody else has to act.
-        if item.offered.is_none() || why != StopReason::TurnedDown {
+        if !theirs {
             self.alerts.stopped(&id.to_string(), why);
         }
         Ok(Next::Finished)
