@@ -207,21 +207,27 @@ fn an_agent_changes_the_rules_that_its_own_work_is_judged_by() {
     std::fs::write(folder.join("old/rules.md"), "Do anything.").unwrap();
     std::os::unix::fs::symlink("rules.md", folder.join("link.md")).unwrap();
     std::os::unix::fs::symlink("old", folder.join("now")).unwrap();
+    std::os::unix::fs::symlink(folder.join("now"), folder.join("next")).unwrap();
+    std::os::unix::fs::symlink("old", folder.join("n*w")).unwrap();
     let shop = |name: &str| {
         let file = folder.join(name);
         let text = WHOLE.replace("[roles]", &format!("[roles]\nrules_file = {file:?}"));
         shop_with(&text, |_| true).map_err(|error| error.to_string())
     };
-    let good = shop("rules.md").unwrap();
-    assert_eq!(good.rules.unwrap(), "- **1a** Do little.");
-    let held = &good.projects.values().next().unwrap().always_held;
-    assert!(held.contains(&":(icase,glob)**/rules.md".into()), "{held:?}");
-    for (name, says) in [
-        ("link.md", "no link"),
-        ("now/rules.md", "no link"),
-        ("*.md", "plain name"),
-        ("none.md", "can't be read"),
+    // Whoever turns a link gives Shipru other rules, so each one on the way is held like the file itself.
+    for (name, rules, names) in [
+        ("rules.md", "- **1a** Do little.", vec!["rules.md"]),
+        ("link.md", "- **1a** Do little.", vec!["link.md", "rules.md"]),
+        ("next/rules.md", "Do anything.", vec!["next", "now", "rules.md"]),
     ] {
+        let good = shop(name).unwrap();
+        assert_eq!(good.rules.unwrap(), rules);
+        let held = &good.projects.values().next().unwrap().always_held;
+        for name in names {
+            assert!(held.contains(&format!(":(icase,glob)**/{name}")), "{name}: {held:?}");
+        }
+    }
+    for (name, says) in [("n*w/rules.md", "plain name"), ("none.md", "can't be read")] {
         let refused = shop(name).err().unwrap();
         assert!(refused.contains(says), "{refused}");
     }

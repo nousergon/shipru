@@ -291,12 +291,30 @@ impl AgentSettings {
 const MODELS: [&str; 3] = ["router", "agents", "roles"];
 
 /// The name of a file that decides for Shipru. It becomes a pattern for git, and what it names is what a person has to merge.
-/// `None` if it would fit something else, or if the file is a link to one that nobody watches.
+/// `None` if it would fit something else.
 fn plain(file: &Path) -> Option<&str> {
     let name = file.file_name()?.to_str()?;
     let fits = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
     let good = name.starts_with(|c: char| c.is_ascii_alphanumeric()) && name.chars().all(fits);
-    (good && !file.is_symlink()).then_some(name)
+    good.then_some(name)
+}
+
+/// The name of this file, after those of all links on the way to it. Whoever changes one of these gives Shipru another
+/// file. `None` if one of the names isn't plain. The file has to be there.
+fn on_the_way(file: &Path) -> Option<Vec<String>> {
+    let (mut names, mut path) = (vec![], file.to_owned());
+    while let Some((link, target)) = path.ancestors().find_map(|at| Some((at, fs::read_link(at).ok()?))) {
+        names.push(plain(link)?.to_owned());
+        let rest = path.strip_prefix(link).ok()?;
+        let next = link.with_file_name(target);
+        path = if rest.as_os_str().is_empty() {
+            next
+        } else {
+            next.join(rest)
+        };
+    }
+    names.push(plain(&path)?.to_owned());
+    Some(names)
 }
 
 impl Config {
@@ -316,7 +334,7 @@ impl Config {
             return Self::read(&text);
         };
         let beside = path.with_file_name(&file);
-        if plain(&beside) != Some(&file) {
+        if plain(&beside) != Some(&file) || beside.is_symlink() {
             return Err(wrong(format!(
                 "models_file = {file:?} has to be the plain name of a file beside the settings, and no link"
             )));
@@ -575,13 +593,11 @@ impl Config {
         }
         let rules = self.roles.rules_file.as_ref().map(|file| {
             let bad = |why: &str| wrong(format!("rules_file {} {why}", file.display()));
-            // A link on the way there could be turned to other rules without a change to a file of this name.
-            let straight = plain(file).filter(|_| !file.ancestors().any(Path::is_symlink));
-            let name = straight.ok_or_else(|| bad("has to have a plain name, with no link on the way there"))?;
             let text = fs::read_to_string(file).map_err(|error| bad(&format!("can't be read: {error}")))?;
-            Ok::<_, Error>((name, text))
+            let names = on_the_way(file).ok_or_else(|| bad("has to have a plain name, and so has every link to it"))?;
+            Ok::<_, Error>((names, text))
         });
-        let (rules_name, rules) = rules.transpose()?.unzip();
+        let (rules_names, rules) = rules.transpose()?.unzip();
         let path = variable("PATH").unwrap_or_default();
         let project = |repo: &Repository| -> Result<_, Error> {
             let install_command = repo.install.iter().map(|install| install.command.as_str());
@@ -605,9 +621,8 @@ impl Config {
                     .map(ToString::to_string)
                     .chain(
                         self.models_file
-                            .as_deref()
-                            .into_iter()
-                            .chain(rules_name)
+                            .iter()
+                            .chain(rules_names.iter().flatten())
                             .map(|file| format!(":(icase,glob)**/{file}")),
                     )
                     .collect(),
