@@ -332,7 +332,10 @@ impl Workshop for &World {
                 };
             }
             s.drafts += 1;
-            s.wrote.push(writer.into());
+            // A claim that nothing has to change leaves no commit, so git names no writer.
+            if !s.already_done {
+                s.wrote.push(writer.into());
+            }
             Session {
                 work: Some(work(writer, Role::Writer)),
                 result: Ok(Change {
@@ -927,10 +930,23 @@ fn a_retry_opens_a_second_pull_request_or_forgets_the_findings() {
         [
             "one writes, told None",
             "two reviews c1",
-            r#"two writes, told Some("a.rs:3: off by one")"#,
-            "three reviews c2"
+            r#"one writes, told Some("a.rs:3: off by one")"#,
+            "two reviews c2"
         ]
     );
+}
+
+#[test]
+fn a_repair_by_another_family_leaves_nobody_to_review_it() {
+    for (rests, writer) in [(None, "four"), (Some("four"), "one")] {
+        let mut setup = Setup::new();
+        setup.settings.writers = vec![agent("one", "red"), agent("two", "blue"), agent("four", "red")];
+        setup.world.state().reviews = vec![fail("wrong")];
+        setup.world.state().resting = rests.into_iter().map(Into::into).collect();
+        setup.drive();
+        let asked = setup.world.state().asked[2].clone();
+        assert!(asked.starts_with(&format!("{writer} writes")), "{asked}");
+    }
 }
 
 fn fail(problem: &str) -> Result<Verdict, Failure> {
@@ -1372,7 +1388,7 @@ fn a_change_that_can_never_merge_waits_forever() {
     setup.drive();
     let state = setup.world.state();
     assert!(
-        state.asked.contains(&r#"two writes, told Some("lint failed")"#.into()),
+        state.asked.contains(&r#"one writes, told Some("lint failed")"#.into()),
         "{:?}",
         state.asked
     );
@@ -1964,6 +1980,8 @@ fn an_agent_that_can_not_start_in_one_repository_rests_for_all() {
             engine.step(&id()).unwrap();
         }
         for item in [id(), other] {
+            // Nobody wrote anything in the other repository yet.
+            setup.world.state().wrote.clear();
             let before = setup.world.state().asked.len();
             while setup.world.state().asked.len() == before {
                 engine.step(&item).unwrap();
