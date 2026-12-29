@@ -253,49 +253,33 @@ impl<S: Source> Workshop for Shop<S> {
             let change = repo.change(&default, head.clone().unwrap_or_else(|| base.clone()))?;
             Ok::<_, Trouble>((head, change))
         };
-        let further = |_: &str, answers: &[String]| {
-            let rules = rules?;
-            let (_, change) = take().ok()?;
-            // Nobody has looked for a key in it yet, so no later draft may build on it.
-            repo.forget(&id.key(), &base).ok()?;
-            (change.files > 0).then(|| further(rules, answers)).flatten()
+        let further = |text: &str, answers: &[String]| {
+            rules
+                .filter(|_| !says_done(text))
+                .and_then(|rules| further(rules, answers))
         };
         let (work, answer) = self.ask(id, writer, &room, prompt, (Role::Writer, &further), budget);
         secrets.extend(self.secrets(id, writer, &room));
         let result = answer.and_then(|(text, answers)| {
-            // While it answered, it mended what it found.
-            let (head, change) = take()?;
-            let answered = |change| {
-                // Only what the reviewer gets to read counts.
-                let answers = Self::answers(&answers, &secrets);
-                match rules.map(|rules| spec::unanswered(rules, &answers)) {
-                    Some(left) if !left.is_empty() => Err(Failure {
-                        fault: Fault::Draft(Draft::CheckFailed),
-                        detail: format!("{UNANSWERED}: {}", left.join(", ")),
-                    }),
-                    _ => Ok(Change { answers, ..change }),
-                }
+            let answered = |change| Change {
+                answers: Self::answers(&answers, &secrets),
+                ..change
             };
-            let says_done = text.lines().rev().find(|line| !line.trim().is_empty());
-            // The last draft may have lacked only an answer to a rule, the reason why a listed file stays as it is, or the
-            // newest code. To anything else that was wrong with it, the same draft is no answer.
-            let answers_do = [LEFT_ALONE, UNANSWERED];
-            let lacked = || findings.is_none_or(|findings| answers_do.iter().any(|lack| findings.contains(lack)));
+            // Taken only now, because the writer mends what it finds while it answers.
+            let (head, change) = take()?;
+            // The last draft may have lacked only the reason why a listed file stays as it is, or only the newest code.
+            // To anything else that was wrong with it, the same draft is no answer.
+            let lacked = || findings.is_none_or(|findings| findings.contains(LEFT_ALONE));
             let ready = head.is_none()
                 && change.files > 0
-                && (caught_up
-                    || lacked()
-                        && (findings.is_some_and(|findings| findings.contains(UNANSWERED))
-                            || unfinished(&repo, issue, &default, &base, "")?.is_some()))
+                && (caught_up || lacked() && unfinished(&repo, issue, &default, &base, "")?.is_some())
                 && unfinished(&repo, issue, &default, &base, &text)?.is_none();
             match head {
-                _ if ready => answered(change),
-                _ if change.files == 0 && says_done.is_some_and(|line| line.trim_matches([' ', '*', '.']) == DONE) => {
-                    Ok(Change {
-                        head: default.clone(),
-                        ..change
-                    })
-                }
+                _ if ready => Ok(answered(change)),
+                _ if change.files == 0 && says_done(&text) => Ok(Change {
+                    head: default.clone(),
+                    ..change
+                }),
                 Some(head) if change.files > 0 => {
                     if let Some(problem) = Self::forbidden(&repo, &secrets, &base, &head, self.project(id)?.workflows)?
                     {
@@ -312,7 +296,7 @@ impl<S: Source> Workshop for Shop<S> {
                             detail: problem,
                         });
                     }
-                    answered(change)
+                    Ok(answered(change))
                 }
                 _ => Err(Failure {
                     fault: Fault::Draft(Draft::Empty),
@@ -1243,6 +1227,12 @@ fn once_more(text: &str, answers: &[String]) -> Option<String> {
     ))
 }
 
+/// Whether a writer says that the code already does what the issue asks.
+fn says_done(text: &str) -> bool {
+    let last = text.lines().rev().find(|line| !line.trim().is_empty());
+    last.is_some_and(|line| line.trim_matches([' ', '*', '.']) == DONE)
+}
+
 /// Asks a writer that is done with its change for its answer to every rule that it has not answered yet.
 fn further(rules: &str, answers: &[String]) -> Option<String> {
     let left = spec::unanswered(rules, &answers.join("\n"));
@@ -1257,14 +1247,11 @@ fn further(rules: &str, answers: &[String]) -> Option<String> {
     Some(format!(
         "Before a reviewer gets your change, go through it by these of the rules for every change: {}. Mend what doesn't meet \
          one now, and nothing else, because your change is handed over after this. Then say for each, for the reviewer, how \
-         the change meets it and in which file and line to see that, or why it can't apply. Give each one line that begins \
-         with its number and a colon, such as `1a: why`, and say nothing else.",
+         the change meets it and in which file and line to see that, why it can't apply, or what is missing. Give each one \
+         line that begins with its number and a colon, such as `1a: why`, and say nothing else.",
         left.join(", ")
     ))
 }
-
-const UNANSWERED: &str = "The reviewer would get no answer to these of the rules for every change, because the last writer gave none, \
-                          repeated a key or setting in it, or wrote too much";
 
 const LEFT_ALONE: &str = "The issue lists these files, and the last draft left them as they are without a reason";
 

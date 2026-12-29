@@ -404,32 +404,15 @@ fn a_writer_or_reviewer_does_not_hear_the_rules_or_an_answer_is_missing() {
     let session = setup.shop.review(&setup.id, &issue, &change.head, "fake", None);
     assert_eq!(session.result.unwrap(), Verdict::Pass);
 
-    // It leaves one out for good. The next one has only that to add.
-    setup.act(r#"echo d > d.txt; SAY='1a: d'"#);
-    let (why, detail) = fault(setup.write());
-    assert_eq!(why, Fault::Draft(Draft::CheckFailed));
-    assert!(detail.ends_with("wrote too much: 1b"), "{detail}");
-    setup.act("SAY='1a: d\\n1b: d'");
-    let again = setup.shop.write(&setup.id, &self::issue(), "fake", Some(&detail), None);
-    assert_eq!(again.result.unwrap().answers, "1a: d\n1b: d");
+    // It runs out of time over an answer. The work was done by then.
+    setup.act(r#"grep -q "Before a reviewer" "$HOME/prompt" && sleep 20; echo d > d.txt; SAY='1a: d'"#);
+    setup.shop.limits.write = Duration::from_secs(3);
+    assert_eq!(setup.written().answers, "");
 
-    // It repeats a setting that may be a key. The reviewer hears nothing of that, so it is no answer.
+    // It repeats a setting that may be a key. The reviewer hears nothing of that.
     let mut setup = Setup::new("echo c > c.txt", "1a: the agent has this in a setting");
     setup.shop.rules = Some("- **1a Small.** Do little.\n".into());
-    assert!(fault(setup.write()).1.ends_with("wrote too much: 1a"));
-
-    // It takes its change back while it answers. What that was is in no history.
-    let mut setup = Setup::new(
-        r#"if grep -q "every change: 1a" "$HOME/prompt"; then rm k.txt; else echo k > k.txt; fi"#,
-        "1a: d",
-    );
-    setup.shop.rules = Some("- **1a Small.** Do little.\n".into());
-    assert_eq!(fault(setup.write()).0, Fault::Draft(Draft::Empty));
-    setup.shop.rules = None;
-    setup.act("echo e > e.txt");
-    let repo = setup.dir.path().join("shipru/repos/o/r.git");
-    let history = git(&repo, &["log", "--format=", "--name-only", &setup.written().head]);
-    assert!(history.contains("e.txt") && !history.contains("k.txt"), "{history}");
+    assert_eq!(setup.written().answers, "");
 }
 
 #[test]
