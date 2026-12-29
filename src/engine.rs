@@ -186,7 +186,8 @@ pub trait Hub: Sync {
     fn write_verdict(&self, id: &ItemId, head: &str, text: &str, labels: &[String]) -> Result<(), Trouble>;
 
     fn merge_requested(&self, id: &ItemId, head: &str) -> Result<bool, Trouble>;
-    /// For this pull request at this commit, and never for one that took its place. `false` if a review was just asked for.
+    /// For this pull request at this commit, and never for one that took its place.
+    /// Returns `false` if a review was just asked for and can reopen.
     fn request_merge(&self, id: &ItemId, pull: &Pull, review_can_reopen: bool) -> Result<bool, Trouble>;
 
     /// Takes back our request to merge, if GitHub still has one. Without it, whatever is pushed next could merge.
@@ -899,8 +900,14 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                     Action::WriteVerdict,
                     || self.hub.has_verdict(id, head, expected.as_deref()),
                     || {
-                        let text = expected.as_ref().map_or_else(verdict, |text| Ok(text.clone()))?;
-                        self.hub.write_verdict(id, head, &text, &issue.labels).map(|()| true)
+                        let written;
+                        let text = if let Some(text) = expected.as_deref() {
+                            text
+                        } else {
+                            written = verdict()?;
+                            &written
+                        };
+                        self.hub.write_verdict(id, head, text, &issue.labels).map(|()| true)
                     },
                 )?;
                 let held = held.map_err(|failure| Interrupted::Failed(failure, None))?;

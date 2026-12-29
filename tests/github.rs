@@ -661,7 +661,11 @@ fn a_verdict_that_someone_else_can_write_or_a_token_that_can_do_too_much() {
     assert!(!(&setup.github).has_verdict(&id(), "fake", None).unwrap());
     assert!((&setup.github).has_verdict(&id(), "real", None).unwrap());
     assert!((&setup.github).has_verdict(&id(), "real", Some("Good")).unwrap());
-    assert!(!(&setup.github).has_verdict(&id(), "real", Some("Not reviewed")).unwrap());
+    assert!(
+        !(&setup.github)
+            .has_verdict(&id(), "real", Some("Not reviewed"))
+            .unwrap()
+    );
     (&setup.github).write_verdict(&id(), "real", "Good", &[]).unwrap();
     let written = &setup.requests("POST /repos/o/r/check-runs")[0];
     assert_eq!(

@@ -629,6 +629,8 @@ mod tests {
         assert!(Item::after(Some(&landing), &Event::ReviewRequested { head: "b".into() }).is_err());
         let reviewing = Item::after(Some(&landing), &request).unwrap();
         assert_eq!(reviewing.stage, Stage::Reviewing);
+        assert!(reviewing.review.is_none());
+        assert!(Item::after(Some(&reviewing), &request).is_err());
         assert!(Item::after(Some(&reviewing), &skipped).is_err());
     }
 

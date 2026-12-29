@@ -505,7 +505,7 @@ impl Github {
         }
         let mut offers = vec![];
         for (node, off_default) in found {
-            // Our own had their review.
+            // The engine handles our own pull requests as part of their issue's work.
             if node.head_ref_name.starts_with(&git::branch("")) {
                 continue;
             }
@@ -1075,14 +1075,14 @@ struct Repository {
     viewer: Option<Login>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Page<T> {
     nodes: Vec<T>,
     page_info: PageInfo,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PageInfo {
     has_next_page: bool,
@@ -1094,7 +1094,7 @@ struct Nodes<T> {
     nodes: Vec<T>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Name {
     name: String,
 }
