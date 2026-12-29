@@ -246,12 +246,12 @@ impl<S: Source> Workshop for Shop<S> {
         };
         // Taken before the writer is asked about it, so nothing that it does meanwhile touches its work.
         let taken = OnceCell::new();
-        let further = |answers: &[String]| {
+        let further = |_: &str, answers: &[String]| {
             let rules = rules?;
             let (_, change) = taken.get_or_init(take).as_ref().ok()?;
             (change.files > 0).then(|| further(rules, answers)).flatten()
         };
-        let (work, answer) = self.ask(id, writer, &room, prompt, Some(&further), budget);
+        let (work, answer) = self.ask(id, writer, &room, prompt, (Role::Writer, &further), budget);
         secrets.extend(self.secrets(id, writer, &room));
         let result = answer.and_then(|(text, answers)| {
             let answered = |change| Change {
@@ -387,12 +387,18 @@ impl<S: Source> Workshop for Shop<S> {
         };
 
         let mut secrets = self.secrets(id, reviewer, &room);
-        let (mut work, answer) = self.ask(id, reviewer, &room, prompt, None, budget);
+        let (mut work, answer) = self.ask(id, reviewer, &room, prompt, (Role::Reviewer, &once_more), budget);
         secrets.extend(self.secrets(id, reviewer, &room));
         let safe = |text: &String| !secrets.iter().any(|secret| text.contains(secret));
         // What it found may be shown on GitHub. An answer with a secret in it counts as none.
         let result = answer
-            .map(|(text, _)| Some(text).filter(safe).unwrap_or_default())
+            .map(|(text, mut answers)| {
+                answers
+                    .pop()
+                    .filter(|text| Verdict::find(text).is_some())
+                    .unwrap_or(text)
+            })
+            .map(|text| Some(text).filter(safe).unwrap_or_default())
             .and_then(|text| match Verdict::find(&text) {
                 Some(Verdict::Fail { mut findings }) => {
                     // A defect in a file or line that doesn't exist is no help to anyone.
@@ -834,14 +840,14 @@ impl<S: Source> Shop<S> {
         Err(last)
     }
 
-    /// `further` is a writer's. A reviewer has none, and may change nothing.
+    /// A reviewer may change nothing.
     fn ask(
         &self,
         id: &ItemId,
         name: &str,
         room: &Room,
         prompt: String,
-        further: Option<&Further>,
+        (role, further): (Role, &Further),
         budget: Option<u64>,
     ) -> (Option<Work>, Result<Said, Failure>) {
         let Some(program) = self.programs.get(name) else {
@@ -860,7 +866,7 @@ impl<S: Source> Shop<S> {
             Ok(signed_in) => signed_in,
             Err(error) => return (None, Err(error.into())),
         };
-        let writes = further.is_some();
+        let writes = role == Role::Writer;
         let tools = [self.tools(id), program.places.clone()].concat();
         let sandbox = Sandbox {
             code: &room.code,
@@ -883,7 +889,7 @@ impl<S: Source> Shop<S> {
         };
         let ask = Ask {
             command: &program.command,
-            further: further.unwrap_or(&|_| None),
+            further,
             mode: mode.as_deref(),
             prompt,
             start: self.limits.start,
@@ -906,7 +912,7 @@ impl<S: Source> Shop<S> {
             ..
         } = heard;
         let work = Work {
-            role: if writes { Role::Writer } else { Role::Reviewer },
+            role,
             agent: shipru_core::Agent {
                 name: name.to_owned(),
                 program: told.unwrap_or_else(|| program.command.first().cloned().unwrap_or_default()),
@@ -1155,6 +1161,31 @@ fn writing(issue: &Issue, findings: Option<&str>, drafted: bool, rules: Option<&
 
 /// The last message of a session's work, and what it said to each further question.
 type Said = (String, Vec<String>);
+
+/// Asks a reviewer once more when nobody can read its verdict. One quotation mark too many is enough for that, and another
+/// review would cost far more.
+fn once_more(text: &str, answers: &[String]) -> Option<String> {
+    if !answers.is_empty() || Verdict::find(text).is_some() {
+        return None;
+    }
+    // The log gets only the kind of mistake, because the answer may repeat a key.
+    let read = text
+        .rfind(r#"{"verdict""#)
+        .map(|at| serde_json::from_str::<Verdict>(&text[at..]));
+    let why = read
+        .and_then(Result::err)
+        .map(|error| format!("{:?}", error.classify()));
+    warn!(
+        why,
+        length = text.len(),
+        "a review without a verdict, so its reviewer is asked once more"
+    );
+    Some(format!(
+        "Your answer has no verdict in the right form. Say it again as that one line, and nothing else. It has to be \
+         valid JSON, so inside a text write each quotation mark as \\\" and each backslash as \\\\.\n\n{}",
+        Verdict::FORM
+    ))
+}
 
 /// Asks a writer that is done with its change for its answer to every rule that it has not answered yet.
 fn further(rules: &str, answers: &[String]) -> Option<String> {

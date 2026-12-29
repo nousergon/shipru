@@ -693,6 +693,28 @@ fn a_reviewer_that_changes_what_it_reviews() {
 }
 
 #[test]
+fn a_whole_review_is_lost_because_of_one_quotation_mark() {
+    let mut setup = Setup::new("echo three >> kept.txt", "Done");
+    let head = setup.written().head;
+    let say = |problem: &str| {
+        format!(
+            r#"SAY='{{\"verdict\":\"fail\",\"findings\":[{{\"file\":\"kept.txt\",\"line\":3,\"problem\":\"{problem}\"}}]}}'"#
+        )
+    };
+    let (broken, whole) = (say(r#"\"three\" is wrong"#), say("three is wrong"));
+    setup.act(&format!(
+        r#"if grep -q "right form" "$HOME/prompt"; then {whole}; else {broken}; fi"#
+    ));
+    let Verdict::Fail { findings } = setup.review(&head).result.unwrap() else {
+        panic!("it passed")
+    };
+    assert_eq!(findings[0].problem, "three is wrong");
+    // It is asked only once.
+    setup.act(&broken);
+    assert_eq!(fault(setup.review(&head)).0, Fault::Ours(Ours::NoVerdict));
+}
+
+#[test]
 fn a_defect_in_code_that_does_not_exist_taken_seriously() {
     let say = r#"{\"verdict\":\"fail\",\"findings\":[
         {\"file\":\"kept.txt\",\"line\":3,\"problem\":\"real\"},
