@@ -430,8 +430,8 @@ impl Item {
                     ..to(Stage::Reviewed)
                 })
             }
-            (stage, Event::Failed { fault, detail, agent }) if stage.unfinished() => Ok(match fault {
-                Fault::Ours(Ours::NoVerdict) => {
+            (stage, Event::Failed { fault, detail, agent }) if stage.unfinished() => Ok(match (stage, fault) {
+                (_, Fault::Ours(Ours::NoVerdict)) | (Stage::Reviewing, Fault::Ours(Ours::OutOfTime)) => {
                     let mut no_verdict = item.no_verdict.clone();
                     no_verdict.extend(agent.clone());
                     Self {
@@ -439,9 +439,9 @@ impl Item {
                         ..item.clone()
                     }
                 }
-                Fault::Ours(_) => item.clone(),
-                Fault::Draft(_) if stage == Stage::Ready => return Err(illegal()),
-                Fault::Draft(what) => {
+                (_, Fault::Ours(_)) => item.clone(),
+                (Stage::Ready, Fault::Draft(_)) => return Err(illegal()),
+                (_, Fault::Draft(what)) => {
                     let excused = matches!(what, Draft::Conflict | Draft::ChangesAsked) && !item.excused.contains(what);
                     Self {
                         failed_drafts: item.failed_drafts + u32::from(!excused),
@@ -457,7 +457,7 @@ impl Item {
                         ..to(Stage::Ready)
                     }
                 }
-                Fault::Issue(_) => to(Stage::Stopped),
+                (_, Fault::Issue(_)) => to(Stage::Stopped),
             }),
             (stage, Event::Stopped { .. }) if stage.unfinished() => Ok(to(Stage::Stopped)),
             (stage, Event::Withdrawn { .. }) if stage.unfinished() || stage == Stage::Stopped => {
@@ -651,6 +651,14 @@ mod tests {
             (item.stage, item.failed_drafts, item.no_verdict),
             (Stage::Reviewing, 0, vec!["two".to_owned()])
         );
+    }
+
+    #[test]
+    fn a_writer_timeout_counts_as_a_missing_verdict() {
+        let drafting = vec![admitted(), started()];
+        let before = after(&drafting).unwrap();
+        let after = after(&with(drafting, [failed(Fault::Ours(Ours::OutOfTime))])).unwrap();
+        assert_eq!(after, before);
     }
 
     #[test]

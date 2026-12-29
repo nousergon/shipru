@@ -1153,6 +1153,37 @@ fn a_fail_without_a_defect_costs_the_draft_an_attempt() {
 }
 
 #[test]
+fn the_only_reviewer_is_asked_for_ever_when_it_runs_out_of_time() {
+    for what in [Ours::NoVerdict, Ours::OutOfTime] {
+        let mut setup = Setup::new();
+        setup.settings.reviewers.truncate(2);
+        setup.world.state().reviews = vec![Err(ours(what)); 2];
+        setup.drive();
+        assert_eq!(setup.world.state().asked[1..], ["two reviews c1"], "{what:?}");
+        let item = setup.item();
+        assert_eq!((item.stage, item.no_verdict), (Stage::Stopped, vec!["two".to_owned()]));
+        let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+        assert!(matches!(
+            reader.entries().unwrap().last().unwrap().event,
+            Event::Stopped {
+                why: StopReason::NoVerdict
+            }
+        ));
+        assert_eq!(setup.world.state().comments.len(), 1);
+    }
+}
+
+#[test]
+fn a_reviewer_timeout_leaves_the_next_reviewer_waiting() {
+    let setup = Setup::new();
+    setup.world.state().reviews = vec![Ok(Verdict::Pass), Err(ours(Ours::OutOfTime))];
+    setup.drive();
+    assert_eq!(setup.world.state().asked[1..], ["two reviews c1", "three reviews c1"]);
+    assert_eq!(setup.item().stage, Stage::Landed);
+    assert_eq!(setup.merged_by(), MergedBy::Shipru);
+}
+
+#[test]
 fn a_model_that_is_down_is_blamed_on_the_item() {
     let setup = Setup::new();
     setup.world.state().writes = vec![ours(Ours::Unreachable)];
