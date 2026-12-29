@@ -54,8 +54,6 @@ pub enum Error {
     Unbalanced { item: String, seq: i64, problem: String },
     #[error("the ledger file is damaged: {0}")]
     Damaged(String),
-    #[error("SQLite error in ledger::Reader::local_date")]
-    LocalDate,
     #[error("the ledger could not be read or written: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("the ledger's lock file could not be used: {0}")]
@@ -192,14 +190,6 @@ impl Reader {
         )?;
         let rows = entries.query_map([id.to_string()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         Ok(rows.collect::<Result<_, _>>()?)
-    }
-
-    /// The machine's calendar day for a ledger timestamp.
-    pub(crate) fn local_date(&self, at: u64) -> Result<String, Error> {
-        self.0
-            .prepare_cached("SELECT date(?1, 'unixepoch', 'localtime')")
-            .and_then(|mut date| date.query_row([at / 1000], |row| row.get(0)))
-            .map_err(|_| Error::LocalDate)
     }
 
     /// Changes that landed before `until` and were never looked at again: the item, its commit and when it landed.

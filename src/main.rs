@@ -91,7 +91,7 @@ enum Command {
     },
     /// Show what was done, how well and at what cost
     Metrics {
-        /// Only issues taken in the last so many days (daily JSON totals always cover the whole ledger)
+        /// Only issues taken in the last so many days
         #[arg(long)]
         days: Option<u64>,
         /// Everything, for another program to read
@@ -163,18 +163,13 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
         Command::Metrics { days, json, prometheus } => {
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             let since = days.map_or(0, |days| now.saturating_sub(days.saturating_mul(86_400)));
-            let (since, now) = (since * 1000, now * 1000);
-            let reader = Reader::open(&ledger)?;
+            let metrics = Metrics::of(&Reader::open(&ledger)?.entries()?, since * 1000, now * 1000);
             if *json {
-                let metrics = Metrics::with_days(&reader, since, now)?;
                 println!("{}", serde_json::to_string(&metrics)?);
+            } else if *prometheus {
+                print!("{}", metrics.prometheus());
             } else {
-                let metrics = Metrics::of(&reader.entries()?, since, now);
-                if *prometheus {
-                    print!("{}", metrics.prometheus());
-                } else {
-                    print!("{metrics}");
-                }
+                print!("{metrics}");
             }
         }
         Command::Compare {
@@ -589,11 +584,6 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-
-    #[test]
-    fn a_since_filter_cannot_be_used_with_json() {
-        assert!(Cli::try_parse_from(["shipru", "metrics", "--json", "--since", "7"]).is_err());
-    }
 
     #[test]
     fn a_log_line_that_cannot_be_traced_to_its_run() {

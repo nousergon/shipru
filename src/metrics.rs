@@ -7,9 +7,9 @@ use std::{
 };
 
 use serde::Serialize;
-use shipru_core::{Draft, Event, Fault, MergedBy, Ours, Role, Stage, StopReason, Tokens, Work};
+use shipru_core::{Event, Fault, MergedBy, Ours, Role, Stage, StopReason, Tokens, Work};
 
-use crate::ledger::{self, Entry, Reader};
+use crate::ledger::Entry;
 
 /// Raised when a field goes or changes its meaning. A new field doesn't raise it.
 const FORMAT: u32 = 2;
@@ -21,81 +21,6 @@ pub struct Metrics {
     /// What each model did, as a writer and as a reviewer.
     pub models: Vec<Model>,
     pub rounds: Vec<Round>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct JsonMetrics {
-    #[serde(flatten)]
-    metrics: Metrics,
-    /// Additive totals over the whole ledger, independent of the round filter.
-    days: Vec<Day>,
-}
-
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-struct DayKey {
-    date: String,
-    model: Option<String>,
-    role: &'static str,
-    complexity: Option<String>,
-    kind: Option<String>,
-    repository: String,
-}
-
-#[derive(Debug, Serialize)]
-struct Day {
-    #[serde(flatten)]
-    key: DayKey,
-    #[serde(flatten)]
-    counts: DayCounts,
-}
-
-#[derive(Debug, Default, Serialize)]
-struct DayCounts {
-    attempts: u64,
-    merged: u64,
-    withdrawn: u64,
-    stopped: u64,
-    first_review_passed: u64,
-    redone: u64,
-    retries_ours: u64,
-    seconds: u64,
-    seconds_count: u64,
-    landed_under_1h: u64,
-    landed_1_4h: u64,
-    landed_4_24h: u64,
-    landed_over_24h: u64,
-    lines_added: Sum,
-    lines_removed: Sum,
-    aged_count: u64,
-    aged_kept_lines: u64,
-    aged_added_lines: u64,
-    repaired_7d: Option<u64>,
-    verdicts_pass: u64,
-    verdicts_fail: u64,
-    findings: Sum,
-    sessions: u64,
-    unknown_cost_sessions: u64,
-    tokens_in: Sum,
-    tokens_cached: Sum,
-    tokens_out: Sum,
-    cost_microusd: u64,
-}
-
-/// An empty sum is zero; a sum with an unknown term is unknown.
-#[derive(Debug, Serialize)]
-#[serde(transparent)]
-struct Sum(Option<u64>);
-
-impl Default for Sum {
-    fn default() -> Self {
-        Self(Some(0))
-    }
-}
-
-impl Sum {
-    fn add(&mut self, term: Option<u64>) {
-        self.0 = self.0.zip(term).map(|(total, term)| total + term);
-    }
 }
 
 /// An issue from being labelled to its end. Labelling it again starts another round.
@@ -138,11 +63,6 @@ pub struct Round {
     /// Somebody sent it back to work: an earlier round had stopped, or an agent had begun in it.
     #[serde(skip)]
     again: bool,
-    #[serde(skip)]
-    repository: String,
-    /// A merge can supersede an earlier end without changing the legacy `ended` field.
-    #[serde(skip)]
-    end: Option<(u64, Option<String>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -262,26 +182,30 @@ impl Faults {
 impl Metrics {
     /// `entries` are in order within each item. Only rounds taken at `since` or later count.
     pub fn of(entries: &[Entry], since: u64, now: u64) -> Self {
-        Self::since(rounds(entries, now), since)
-    }
-
-    pub fn with_days(ledger: &Reader, since: u64, now: u64) -> Result<JsonMetrics, ledger::Error> {
-        let entries = ledger.entries()?;
-        let mut days = Days {
-            ledger,
-            rows: BTreeMap::new(),
-        };
-        let rounds = rounds(&entries, now);
-        days.sessions(&entries)?;
-        days.ends(&rounds)?;
-        let days = days.rows.into_iter().map(|(key, counts)| Day { key, counts }).collect();
-        Ok(JsonMetrics {
-            metrics: Self::since(rounds, since),
-            days,
-        })
-    }
-
-    fn since(mut rounds: Vec<Round>, since: u64) -> Self {
+        let mut rounds: Vec<Round> = vec![];
+        for (n, entry) in entries.iter().enumerate() {
+            if let Event::Admitted { labels, .. } | Event::Relabelled { labels, .. } = &entry.event {
+                let mut round = Round::new(entry, labels);
+                round.again = rounds.last().is_some_and(|last| {
+                    last.item == round.item && (last.again || last.why.is_some() || !last.sessions.is_empty())
+                });
+                rounds.push(round);
+            }
+            if let Event::Offered { labels, .. } = &entry.event {
+                let id = entry.id.to_string();
+                // A newer commit before its review is still the same request.
+                if rounds.last().is_none_or(|last| last.item != id || last.ended.is_some()) {
+                    rounds.push(Round::new(entry, labels));
+                }
+            }
+            if let Event::Merged { head, .. } = &entry.event {
+                land_the_round_of(head, &mut rounds);
+            }
+            if let Some(round) = rounds.last_mut() {
+                let next = entries.get(n + 1).filter(|next| next.id == entry.id);
+                round.note(entry, next.map_or(now, |next| next.at));
+            }
+        }
         rounds.retain(|round| round.taken >= since);
         Self {
             format: FORMAT,
@@ -290,34 +214,6 @@ impl Metrics {
             rounds,
         }
     }
-}
-
-fn rounds(entries: &[Entry], now: u64) -> Vec<Round> {
-    let mut rounds: Vec<Round> = vec![];
-    for (n, entry) in entries.iter().enumerate() {
-        if let Event::Admitted { labels, .. } | Event::Relabelled { labels, .. } = &entry.event {
-            let mut round = Round::new(entry, labels);
-            round.again = rounds.last().is_some_and(|last| {
-                last.item == round.item && (last.again || last.why.is_some() || !last.sessions.is_empty())
-            });
-            rounds.push(round);
-        }
-        if let Event::Offered { labels, .. } = &entry.event {
-            let id = entry.id.to_string();
-            // A newer commit before its review is still the same request.
-            if rounds.last().is_none_or(|last| last.item != id || last.ended.is_some()) {
-                rounds.push(Round::new(entry, labels));
-            }
-        }
-        if let Event::Merged { head, .. } = &entry.event {
-            land_the_round_of(head, &mut rounds);
-        }
-        if let Some(round) = rounds.last_mut() {
-            let next = entries.get(n + 1).filter(|next| next.id == entry.id);
-            round.note(entry, next.map_or(now, |next| next.at));
-        }
-    }
-    rounds
 }
 
 /// A person may merge a draft after the label was put on again, whatever newer rounds did meanwhile. Then the round of that
@@ -337,7 +233,6 @@ fn land_the_round_of(head: &str, rounds: &mut Vec<Round>) {
     };
     (landed.ended, landed.why, landed.again) = (None, None, true);
     for round in later {
-        landed.labels = round.labels;
         landed.drafts += round.drafts;
         landed.redone |= round.redone;
         landed.sessions.extend(round.sessions);
@@ -377,17 +272,7 @@ impl Round {
             sessions: vec![],
             versions: vec![],
             again: false,
-            repository: entry.id.repo().to_owned(),
-            end: None,
         }
-    }
-
-    fn last_writer(&self) -> Option<&str> {
-        self.sessions
-            .iter()
-            .rev()
-            .find(|work| work.role == Role::Writer)
-            .map(|work| work.agent.model.as_str())
     }
 
     fn counts(&mut self, version: Version) {
@@ -400,8 +285,7 @@ impl Round {
         let before = std::mem::replace(&mut self.stage, stage.name());
         if stage.unfinished() {
             *self.seconds.entry(stage.name()).or_default() += until.saturating_sub(entry.at) / 1000;
-        } else if self.ended.is_none() || before != self.stage || matches!(entry.event, Event::Merged { .. }) {
-            self.end = Some((entry.at, self.last_writer().map(str::to_owned)));
+        } else {
             self.ended.get_or_insert(entry.at);
         }
         match &entry.event {
@@ -429,9 +313,10 @@ impl Round {
                 ..
             } => {
                 self.drafts += 1;
+                let mut writers = self.sessions.iter().rev().filter(|work| work.role == Role::Writer);
                 self.counts(Version {
                     head: head.clone(),
-                    model: self.last_writer().unwrap_or_default().to_owned(),
+                    model: writers.next().map(|work| work.agent.model.clone()).unwrap_or_default(),
                     files: *files,
                     added: *added,
                     removed: *removed,
@@ -461,7 +346,6 @@ impl Round {
                 }
             }
             Event::Merged { by, head, .. } => {
-                self.aged = None;
                 self.unaided = *by == MergedBy::Shipru && !self.again;
                 let ours = self.versions.iter().find(|one| one.head == *head).cloned();
                 self.edited = ours.is_none();
@@ -470,141 +354,6 @@ impl Round {
             }
             _ => {}
         }
-    }
-}
-
-struct Days<'a> {
-    ledger: &'a Reader,
-    rows: BTreeMap<DayKey, DayCounts>,
-}
-
-impl Days<'_> {
-    fn ends(&mut self, rounds: &[Round]) -> Result<(), ledger::Error> {
-        for round in rounds.iter().filter(|round| !round.offered) {
-            if let Some((at, model)) = &round.end {
-                let row = self.row(*at, model.as_deref(), Role::Writer, &round.labels, &round.repository)?;
-                row.ended(round, *at);
-            }
-        }
-        Ok(())
-    }
-
-    fn row(
-        &mut self,
-        at: u64,
-        model: Option<&str>,
-        role: Role,
-        labels: &[String],
-        repository: &str,
-    ) -> Result<&mut DayCounts, ledger::Error> {
-        let label = |prefix: &str| labels.iter().find_map(|label| label.strip_prefix(prefix)).map(str::to_owned);
-        Ok(self
-            .rows
-            .entry(DayKey {
-                date: self.ledger.local_date(at)?,
-                model: model.filter(|model| !model.is_empty()).map(str::to_owned),
-                role: role_name(role),
-                complexity: label("complexity:"),
-                kind: label("kind:"),
-                repository: repository.to_owned(),
-            })
-            .or_default())
-    }
-
-    fn sessions(&mut self, entries: &[Entry]) -> Result<(), ledger::Error> {
-        let mut labels: &[String] = &[];
-        let mut review: Option<(u64, &Work)> = None;
-        for entry in entries {
-            let repo = entry.id.repo();
-            match &entry.event {
-                Event::Admitted { labels: new, .. }
-                | Event::Relabelled { labels: new, .. }
-                | Event::Offered { labels: new, .. } => {
-                    labels = new;
-                    review = None;
-                }
-                Event::Worked(work) => {
-                    self.row(entry.at, Some(&work.agent.model), work.role, labels, repo)?.worked(work);
-                    review = (work.role == Role::Reviewer).then_some((entry.at, work));
-                }
-                event => {
-                    // Only the session immediately before the verdict produced it.
-                    let last = review.take();
-                    let (passed, by) = match event {
-                        Event::Approved { by, .. } => (true, Some(by.as_str())),
-                        Event::Failed {
-                            fault: Fault::Draft(Draft::ReviewFindings),
-                            agent,
-                            ..
-                        } => (false, agent.as_deref()),
-                        _ => continue,
-                    };
-                    let (at, work) = last
-                        .filter(|(_, work)| Some(work.agent.name.as_str()) == by)
-                        .map_or((entry.at, None), |(at, work)| (at, Some(work)));
-                    let model = work.map(|work| work.agent.model.as_str());
-                    let row = self.row(at, model, Role::Reviewer, labels, repo)?;
-                    if passed {
-                        row.verdicts_pass += 1;
-                    } else {
-                        row.verdicts_fail += 1;
-                        row.findings.add(work.and_then(|work| work.findings).map(u64::from));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-impl DayCounts {
-    fn ended(&mut self, round: &Round, at: u64) {
-        self.attempts += 1;
-        self.redone += u64::from(round.drafts.saturating_sub(1));
-        self.retries_ours += u64::from(round.faults.ours);
-        let elapsed = at.saturating_sub(round.taken);
-        self.seconds += elapsed / 1000;
-        self.seconds_count += 1;
-        self.withdrawn += u64::from(round.stage == Stage::Withdrawn.name());
-        self.stopped += u64::from(round.stage == Stage::Stopped.name());
-        if round.stage != Stage::Landed.name() {
-            return;
-        }
-        self.merged += 1;
-        let turned_down = round.failures.iter().any(|failed| {
-            matches!(failed.fault, Fault::Draft(Draft::ReviewFindings | Draft::ChangesAsked))
-        });
-        self.first_review_passed += u64::from(!turned_down);
-        const HOUR: u64 = 3_600_000;
-        let bucket = if elapsed < HOUR {
-            &mut self.landed_under_1h
-        } else if elapsed < 4 * HOUR {
-            &mut self.landed_1_4h
-        } else if elapsed <= 24 * HOUR {
-            &mut self.landed_4_24h
-        } else {
-            &mut self.landed_over_24h
-        };
-        *bucket += 1;
-        let written = (!round.edited).then_some((round.added, round.removed));
-        // Aging measures the merge commit itself, even when its head was not one of our drafts.
-        let added = round.aged.map(|aged| aged.added).or(written.map(|(added, _)| added));
-        self.lines_added.add(added.map(u64::from));
-        self.lines_removed.add(written.map(|(_, removed)| u64::from(removed)));
-        if let Some(aged) = round.aged {
-            self.aged_count += 1;
-            self.aged_kept_lines += u64::from(aged.kept);
-            self.aged_added_lines += u64::from(aged.added);
-        }
-    }
-
-    fn worked(&mut self, work: &Work) {
-        self.sessions += 1;
-        self.unknown_cost_sessions += u64::from(work.cost.is_none());
-        self.cost_microusd += work.cost.unwrap_or_default();
-        self.tokens_in.add(work.tokens.map(|tokens| tokens.input));
-        self.tokens_cached.add(work.tokens.map(|tokens| tokens.cached));
-        self.tokens_out.add(work.tokens.map(|tokens| tokens.output));
     }
 }
 
@@ -652,12 +401,10 @@ impl fmt::Display for Metrics {
             ..
         } in &self.models
         {
-            let landed = if *role == Role::Writer {
-                format!("{landed} of {ended}")
-            } else {
-                String::new()
+            let (role, landed) = match role {
+                Role::Writer => ("writer", format!("{landed} of {ended}")),
+                Role::Reviewer => ("reviewer", String::new()),
             };
-            let role = role_name(*role);
             let tokens = known(
                 used.unknown_tokens,
                 used.sessions,
@@ -782,15 +529,11 @@ impl Model {
             .replace('\\', r"\\")
             .replace('"', "\\\"")
             .replace('\n', r"\n");
-        let role = role_name(self.role);
+        let role = match self.role {
+            Role::Writer => "writer",
+            Role::Reviewer => "reviewer",
+        };
         format!("{{model=\"{name}\",role=\"{role}\"{more}}}")
-    }
-}
-
-fn role_name(role: Role) -> &'static str {
-    match role {
-        Role::Writer => "writer",
-        Role::Reviewer => "reviewer",
     }
 }
 
@@ -876,16 +619,12 @@ fn models(rounds: &[Round]) -> Vec<Model> {
 
 #[cfg(test)]
 mod tests {
-    use shipru_core::{Agent, Cancelled, Item, ItemId, Seconds};
+    use shipru_core::{Agent, Cancelled, Draft, Item, ItemId, Seconds};
 
     use super::*;
 
     fn work(role: Role, model: &str, cost: Option<u64>) -> Event {
-        Event::Worked(session(role, model, cost))
-    }
-
-    fn session(role: Role, model: &str, cost: Option<u64>) -> Work {
-        Work {
+        Event::Worked(Work {
             role,
             agent: Agent {
                 name: "a".into(),
@@ -898,7 +637,7 @@ mod tests {
             tokens: None,
             cost,
             findings: None,
-        }
+        })
     }
 
     /// One event each second.
@@ -926,253 +665,6 @@ mod tests {
             removed: 3,
             answers: String::new(),
         }
-    }
-
-    fn ledger(entries: &[Entry]) -> (tempfile::TempDir, Reader) {
-        let folder = tempfile::tempdir().unwrap();
-        let path = folder.path().join("ledger.db");
-        drop(crate::ledger::Ledger::open(&path).unwrap());
-        let db = rusqlite::Connection::open(&path).unwrap();
-        let mut previous = None;
-        let mut seq = 0;
-        for entry in entries {
-            let from = previous.filter(|last: &&Entry| last.id == entry.id);
-            seq = if from.is_some() { seq + 1 } else { 1 };
-            db.execute(
-                "INSERT INTO entry (item, seq, at, from_stage, to_stage, event) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                (
-                    entry.id.to_string(),
-                    seq,
-                    entry.at,
-                    from.map(|last| last.after.stage.name()),
-                    entry.after.stage.name(),
-                    serde_json::to_string(&entry.event).unwrap(),
-                ),
-            )
-            .unwrap();
-            previous = Some(entry);
-        }
-        (folder, Reader::open(&path).unwrap())
-    }
-
-    fn admitted(labels: &[&str]) -> Event {
-        Event::Admitted {
-            label: "1".into(),
-            labels: labels.iter().copied().map(str::to_owned).collect(),
-        }
-    }
-
-    fn started() -> Event {
-        Event::Started {
-            writer: "a".into(),
-            wishes: 0,
-            anew: false,
-        }
-    }
-
-    fn merged(head: &str) -> Event {
-        Event::Merged {
-            head: head.into(),
-            commit: "m".into(),
-            by: MergedBy::Person,
-        }
-    }
-
-    #[test]
-    fn a_day_counts_an_attempt_or_its_cost_twice_or_not_at_all() {
-        let paid = |cost, input, cached, output| {
-            Event::Worked(Work {
-                tokens: Some(Tokens { input, cached, output }),
-                ..session(Role::Writer, "writer", cost)
-            })
-        };
-        let mut all = entries(
-            "o/r#1",
-            &[
-                admitted(&[]),
-                started(),
-                paid(Some(10_000), 10, 4, 2),
-                committed("a"),
-                merged("a"),
-            ],
-        );
-        all.extend(entries(
-            "o/r#2",
-            &[
-                admitted(&[]),
-                started(),
-                paid(Some(20_000), 20, 5, 3),
-                paid(None, 30, 6, 4),
-                Event::Withdrawn {
-                    why: Cancelled::Unlabelled,
-                },
-            ],
-        ));
-        let day = 1_700_000_000_000;
-        for entry in &mut all {
-            entry.at = day;
-        }
-        let (_folder, ledger) = ledger(&all);
-        let metrics = Metrics::with_days(&ledger, day + 1, day + 1).unwrap();
-        assert!(metrics.metrics.rounds.is_empty());
-        let [row] = metrics.days.as_slice() else {
-            panic!("expected one writer row");
-        };
-        let counts = &row.counts;
-        assert_eq!((counts.attempts, counts.merged, counts.withdrawn), (2, 1, 1));
-        assert_eq!(
-            (counts.sessions, counts.cost_microusd, counts.unknown_cost_sessions),
-            (3, 30_000, 1)
-        );
-        assert_eq!(
-            (counts.tokens_in.0, counts.tokens_cached.0, counts.tokens_out.0),
-            (Some(60), Some(15), Some(9))
-        );
-    }
-
-    #[test]
-    fn a_late_fact_lands_on_the_wrong_day() {
-        let (_clock_folder, clock) = ledger(&[]);
-        // Find a local midnight without assuming the test process runs in UTC.
-        let (mut before, mut after) = (1_700_000_000, 1_700_086_400);
-        let first = clock.local_date(before * 1000).unwrap();
-        while after - before > 1 {
-            let middle = (before + after) / 2;
-            if clock.local_date(middle * 1000).unwrap() == first {
-                before = middle;
-            } else {
-                after = middle;
-            }
-        }
-        let midnight = after * 1000;
-        let mut all = entries(
-            "o/r#1",
-            &[
-                admitted(&[]),
-                started(),
-                work(Role::Writer, "writer", None),
-                committed("a"),
-                Event::CheckPassed { head: "a".into() },
-                work(Role::Reviewer, "reviewer", Some(42)),
-                Event::Approved {
-                    head: "a".into(),
-                    by: "a".into(),
-                },
-                merged("a"),
-                Event::Aged { kept: 1, added: 3 },
-            ],
-        );
-        let late = midnight + 14 * 86_400_000;
-        for (entry, at) in all.iter_mut().zip([
-            midnight - 6000,
-            midnight - 5000,
-            midnight - 4000,
-            midnight - 3000,
-            midnight - 2000,
-            midnight - 1000,
-            midnight,
-            midnight + 1000,
-            late,
-        ]) {
-            entry.at = at;
-        }
-        let (_folder, ledger) = ledger(&all);
-        let metrics = Metrics::with_days(&ledger, 0, late).unwrap();
-        let [review, writing, landing] = metrics.days.as_slice() else {
-            panic!("expected two session rows before midnight and one merge row after");
-        };
-        assert_eq!(review.key.date, first);
-        assert_eq!((review.counts.sessions, review.counts.verdicts_pass), (1, 1));
-        assert_eq!((writing.counts.attempts, writing.counts.sessions), (0, 1));
-        assert_eq!(writing.counts.tokens_in.0, None);
-        assert_eq!(landing.key.date, ledger.local_date(midnight).unwrap());
-        let counts = &landing.counts;
-        assert_eq!((counts.attempts, counts.seconds, counts.seconds_count), (1, 7, 1));
-        assert_eq!((counts.aged_count, counts.aged_kept_lines, counts.aged_added_lines), (1, 1, 3));
-        assert_eq!(counts.lines_added.0, Some(3));
-    }
-
-    #[test]
-    fn a_draft_that_was_not_at_fault_counts_as_redone() {
-        let failed = |fault| Event::Failed {
-            fault,
-            detail: String::new(),
-            agent: None,
-        };
-        let sandbox = failed(Fault::Ours(Ours::Sandbox));
-        let mut all = entries(
-            "o/r#1",
-            &[
-                admitted(&[]),
-                started(),
-                sandbox.clone(),
-                work(Role::Writer, "first", None),
-                committed("a"),
-                Event::CheckPassed { head: "a".into() },
-                Event::Worked(Work {
-                    findings: Some(2),
-                    ..session(Role::Reviewer, "reviewer", None)
-                }),
-                Event::Failed {
-                    fault: Fault::Draft(Draft::ReviewFindings),
-                    detail: String::new(),
-                    agent: Some("a".into()),
-                },
-                started(),
-                sandbox,
-                work(Role::Writer, "first", None),
-                committed("b"),
-                failed(Fault::Draft(Draft::CheckFailed)),
-                started(),
-                work(Role::Writer, "last", None),
-                committed("c"),
-                merged("c"),
-            ],
-        );
-        for entry in &mut all {
-            entry.at = 1_700_000_000_000;
-        }
-        let (_folder, ledger) = ledger(&all);
-        let metrics = Metrics::with_days(&ledger, 0, all[0].at).unwrap();
-        let [first, last, reviewer] = metrics.days.as_slice() else {
-            panic!("expected each model's own row");
-        };
-        assert_eq!((first.counts.attempts, first.counts.sessions), (0, 2));
-        let counts = &last.counts;
-        assert_eq!(
-            (counts.merged, counts.redone, counts.retries_ours, counts.first_review_passed),
-            (1, 2, 2, 0)
-        );
-        assert_eq!((reviewer.counts.verdicts_fail, reviewer.counts.findings.0), (1, Some(2)));
-    }
-
-    #[test]
-    fn what_is_unknown_is_shown_as_nothing() {
-        let (_folder, empty) = ledger(&[]);
-        let json = serde_json::to_value(Metrics::with_days(&empty, 0, 0).unwrap()).unwrap();
-        assert_eq!(json["days"], serde_json::json!([]));
-        let all = entries(
-            "o/r#1:x/y",
-            &[admitted(&["complexity:medium", "kind:Bug"]), merged("external")],
-        );
-        let (_folder, ledger) = ledger(&all);
-        let json = serde_json::to_value(Metrics::with_days(&ledger, 0, 1000).unwrap()).unwrap();
-        assert_eq!(json["format"], 2);
-        let row = json["days"][0].as_object().unwrap();
-        for key in ["model", "repaired_7d", "lines_added", "lines_removed"] {
-            assert!(row[key].is_null());
-        }
-        assert_eq!(row["complexity"], "medium");
-        assert_eq!(row["kind"], "Bug");
-        assert_eq!(row["repository"], "x/y");
-    }
-
-    #[test]
-    fn a_timestamp_sqlite_cannot_date_is_silently_dropped() {
-        let mut all = entries("o/r#1", &[admitted(&[]), merged("external")]);
-        all[1].at = i64::MAX as u64;
-        let (_folder, ledger) = ledger(&all);
-        assert!(matches!(Metrics::with_days(&ledger, 0, 0), Err(ledger::Error::LocalDate)));
     }
 
     #[test]
@@ -1207,7 +699,7 @@ mod tests {
         };
         let again = |label: &str| Event::Relabelled {
             label: label.into(),
-            labels: vec![format!("complexity:{label}"), format!("kind:{label}")],
+            labels: vec![],
         };
         let started = Event::Started {
             writer: "a".into(),
@@ -1241,14 +733,9 @@ mod tests {
         };
         let replaced = [&[failed], &next[..], &relabelled].concat();
         let same = [&drafted[..4], &[committed("a")]].concat();
-        for (between, drafts, latest) in [(twice, 1, "3"), (drafted, 2, "2"), (replaced, 2, "2"), (same, 2, "2")] {
+        for (between, drafts) in [(twice, 1), (drafted, 2), (replaced, 2), (same, 2)] {
             let events = [&first[..], &between, std::slice::from_ref(&merged)].concat();
-            let (_folder, ledger) = ledger(&entries("o/r#1", &events));
-            let report = Metrics::with_days(&ledger, 0, 9000).unwrap();
-            let landing = report.days.iter().find(|day| day.counts.merged == 1).unwrap();
-            assert_eq!(landing.key.complexity.as_deref(), Some(latest));
-            assert_eq!(landing.key.kind.as_deref(), Some(latest));
-            let metrics = report.metrics;
+            let metrics = Metrics::of(&entries("o/r#1", &events), 0, 9000);
             assert_eq!((metrics.total.landed, metrics.total.withdrawn), (1, 0));
             assert_eq!((metrics.rounds[0].edited, metrics.rounds[0].drafts), (false, drafts));
             let good = metrics.models.iter().find(|one| one.model == "good").unwrap();
