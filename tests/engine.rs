@@ -575,6 +575,58 @@ fn offer(head: &str, label: &str) -> Offer {
 }
 
 #[test]
+fn drafts_waiting_for_review_are_missing_or_mixed_with_offered_pull_requests() {
+    let setup = Setup::new();
+    let path = setup.dir.path().join("shipru.db");
+    let mut ledger = Ledger::open(&path).unwrap();
+    ledger
+        .record(
+            &"acme/app#2".parse().unwrap(),
+            &Event::Offered {
+                label: "1".into(),
+                labels: vec![],
+                head: "p1".into(),
+                families: vec![],
+                base: None,
+                base_change: None,
+                off_default: false,
+                closes: vec![],
+            },
+        )
+        .unwrap();
+    drop(ledger);
+
+    setup.world.state().resting = vec!["two".into(), "three".into()];
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Reviewing);
+    let reader = Reader::open(&path).unwrap();
+    let snapshot = || {
+        let mut entries = reader.entries().unwrap();
+        // Put a second between events: the offer is older, and publishing follows the check.
+        for (second, entry) in (0..).zip(&mut entries) {
+            entry.at = second * 1000;
+        }
+        let now = entries.last().unwrap().at + 60_000;
+        (entries, now)
+    };
+    let (entries, now) = snapshot();
+    let checked = entries
+        .iter()
+        .find(|entry| matches!(entry.event, Event::CheckPassed { .. }))
+        .unwrap();
+    let json = serde_json::to_value(shipru::metrics::Metrics::of(&entries, 0, now)).unwrap();
+    assert_eq!(json["total"]["awaiting_review"], 1);
+    assert_eq!(json["total"]["longest_review_wait_seconds"], (now - checked.at) / 1000);
+
+    setup.world.state().resting.clear();
+    setup.drive();
+    let (entries, now) = snapshot();
+    let json = serde_json::to_value(shipru::metrics::Metrics::of(&entries, 0, now)).unwrap();
+    assert_eq!(json["total"]["awaiting_review"], 0);
+    assert_eq!(json["total"]["longest_review_wait_seconds"], serde_json::Value::Null);
+}
+
+#[test]
 fn a_pull_request_of_others_is_judged_by_its_own_kind_or_twice_or_changed() {
     for before in [true, false] {
         for calls in 0.. {
