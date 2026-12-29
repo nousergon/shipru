@@ -8,6 +8,8 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
+use shipru::ledger::Ledger;
+use shipru_core::{Event, Fault, Ours};
 use tempfile::TempDir;
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -87,6 +89,66 @@ fn a_try_that_waits_for_ever_for_a_broken_agent() {
     assert!(!output.status.success());
     let said = String::from_utf8_lossy(&output.stdout);
     assert!(said.contains("the agent"), "{said}");
+}
+
+#[test]
+fn status_looks_healthy_while_an_agent_keeps_failing() {
+    let dir = TempDir::new().unwrap();
+    let settings = "folder = \"data\"\nrepo = []\n[agents.one]\nfamily = \"x\"\ncommand = [\"one\"]\n[roles]\nwrite = [\"one\"]\nreview_by = \"off\"";
+    fs::write(dir.path().join("shipru.toml"), settings).unwrap();
+    fs::create_dir(dir.path().join("data")).unwrap();
+    let mut ledger = Ledger::open(&dir.path().join("data/ledger.db")).unwrap();
+    let status = |ledger: &Ledger| {
+        ledger.alive().unwrap();
+        Command::new(env!("CARGO_BIN_EXE_shipru"))
+            .current_dir(dir.path())
+            .arg("status")
+            .output()
+            .unwrap()
+    };
+    let healthy = status(&ledger);
+    assert!(healthy.status.success(), "{}", String::from_utf8_lossy(&healthy.stderr));
+
+    let id = "o/r#1".parse().unwrap();
+    ledger
+        .record(
+            &id,
+            &Event::Admitted {
+                label: "1".into(),
+                labels: vec![],
+            },
+        )
+        .unwrap();
+    ledger
+        .record(
+            &id,
+            &Event::Started {
+                writer: "one".into(),
+                wishes: 0,
+                anew: false,
+            },
+        )
+        .unwrap();
+    for _ in 0..3 {
+        ledger
+            .record(
+                &id,
+                &Event::Failed {
+                    agent: Some("one".into()),
+                    fault: Fault::Ours(Ours::Credential),
+                    detail: "raw failure detail".into(),
+                },
+            )
+            .unwrap();
+    }
+    let bad = status(&ledger);
+    assert!(!bad.status.success());
+    let logged = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        logged.contains(r#"Agent \"one\" failed in 3 sessions (last failure: Credential)"#),
+        "{logged}"
+    );
+    assert!(!logged.contains("raw failure detail"), "{logged}");
 }
 
 #[test]
