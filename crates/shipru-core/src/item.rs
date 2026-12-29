@@ -2,7 +2,7 @@ use std::{fmt, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Action, Draft, Event, Fault, MergedBy, Ours, Unreviewed};
+use crate::{Action, Draft, Event, Fault, MergedBy, Ours, StopReason, Unreviewed};
 
 /// What the tracker of an issue in Linear starts with. The key of its team follows. No GitHub account has a dot in its name.
 pub const LINEAR: &str = "linear.app/";
@@ -179,7 +179,7 @@ pub struct Item {
     pub findings: Option<String>,
     /// The reviews in a row that turned this version down.
     pub turned_down: Vec<TurnedDown>,
-    /// What was wrong with the version before it, if this one began anew.
+    /// What was wrong with an earlier version that reviews turned down too often.
     pub given_up: Vec<String>,
     /// Reviewers that gave no usable verdict on `head`.
     pub no_verdict: Vec<String>,
@@ -479,7 +479,13 @@ impl Item {
                 (_, Fault::Ours(_)) => item.clone(),
                 (_, Fault::Issue(_)) => to(Stage::Stopped),
             }),
-            (stage, Event::Stopped { .. }) if stage.unfinished() => Ok(to(Stage::Stopped)),
+            (stage, Event::Stopped { why }) if stage.unfinished() => Ok(Self {
+                given_up: match why {
+                    StopReason::TurnedDown => item.turned_down.iter().map(|one| one.findings.clone()).collect(),
+                    _ => item.given_up.clone(),
+                },
+                ..to(Stage::Stopped)
+            }),
             (stage, Event::Withdrawn { .. }) if stage.unfinished() || stage == Stage::Stopped => {
                 Ok(to(Stage::Withdrawn))
             }
@@ -490,6 +496,7 @@ impl Item {
             {
                 Ok(Self {
                     pending: item.pending,
+                    given_up: item.given_up.clone(),
                     ..new(Stage::Ready, label)
                 })
             }
@@ -517,7 +524,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::{Cancelled, Issue, StopReason};
+    use crate::{Cancelled, Issue};
 
     fn after(events: &[Event]) -> Result<Item, Illegal> {
         let mut item = None;
