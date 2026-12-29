@@ -235,9 +235,10 @@ pub fn run<O: Source>(
                 continue;
             }
         };
+        let mut refused = BTreeSet::new();
         for (_, agent) in sittings {
             let name = agent.name.as_str();
-            if shop.stopping() || out.contains(name) {
+            if shop.stopping() || out.contains(name) || refused.contains(name) {
                 continue;
             }
             if !shop.ready(name) {
@@ -258,7 +259,11 @@ pub fn run<O: Source>(
                 Some(Fault::Ours(ours)) if ours != Ours::OutOfTime => None,
                 Some(_) => Some(false),
             };
-            if solved.is_none() {
+            if fault == Some(Fault::Ours(Ours::ContentRefused)) {
+                // Another sitting on this task would most likely end the same way, but the next task can go on.
+                warn!(issue = task.issue, agent = name, why = Ours::ContentRefused.words(), "not graded");
+                refused.insert(name);
+            } else if solved.is_none() {
                 // Another try now would most likely end the same way.
                 warn!(agent = name, ?fault, "it can't go on");
                 out.insert(name);
