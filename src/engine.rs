@@ -96,6 +96,10 @@ pub struct Offer {
     /// What it says it does, and the issues it closes.
     pub issue: Issue,
     pub head: String,
+    pub base: String,
+    /// The last retargeting, even if it brought the pull request back to its original base.
+    pub base_change: Option<String>,
+    pub off_default: bool,
     /// New commits get a new review by themselves. Not in a draft, nor from a fork, where anyone may push.
     pub follow: bool,
     /// Whose models wrote it, as far as its own words tell.
@@ -134,6 +138,12 @@ pub struct Told {
     pub writers: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Delivery {
+    Delivered,
+    Refused(String),
+}
+
 /// GitHub. Every change has a question that tells whether it was already made,
 /// so a crash in the middle never makes it twice.
 pub trait Hub: Sync {
@@ -163,8 +173,8 @@ pub trait Hub: Sync {
 
     /// Whether the operator has a program that wants each verdict.
     fn tells(&self) -> bool;
-    /// Hands it what a review found. It may be told twice.
-    fn tell(&self, id: &ItemId, told: &Told) -> Result<(), Trouble>;
+    /// Hands it what a review found. It may be told twice if Shipru stops before recording the answer.
+    fn tell(&self, id: &ItemId, told: &Told) -> Result<Delivery, Trouble>;
     fn has_verdict(&self, id: &ItemId, head: &str) -> Result<bool, Trouble>;
     /// Also puts those of the issue's labels on the pull request that the operator wants there.
     fn write_verdict(&self, id: &ItemId, head: &str, text: &str, labels: &[String]) -> Result<(), Trouble>;
@@ -500,8 +510,13 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             let new = match self.item(&id)? {
                 None => label.is_some(),
                 Some(item) => {
-                    let pushed = offer.follow && !self.is_turned_down(&item) && item.head.as_ref() != Some(&offer.head);
-                    !item.stage.unfinished() && label.is_some_and(|label| pushed || label != item.label)
+                    let pushed = !offer.off_default
+                        && offer.follow
+                        && !self.is_turned_down(&item)
+                        && item.head.as_ref() != Some(&offer.head);
+                    item.offered.is_some()
+                        && !item.stage.unfinished()
+                        && label.is_some_and(|label| base_changed(&offer, &item) || pushed || label != item.label)
                 }
             };
             if new {
@@ -634,14 +649,27 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             self.record(id, &Event::Withdrawn { why })?;
             return Ok(Next::Finished);
         };
-        if let Some(why) = offer.issue.problem {
-            return self.stop(id, item, StopReason::Issue(why));
-        }
         let head = item.head.as_deref().unwrap_or_default();
-        // Its author may push, or say who wrote it, while the review runs. Then that review is worth nothing.
-        if offer.head != head || Some(&offer.families) != item.offered.as_ref() {
+        // A review of another commit, author or base does not answer the current request.
+        let changed = if offer.off_default {
+            offer.issue.label.as_deref() != Some(item.label.as_str())
+        } else {
+            offer.head != head || Some(&offer.families) != item.offered.as_ref()
+        };
+        if changed || base_changed(&offer, item) {
             self.record(id, &offered(offer))?;
             return Ok(Next::Again);
+        }
+        if item.off_default {
+            let mark = format!("off-default-{}", item.label);
+            let text = "Shipru only reviews pull requests targeting the default branch. Change the base to the default \
+                        branch to get a review; there is no need to add the label again.";
+            self.comment_once(id, &mark, text)?;
+            self.record(id, &Event::BaseDeclined)?;
+            return Ok(Next::Finished);
+        }
+        if let Some(why) = offer.issue.problem {
+            return self.stop(id, item, StopReason::Issue(why));
         }
         if item.stage == Stage::Reviewing {
             if self.rivals_turned_down(id)? >= VERSIONS {
@@ -653,7 +681,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             }
             return self.review(id, item, &offer.issue, head, false);
         }
-        let mark = format!("review-{}-{head}", item.label);
+        let mark = match (&item.base, &item.base_change) {
+            (Some(base), Some(change)) => format!("review-{}-{head}-{base}-{change}", item.label),
+            _ => format!("review-{}-{head}", item.label),
+        };
         let (word, text) = match &item.findings {
             Some(findings) if self.is_turned_down(item) => {
                 ("FAIL", format!("{findings}\n\n{}", self.instead(id, item)?))
@@ -662,11 +693,14 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             None => ("PASS", self.reviewed(item, &[])),
         };
         let comment = format!("**{word} at head {head}**\n\n{text}");
-        if !self.tell(id, item, id.number(), head, offer.families, text)? {
-            let told = || self.hub.has_comment(id, &mark);
-            self.once(id, Action::Comment, told, || {
-                self.hub.comment(id, &mark, &comment).map(|()| true)
-            })?;
+        match self.tell(id, item, id.number(), head, offer.families, text)? {
+            Some(Delivery::Delivered) => {}
+            Some(Delivery::Refused(reason)) => {
+                let reason = refused(&reason);
+                let text = format!("{comment}\n\nThe verdict could not be passed on. {reason}");
+                self.comment_once(id, &format!("verdict-refused-{head}"), &text)?;
+            }
+            None => self.comment_once(id, &mark, &comment)?,
         }
         let answered = Event::Answered {
             head: head.to_owned(),
@@ -815,6 +849,9 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                     return Ok(Next::Again);
                 }
                 let reviewed = matches!(item.review, Some(Review::By(_)));
+                if let Some(reason) = item.refusal(head, pull.number) {
+                    return self.stop_with_refusal(id, item, head, pull.number, reason);
+                }
                 if reviewed && item.told != Some(pull.number) && self.hub.tells() {
                     // Whoever waits for that program's word must not see a merge before it.
                     if !self.let_go(id, item)? {
@@ -823,7 +860,11 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                     let writers = self.writers(id, item)?;
                     let text = self.reviewed(item, &writers);
                     let family = |name: &String| self.family(name).map_or("unknown", String::as_str).to_owned();
-                    self.tell(id, item, pull.number, head, writers.iter().map(family).collect(), text)?;
+                    if let Some(Delivery::Refused(reason)) =
+                        self.tell(id, item, pull.number, head, writers.iter().map(family).collect(), text)?
+                    {
+                        return self.stop_with_refusal(id, item, head, pull.number, &reason);
+                    }
                 }
                 self.once(
                     id,
@@ -1025,6 +1066,15 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         let session = self.workshop.review(id, issue, head, &reviewer.name, allowance.budget);
         let verdict = self.finish(id, &reviewer.name, session);
         drop(allowance);
+        // Check before applying the result: even a failure might stop the old request.
+        if item.offered.is_some()
+            && !matches!(&verdict, Err(Interrupted::Ledger(_)))
+            && let Some(offer) = self.hub.offer(id)?
+            && base_changed(&offer, item)
+        {
+            self.record(id, &offered(offer))?;
+            return Ok(Next::Again);
+        }
         let failed = |fault, detail| {
             Err(Interrupted::Failed(
                 Failure { fault, detail },
@@ -1164,8 +1214,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         agents.find(|agent| agent.name == name).map(|agent| &agent.family)
     }
 
-    /// Hands the verdict to the operator's own program, and says whether that has it. Only the ledger knows, because
-    /// what GitHub shows of us may be older than the program.
+    /// Hands the verdict to the operator's own program, unless its answer is already in the ledger.
     fn tell(
         &self,
         id: &ItemId,
@@ -1174,17 +1223,22 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         head: &str,
         mut writers: Vec<String>,
         text: String,
-    ) -> Result<bool, Interrupted> {
+    ) -> Result<Option<Delivery>, Interrupted> {
+        if let Some(reason) = item.refusal(head, pull) {
+            return Ok(Some(Delivery::Refused(reason.to_owned())));
+        }
+        if item.told == Some(pull) {
+            return Ok(Some(Delivery::Delivered));
+        }
         let Some(Review::By(reviewer)) = &item.review else {
-            return Ok(false);
+            return Ok(None);
         };
-        let done = item.told == Some(pull);
-        if done || !self.hub.tells() {
-            return Ok(done);
+        if !self.hub.tells() {
+            return Ok(None);
         }
         writers.sort();
         writers.dedup();
-        self.hub.tell(
+        let delivery = self.hub.tell(
             id,
             &Told {
                 pull,
@@ -1196,8 +1250,16 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             },
         )?;
         let head = head.to_owned();
-        self.record(id, &Event::Told { head, pull })?;
-        Ok(true)
+        let event = match &delivery {
+            Delivery::Delivered => Event::Told { head, pull },
+            Delivery::Refused(reason) => Event::VerdictRefused {
+                head,
+                pull,
+                reason: reason.clone(),
+            },
+        };
+        self.record(id, &event)?;
+        Ok(Some(delivery))
     }
 
     /// The verdict in words. It says so if the review was not independent.
@@ -1286,12 +1348,25 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         Ok(!pull.is_some_and(|pull| matches!(pull.state, PullState::Merged { .. })))
     }
 
+    fn stop_with_refusal(
+        &self,
+        id: &ItemId,
+        item: &Item,
+        head: &str,
+        pull: u64,
+        reason: &str,
+    ) -> Result<Next, Interrupted> {
+        let why = StopReason::VerdictRefused;
+        let text = explain(why, &format!("\n\n{}", refused(reason)));
+        let mark = format!("verdict-refused-{head}-{pull}");
+        self.say_stop(id, item, why, &mark, &text)
+    }
+
     /// Tells the issue's author why, then stops. In that order, so a crash can't leave them untold.
     fn stop(&self, id: &ItemId, item: &Item, why: StopReason) -> Result<Next, Interrupted> {
         if !self.let_go(id, item)? {
             return Ok(Next::Again);
         }
-        let mark = format!("stopped-{}", item.label);
         let findings = if why == StopReason::TurnedDown {
             let all = item.turned_down.iter().map(|one| one.findings.as_str());
             Some(all.collect::<Vec<_>>().join("\n")).filter(|text| !text.is_empty())
@@ -1312,12 +1387,11 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         } else {
             explain(why, &last)
         };
-        self.once(
-            id,
-            Action::Comment,
-            || self.hub.has_comment(id, &mark),
-            || self.hub.comment(id, &mark, &text).map(|()| true),
-        )?;
+        self.say_stop(id, item, why, &format!("stopped-{}", item.label), &text)
+    }
+
+    fn say_stop(&self, id: &ItemId, item: &Item, why: StopReason, mark: &str, text: &str) -> Result<Next, Interrupted> {
+        self.comment_once(id, mark, text)?;
         self.record(id, &Event::Stopped { why })?;
         // Its author is told on the pull request, and nobody else has to act.
         if item.offered.is_none() || why != StopReason::TurnedDown {
@@ -1345,6 +1419,16 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         })?;
         self.record(id, &Event::AlreadyDone { head: head.to_owned() })?;
         Ok(Next::Finished)
+    }
+
+    fn comment_once(&self, id: &ItemId, mark: &str, text: &str) -> Result<(), Interrupted> {
+        self.once(
+            id,
+            Action::Comment,
+            || self.hub.has_comment(id, mark),
+            || self.hub.comment(id, mark, text).map(|()| true),
+        )?;
+        Ok(())
     }
 
     /// Changes GitHub at most once. It asks first, and writes down what it is
@@ -1408,12 +1492,27 @@ fn log(id: &ItemId, event: &Event, item: &Item) {
     info!(item = %id, stage = item.stage.name(), kind = kind["kind"].as_str(), fault, why, "recorded");
 }
 
+fn refused(reason: &str) -> &str {
+    if reason.is_empty() {
+        "The program gave no reason."
+    } else {
+        reason
+    }
+}
+
+fn base_changed(offer: &Offer, item: &Item) -> bool {
+    item.base_changed(Some(&offer.base), offer.base_change.as_deref(), offer.off_default)
+}
+
 fn offered(offer: Offer) -> Event {
     Event::Offered {
         label: offer.issue.label.unwrap_or_default(),
         labels: offer.issue.labels,
         head: offer.head,
         families: offer.families,
+        base: Some(offer.base),
+        base_change: offer.base_change,
+        off_default: offer.off_default,
         closes: offer.closes,
     }
 }
@@ -1450,6 +1549,10 @@ fn explain(why: StopReason, last: &str) -> String {
             "Change the settings",
         ),
         StopReason::NoVerdict => ("no reviewer gave a usable answer", "Review the pull request yourself"),
+        StopReason::VerdictRefused => (
+            "the verdict could not be passed on by the operator's program",
+            "Finish it by hand",
+        ),
         StopReason::TakenOver => (
             "someone else changed, closed or held back its pull request",
             "Finish it by hand",

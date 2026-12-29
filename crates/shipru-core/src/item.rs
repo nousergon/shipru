@@ -159,6 +159,9 @@ pub struct Item {
     pub label: String,
     /// Set for a pull request that somebody else offered for review: whose models wrote it.
     pub offered: Option<Vec<String>>,
+    pub base: Option<String>,
+    pub base_change: Option<String>,
+    pub off_default: bool,
     /// Drafts of this version that failed since the issue was last labelled.
     pub failed_drafts: u32,
     /// What the draft was not at fault for: the code moved on, or a person wants it otherwise. The first of each costs no
@@ -186,6 +189,8 @@ pub struct Item {
     pub asked: bool,
     /// The pull request for which the operator's own program has the verdict on `head`.
     pub told: Option<u64>,
+    /// Permanent refusals survive a new request for the same commit and pull request.
+    refusals: Vec<(String, u64, String)>,
     /// How often the newest code was merged in after a review.
     pub caught_up: u32,
     /// Something Shipru meant to do on GitHub and hasn't confirmed.
@@ -224,16 +229,35 @@ impl Item {
         all
     }
 
+    pub fn refusal(&self, head: &str, pull: u64) -> Option<&str> {
+        self.refusals
+            .iter()
+            .find(|(commit, number, _)| commit == head && *number == pull)
+            .map(|(_, _, reason)| reason.as_str())
+    }
+
+    pub fn base_changed(&self, base: Option<&str>, change: Option<&str>, off_default: bool) -> bool {
+        self.off_default != off_default
+            || self.base.as_deref().is_some_and(|known| Some(known) != base)
+            || self.base_change.as_deref() != change
+    }
+
     /// What an item becomes. `None` is an issue the ledger has never seen.
     pub fn after(before: Option<&Self>, event: &Event) -> Result<Self, Illegal> {
         let illegal = || Illegal {
             stage: before.map(|item| item.stage),
-            event: format!("{event:?}"),
+            event: match event {
+                Event::VerdictRefused { .. } => "VerdictRefused".into(),
+                _ => format!("{event:?}"),
+            },
         };
         let new = |stage, label: &String| Self {
             stage,
             label: label.clone(),
             offered: None,
+            base: None,
+            base_change: None,
+            off_default: false,
             failed_drafts: 0,
             excused: vec![],
             writer: None,
@@ -247,20 +271,33 @@ impl Item {
             review: None,
             asked: false,
             told: None,
+            refusals: before.map_or_else(Vec::new, |item| item.refusals.clone()),
             caught_up: 0,
             pending: None,
         };
         if let Event::Offered {
-            label, head, families, ..
+            label,
+            head,
+            families,
+            base,
+            base_change,
+            off_default,
+            ..
         } = event
         {
             return match before {
                 Some(item) if item.offered.is_none() => Err(illegal()),
                 _ => Ok(Self {
                     offered: Some(families.clone()),
+                    base: base.clone(),
+                    base_change: base_change.clone(),
+                    off_default: *off_default,
                     head: Some(head.clone()),
                     pending: before.and_then(|item| item.pending),
-                    turned_down: before.map(Self::heard).unwrap_or_default(),
+                    turned_down: before
+                        .filter(|item| !item.base_changed(base.as_deref(), base_change.as_deref(), *off_default))
+                        .map(Self::heard)
+                        .unwrap_or_default(),
                     ..new(Stage::Reviewing, label)
                 }),
             };
@@ -372,6 +409,14 @@ impl Item {
                 review: agent.clone().map(Review::By),
                 ..to(Stage::Landing)
             }),
+            (Stage::Reviewing, Event::BaseDeclined) if item.off_default => Ok(to(Stage::Stopped)),
+            (Stage::Landing, Event::VerdictRefused { head, pull, reason })
+                if same_head(head) && item.refusal(head, *pull).is_none() =>
+            {
+                let mut refusals = item.refusals.clone();
+                refusals.push((head.clone(), *pull, reason.clone()));
+                Ok(Self { refusals, ..item.clone() })
+            }
             (Stage::Landing, Event::Told { head, pull }) if same_head(head) => Ok(Self {
                 told: Some(*pull),
                 ..item.clone()
@@ -555,6 +600,9 @@ mod tests {
             labels: vec![],
             head: head.into(),
             families: vec![],
+            base: None,
+            base_change: None,
+            off_default: false,
             closes: vec![],
         };
         let answered = Event::Answered {
