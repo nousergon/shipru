@@ -687,31 +687,34 @@ fn a_second_review_searches_the_whole_change_again() {
     let first = setup.written().head;
     setup.act("echo four >> kept.txt");
     let head = setup.written().head;
-    let turned_down = |head: &str, findings: &str| TurnedDown {
+    let turned_down = |head: &str| TurnedDown {
         head: head.into(),
         by: None,
-        findings: findings.into(),
-    };
-    let again = Issue {
-        heard: vec![turned_down(&first, "kept.txt:3: three is one too few")],
-        ..issue()
+        findings: "kept.txt:3: three is one too few".into(),
     };
     // Without what was found, and what changed since, it can't keep to them. It would hang and run out of time.
     setup.shop.limits.review = Duration::from_secs(10);
-    let knows = r#"grep -q "one too few" "$HOME/prompt" && grep -q "since.diff" "$HOME/prompt""#;
-    setup.act(&format!(
-        r#"{knows} && grep -q "^+four" "$HOME/since.diff" && ! grep -q "^+three" "$HOME/since.diff" || sleep 60"#
-    ));
-    let session = setup.shop.review(&setup.id, &again, &head, "fake", None);
-    assert_eq!(session.result.unwrap(), Verdict::Pass);
-    // Asked again about the same commit, there is nothing that changed.
-    let same = Issue {
-        heard: vec![turned_down(&head, "kept.txt:3: three is one too few")],
-        ..issue()
-    };
-    setup.act(r#"grep -q "one too few" "$HOME/prompt" && ! grep -q "since.diff" "$HOME/prompt" || sleep 60"#);
-    let session = setup.shop.review(&setup.id, &same, &head, "fake", None);
-    assert_eq!(session.result.unwrap(), Verdict::Pass);
+    for (heard, reviewer) in [
+        (
+            vec![&first],
+            r#"grep -q "one too few" "$HOME/prompt" && grep -q "^+four" "$HOME/since.diff" && ! grep -q "^+three" "$HOME/since.diff""#,
+        ),
+        // Asked again about the same commit.
+        (
+            vec![&first, &head],
+            r#"grep -q "one too few" "$HOME/prompt" && grep -q "Nothing changed" "$HOME/prompt" && [ ! -e "$HOME/since.diff" ]"#,
+        ),
+        // A push that threw the commit away. What changed since can't be told, so nothing keeps the reviewer from the whole.
+        (vec![&"0".repeat(40)], r#"! grep -q "one too few" "$HOME/prompt""#),
+    ] {
+        let again = Issue {
+            heard: heard.into_iter().map(|head| turned_down(head)).collect(),
+            ..issue()
+        };
+        setup.act(&format!("{reviewer} || sleep 60"));
+        let session = setup.shop.review(&setup.id, &again, &head, "fake", None);
+        assert_eq!(session.result.unwrap(), Verdict::Pass, "{reviewer}");
+    }
 }
 
 #[test]
