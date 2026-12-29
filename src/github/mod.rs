@@ -51,11 +51,10 @@ use crate::{
 /// The name of our verdict on a commit. GitHub's rules can require it.
 pub const VERDICT: &str = "Shipru review";
 
-/// How many characters GitHub allows in a commit status description.
-const STATUS_TEXT: usize = 140;
-
 /// Who merges what is in a merge queue.
 const QUEUE_BOT: &str = "github-merge-queue";
+
+const BOT_SUFFIX: &str = "[bot]";
 
 /// The kind of an account in Linear, next to GitHub's `User` and `Bot`.
 const LINEAR_USER: &str = "Linear";
@@ -134,7 +133,6 @@ query($owner: String!, $name: String!, $trackerOwner: String!, $tracker: String!
     ref(qualifiedName: $ref) { target { oid } }
     pullRequests(headRefName: $branch, last: 20) { nodes {
       id number state headRefOid closedAt isCrossRepository
-      labels(first: 100) { nodes { name } pageInfo { hasNextPage endCursor } }
       mergeCommit { oid } mergedBy { login } autoMergeRequest { enabledAt } mergeQueueEntry { id }
     } }
   }
@@ -216,13 +214,12 @@ pub struct Labels {
 pub struct Github {
     http: Http,
     sign_in: SignIn,
-    repos: Vec<String>,
+    /// Each repository and all accounts whose label counts there without GitHub access.
+    repos: Vec<(String, Vec<String>)>,
     /// A repository whose issues may ask for a change in any of `repos`.
     tracker: Option<String>,
     labels: Labels,
     linear: Option<Linear>,
-    /// Accounts whose label counts although GitHub gives them no access of their own, such as bots.
-    trusted: Vec<String>,
     /// The same for people in Linear, by the address of their account.
     people: Vec<String>,
     /// Where our copies of the code are.
@@ -236,25 +233,32 @@ impl Github {
     pub fn new(
         api: &str,
         sign_in: SignIn,
-        repos: &[String],
+        mut repos: Vec<(String, Vec<String>)>,
         tracker: Option<&str>,
         labels: Labels,
-        trusted: Vec<String>,
+        trusted: &[String],
         folder: PathBuf,
     ) -> Self {
+        for (repo, accounts) in &mut repos {
+            repo.make_ascii_lowercase();
+            accounts.extend_from_slice(trusted);
+        }
         Self {
             http: Http::new("GitHub", api),
             sign_in,
-            repos: repos.iter().map(|repo| repo.to_lowercase()).collect(),
+            repos,
             tracker: tracker.map(str::to_lowercase),
             labels,
             linear: None,
-            trusted,
             people: vec![],
             folder,
             verdict_command: vec![],
             access: Mutex::default(),
         }
+    }
+
+    fn repos(&self) -> impl Iterator<Item = &str> {
+        self.repos.iter().map(|(name, _)| name.as_str())
     }
 
     /// Takes issues from there too. The label of these people counts, by the address of their account.
@@ -316,7 +320,7 @@ impl Github {
         }
         data["repository"]["viewer"] = data["viewer"].take();
         serde_json::from_value(data["repository"].take())
-            .map_err(|_| trouble(Ours::Unreachable, "serde_json::Error in Github::ask".into()))
+            .map_err(|error| trouble(Ours::Unreachable, format!("GitHub's answer makes no sense: {error}")))
     }
 
     /// An issue asks for a change in its own repository, and one in Linear in its team's. In Linear and in the shared
@@ -330,7 +334,10 @@ impl Github {
             None => usual.unwrap_or(tracker).to_owned(),
         };
         let id = format!("{tracker}#{}:{repo}", issue.number);
-        self.repos.contains(&repo).then(|| id.parse().ok()).flatten()
+        self.repos()
+            .any(|known| known == repo)
+            .then(|| id.parse().ok())
+            .flatten()
     }
 
     /// The pull request for this round of work. One that ended before the label was put on belongs to the last round.
@@ -342,23 +349,6 @@ impl Github {
             // Anyone can use our branch's name in their own fork.
             !pull.is_cross_repository && (pull.state == "OPEN" || pull.closed_at.as_deref() >= Some(since))
         })
-    }
-
-    fn review_requested(&self, pull: &PullNode) -> Result<bool, Trouble> {
-        if pull.state != "OPEN" {
-            return Ok(false);
-        }
-        let Some(label) = &self.labels.review else {
-            return Ok(false);
-        };
-        let requested = pull.labels.nodes.iter().any(|one| one.name.eq_ignore_ascii_case(label));
-        if !requested && pull.labels.page_info.has_next_page {
-            return Err(trouble(
-                Ours::Unreachable,
-                "Incomplete label list in Github::review_requested".into(),
-            ));
-        }
-        Ok(requested)
     }
 
     fn open(&self, id: &ItemId) -> Result<(Repository, PullNode), Trouble> {
@@ -375,29 +365,29 @@ impl Github {
         self.http.post(&token, &path, &json!({ "labels": labels })).map(drop)
     }
 
-    fn problem(&self, repo: &str, issue: &IssueNode) -> Result<Option<shipru_core::Issue>, Trouble> {
+    fn problem(&self, id: &ItemId, issue: &IssueNode) -> Result<Option<shipru_core::Issue>, Trouble> {
         let Some(label) = issue.label(&self.labels.ready) else {
             return Ok(None);
         };
-        let stranger = self.stranger(repo, label, &issue.user_content_edits, &issue.timeline_items)?;
+        let stranger = self.stranger(id, label, &issue.user_content_edits, &issue.timeline_items)?;
         Ok(stranger.or_else(|| shipru_core::Issue::missing_from(&issue.body)))
     }
 
     /// Whether somebody who may not change the repository labelled it, or changed its words since.
     fn stranger(
         &self,
-        repo: &str,
+        id: &ItemId,
         label: &Happened,
         edits: &Nodes<Edit>,
         happened: &Nodes<Happened>,
     ) -> Result<Option<shipru_core::Issue>, Trouble> {
-        if !self.may_change(repo, label.actor.as_ref())? {
+        if !self.may_change(id, label.actor.as_ref())? {
             return Ok(Some(shipru_core::Issue::LabelledByStranger));
         }
         let edits = edits.nodes.iter().map(|edit| (&edit.edited_at, &edit.editor));
         let renames = happened.nodes.iter().filter(|event| event.is("RenamedTitleEvent"));
         for (at, by) in edits.chain(renames.map(|event| (&event.created_at, &event.actor))) {
-            if *at > label.created_at && !self.may_change(repo, by.as_ref())? {
+            if *at > label.created_at && !self.may_change(id, by.as_ref())? {
                 return Ok(Some(shipru_core::Issue::ChangedAfterLabel));
             }
         }
@@ -405,23 +395,29 @@ impl Github {
     }
 
     /// Whether this account may change the repository anyway.
-    fn may_change(&self, repo: &str, who: Option<&Actor>) -> Result<bool, Trouble> {
+    fn may_change(&self, id: &ItemId, who: Option<&Actor>) -> Result<bool, Trouble> {
         let Some(who) = who else { return Ok(false) };
         if who.kind == LINEAR_USER {
             return Ok(self.people.iter().any(|email| email.eq_ignore_ascii_case(&who.login)));
         }
         let bot = who.kind == "Bot";
+        if !bot && who.login.to_ascii_lowercase().ends_with(BOT_SUFFIX) {
+            return Ok(false);
+        }
         let login = if bot {
-            format!("{}[bot]", who.login)
+            format!("{}{BOT_SUFFIX}", who.login)
         } else {
             who.login.clone()
         };
-        if self.trusted.iter().any(|name| name.eq_ignore_ascii_case(&login)) {
+        let accounts = self.repos.iter().find(|(repo, _)| repo == id.repo());
+        if accounts.is_some_and(|(_, accounts)| accounts.iter().any(|name| name.eq_ignore_ascii_case(&login))) {
             return Ok(true);
         }
         if bot {
             return Ok(false);
         }
+        // GitHub permissions still belong to the repository where the label or edit happened.
+        let repo = id.tracker();
         let entry = (repo.to_owned(), login);
         let known = |access: &HashMap<_, (bool, Instant)>| {
             let (may, asked) = access.get(&entry)?;
@@ -505,7 +501,7 @@ impl Github {
         }
         let mut offers = vec![];
         for (node, off_default) in found {
-            // The engine handles our own pull requests as part of their issue's work.
+            // Our own had their review.
             if node.head_ref_name.starts_with(&git::branch("")) {
                 continue;
             }
@@ -515,7 +511,7 @@ impl Github {
             let Ok(id) = format!("{repo}#{}", node.number).parse() else {
                 continue;
             };
-            let problem = self.stranger(repo, event, &node.user_content_edits, &node.timeline_items)?;
+            let problem = self.stranger(&id, event, &node.user_content_edits, &node.timeline_items)?;
             let mut words = format!("{}\n{}", node.head_ref_name, node.body);
             for commit in &node.commits.nodes {
                 let _ = write!(words, "\n{}", commit.commit.message);
@@ -532,7 +528,7 @@ impl Github {
             let mut body = node.body;
             for issue in &node.closes.nodes {
                 // Whoever asked for the review didn't see these words.
-                let unseen = self.stranger(repo, event, &issue.user_content_edits, &issue.timeline_items)?;
+                let unseen = self.stranger(&id, event, &issue.user_content_edits, &issue.timeline_items)?;
                 if unseen.is_some() {
                     continue;
                 }
@@ -573,9 +569,16 @@ impl Github {
 
 impl Hub for &Github {
     fn places(&self) -> Vec<String> {
-        let elsewhere = self.tracker.iter().filter(|tracker| !self.repos.contains(tracker));
+        let elsewhere = self
+            .tracker
+            .iter()
+            .filter(|tracker| !self.repos().any(|repo| repo == *tracker));
         let teams = self.linear.iter().flat_map(Linear::trackers);
-        self.repos.iter().chain(elsewhere).chain(teams).cloned().collect()
+        self.repos()
+            .map(str::to_owned)
+            .chain(elsewhere.cloned())
+            .chain(teams.cloned())
+            .collect()
     }
 
     fn busy(&self) -> Vec<String> {
@@ -604,7 +607,7 @@ impl Hub for &Github {
             );
         }
         query.push('}');
-        let any = self.repos.first().map_or("", String::as_str);
+        let any = self.repos().next().unwrap_or_default();
         let token = self.token(any, Purpose::Read);
         // Without an answer every place is asked, and says itself what is wrong.
         if let Ok(counts) = token.and_then(|token| self.http.graphql(&token, &query, &json!({}))) {
@@ -621,7 +624,7 @@ impl Hub for &Github {
     }
 
     fn offers(&self, place: &str) -> Result<Vec<(ItemId, Offer)>, Trouble> {
-        if self.repos.iter().any(|repo| repo == place) {
+        if self.repos().any(|repo| repo == place) {
             self.offers_in(place)
         } else {
             Ok(vec![])
@@ -674,7 +677,7 @@ impl Hub for &Github {
         let Some(issue) = issue.filter(|issue| self.id(id.tracker(), issue).as_ref() == Some(id)) else {
             return Ok(Issue::default());
         };
-        let problem = self.problem(id.tracker(), &issue)?;
+        let problem = self.problem(id, &issue)?;
         Ok(self.describe(issue, problem))
     }
 
@@ -718,7 +721,6 @@ impl Hub for &Github {
             number: pull.number,
             head: pull.head_ref_oid.clone(),
             state,
-            review_requested: self.review_requested(pull)?,
         }))
     }
 
@@ -731,38 +733,21 @@ impl Hub for &Github {
             .map(drop)
     }
 
-    fn has_verdict(&self, id: &ItemId, head: &str, text: Option<&str>) -> Result<bool, Trouble> {
+    fn has_verdict(&self, id: &ItemId, head: &str) -> Result<bool, Trouble> {
         let token = self.token(id.repo(), Purpose::Read)?;
         let commit = format!("/repos/{}/commits/{head}", id.repo());
         let (path, list) = match &self.sign_in {
             SignIn::App(_) => ("check-runs?per_page=100&filter=latest", "check_runs"),
             SignIn::Token(_) => ("status?per_page=100", "statuses"),
         };
-        let answer = self
-            .http
-            .get(&token, &format!("{commit}/{path}"))
-            .map_err(|error| trouble(error.what, "Trouble reading verdict in Github::has_verdict".into()))?;
-        let entries = answer[list]
-            .as_array()
-            .ok_or_else(|| trouble(Ours::Unreachable, "Missing verdict list in Github::has_verdict".into()))?;
+        let answer = self.http.get(&token, &format!("{commit}/{path}"))?;
+        let empty = vec![];
         let passed = |entry: &Value| match &self.sign_in {
             // Another app may use the same name.
-            SignIn::App(app) => {
-                entry["name"] == VERDICT
-                    && entry["conclusion"] == "success"
-                    && app.is(&entry["app"])
-                    && text.is_none_or(|text| entry["output"]["summary"] == text)
-            }
-            SignIn::Token(_) => {
-                entry["context"] == VERDICT
-                    && entry["state"] == "success"
-                    && text.is_none_or(|text| {
-                        let description = shorten(text, STATUS_TEXT);
-                        entry["description"].as_str() == Some(description.as_str())
-                    })
-            }
+            SignIn::App(app) => entry["name"] == VERDICT && entry["conclusion"] == "success" && app.is(&entry["app"]),
+            SignIn::Token(_) => entry["context"] == VERDICT && entry["state"] == "success",
         };
-        Ok(entries.iter().any(passed))
+        Ok(answer[list].as_array().unwrap_or(&empty).iter().any(passed))
     }
 
     fn tells(&self) -> bool {
@@ -837,7 +822,7 @@ impl Hub for &Github {
             ),
             SignIn::Token(_) => (
                 format!("{repo}/statuses/{head}"),
-                json!({ "context": VERDICT, "state": "success", "description": shorten(text, STATUS_TEXT) }),
+                json!({ "context": VERDICT, "state": "success", "description": shorten(text, 140) }),
             ),
         };
         self.http.post(&token, &path, &verdict).map(drop)
@@ -850,22 +835,18 @@ impl Hub for &Github {
 
     /// GitHub merges once everything it requires has passed. If nothing is
     /// left to wait for it refuses to wait, so then it is asked to merge now.
-    fn request_merge(&self, id: &ItemId, wanted: &Pull, review_can_reopen: bool) -> Result<bool, Trouble> {
+    fn request_merge(&self, id: &ItemId, wanted: &Pull) -> Result<(), Trouble> {
         let (at, pull) = self.open(id)?;
         if pull.number != wanted.number {
             let detail = format!("pull request {} took the place of {}", pull.number, wanted.number);
             return Err(trouble(Ours::Refused, detail));
         }
         let head = &wanted.head;
-        // The label may have arrived since the engine last looked at the pull request.
-        if review_can_reopen && pull.head_ref_oid == head.as_str() && self.review_requested(&pull)? {
-            return Ok(false);
-        }
         let token = self.token(id.repo(), Purpose::Merge)?;
         let mut wanted = json!({ "pull": pull.id, "head": head });
         // A merge queue has a method of its own, and there is no way past it.
         if self.rules(id.repo())?.1.queue {
-            return self.http.graphql(&token, MERGE, &wanted).map(|_| true);
+            return self.http.graphql(&token, MERGE, &wanted).map(drop);
         }
         let method = match at {
             Repository {
@@ -880,12 +861,12 @@ impl Hub for &Github {
         };
         wanted["method"] = method.to_uppercase().into();
         if self.http.graphql(&token, MERGE, &wanted).is_ok() {
-            return Ok(true);
+            return Ok(());
         }
         let path = format!("/repos/{}/pulls/{}/merge", id.repo(), pull.number);
         self.http
             .put(&token, &path, &json!({ "sha": head, "merge_method": method }))
-            .map(|_| true)
+            .map(drop)
     }
 
     fn call_off(&self, id: &ItemId) -> Result<(), Trouble> {
@@ -1042,7 +1023,7 @@ impl Source for &Github {
 
 /// GitHub writes an app's name with and without this ending.
 fn plain(login: &str) -> &str {
-    login.trim_end_matches("[bot]")
+    login.trim_end_matches(BOT_SUFFIX)
 }
 
 fn address(repo: &str) -> Remote {
@@ -1075,14 +1056,14 @@ struct Repository {
     viewer: Option<Login>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Page<T> {
     nodes: Vec<T>,
     page_info: PageInfo,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PageInfo {
     has_next_page: bool,
@@ -1094,7 +1075,7 @@ struct Nodes<T> {
     nodes: Vec<T>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Deserialize)]
 struct Name {
     name: String,
 }
@@ -1123,7 +1104,6 @@ struct PullNode {
     head_ref_oid: String,
     closed_at: Option<String>,
     is_cross_repository: bool,
-    labels: Page<Name>,
     merge_commit: Option<Commit>,
     merged_by: Option<Login>,
     auto_merge_request: Option<Value>,
@@ -1300,7 +1280,7 @@ mod tests {
         let github = &Github::new(
             api,
             sign_in,
-            std::slice::from_ref(&repo),
+            vec![(repo.clone(), vec![])],
             None,
             Labels {
                 ready: "a label that nobody has".into(),
@@ -1309,7 +1289,7 @@ mod tests {
                 review: Some("another".into()),
                 written_by: BTreeMap::new(),
             },
-            vec![],
+            &[],
             "unused".into(),
         );
         assert!(github.busy().is_empty(), "it has neither label");
@@ -1320,7 +1300,7 @@ mod tests {
         assert!(!github.issue(&missing).unwrap().open);
         assert!(github.pull(&missing).unwrap().is_none());
         assert!(github.pushed(&missing).unwrap().is_none());
-        assert!(!github.has_verdict(&missing, &variable("GITHUB_SHA"), None).unwrap());
+        assert!(!github.has_verdict(&missing, &variable("GITHUB_SHA")).unwrap());
         assert!(
             !github
                 .has_comment(&format!("{repo}#1").parse().unwrap(), "none")

@@ -53,7 +53,7 @@ impl Setup {
         let github = Github::new(
             &format!("http://{}", server.server_addr()),
             sign_in,
-            &["o/r".into(), "o/other".into()],
+            vec![("o/r".into(), vec![]), ("O/Other".into(), vec!["triage[bot]".into()])],
             Some("o/r"),
             Labels {
                 ready: "ready".into(),
@@ -64,7 +64,7 @@ impl Setup {
                     .map(|(text, family)| (text.to_owned(), family.to_owned()))
                     .into(),
             },
-            vec!["sorter[bot]".into()],
+            &["sorter[bot]".into()],
             folder.path().into(),
         );
         Self {
@@ -145,7 +145,6 @@ fn reviewed(number: u64) -> Pull {
         number,
         head: "c9".into(),
         state: PullState::Open,
-        review_requested: false,
     }
 }
 
@@ -153,7 +152,6 @@ fn pull(number: u64, state: &str, ended: Option<&str>, fork: bool) -> Value {
     json!({
         "id": format!("P{number}"), "number": number, "state": state, "headRefOid": format!("c{number}"),
         "closedAt": ended, "isCrossRepository": fork,
-        "labels": { "nodes": [], "pageInfo": { "hasNextPage": false, "endCursor": null } },
         "mergeCommit": (state == "MERGED").then(|| json!({ "oid": "m" })),
         "mergedBy": (state == "MERGED").then(|| json!({ "login": "shipru-for-o" })),
         "autoMergeRequest": null, "mergeQueueEntry": null,
@@ -192,6 +190,35 @@ fn a_stranger_who_gets_their_words_to_an_agent() {
 }
 
 #[test]
+fn an_app_whose_label_counts_in_the_wrong_repository() {
+    for (login, id, named, problem) in [
+        ("Triage", "o/other#7", None, None),
+        ("Triage", "o/r#7", None, Some(Issue::LabelledByStranger)),
+        ("Triage", "o/r#7:o/other", Some("o/other"), None),
+        ("sorter", "o/other#7", None, None),
+    ] {
+        let mut app = issue(json!({ "login": login, "__typename": "Bot" }), json!([]), &[]);
+        if let Some(repo) = named {
+            app["body"] = format!("Repo: {repo}\n\n{}", app["body"].as_str().unwrap()).into();
+        }
+        let setup = Setup::with(app, json!([]));
+        let found = (&setup.github).issue(&id.parse().unwrap()).unwrap();
+        assert!(found.open && found.label.is_some(), "{id}");
+        assert_eq!(found.problem, problem, "{login} in {id}");
+    }
+}
+
+#[test]
+fn a_user_with_the_name_of_a_trusted_app() {
+    let target = "o/other#7".parse().unwrap();
+    for login in ["triage", "triage[BOT]"] {
+        let setup = Setup::with(issue(user(login), json!([]), &[]), json!([]));
+        let refused = (&setup.github).issue(&target).unwrap();
+        assert_eq!(refused.problem, Some(Issue::LabelledByStranger), "{login}");
+    }
+}
+
+#[test]
 fn a_pull_request_that_is_not_ours_or_not_from_this_round() {
     let labelled = || issue(user("owner"), json!([]), &[]);
     let found = |pulls| (&Setup::with(labelled(), pulls).github).pull(&id()).unwrap();
@@ -221,37 +248,6 @@ fn a_pull_request_that_is_not_ours_or_not_from_this_round() {
 }
 
 #[test]
-fn a_review_label_on_our_pull_request_is_missed() {
-    let mut labelled = pull(9, "OPEN", None, false);
-    labelled["labels"]["nodes"] = json!([{ "name": "Review" }]);
-    let setup = Setup::with(Value::Null, json!([labelled]));
-    assert!((&setup.github).pull(&id()).unwrap().unwrap().review_requested);
-    let asked = setup.requests("POST /graphql");
-    assert_eq!(asked.len(), 1);
-    assert!(asked[0]["query"].as_str().unwrap().contains("labels(first: 100)"));
-}
-
-#[test]
-fn a_review_label_added_during_landing_is_ignored_by_the_merge_request() {
-    let mut labelled = pull(9, "OPEN", None, false);
-    labelled["labels"]["nodes"] = json!([{ "name": "review" }]);
-    let setup = Setup::with(Value::Null, json!([labelled]));
-    assert!(!(&setup.github).request_merge(&id(), &reviewed(9), true).unwrap());
-    assert_eq!(setup.requests("POST /graphql").len(), 1);
-    assert!(setup.requests("PUT /repos/o/r/pulls/9/merge").is_empty());
-}
-
-#[test]
-fn a_missing_or_incomplete_label_list_looks_unlabelled() {
-    for labels in [Value::Null, json!({ "nodes": [], "pageInfo": { "hasNextPage": true } })] {
-        let mut open = pull(9, "OPEN", None, false);
-        open["labels"] = labels;
-        let setup = Setup::with(Value::Null, json!([open]));
-        assert!((&setup.github).pull(&id()).is_err());
-    }
-}
-
-#[test]
 fn a_merge_of_something_other_than_the_checked_commit() {
     let setup = Setup::new(
         SignIn::Token("t".into()),
@@ -271,9 +267,9 @@ fn a_merge_of_something_other_than_the_checked_commit() {
         }),
     );
     // Another pull request for the same commit took the place of the one that was looked at.
-    assert!((&setup.github).request_merge(&id(), &reviewed(8), false).is_err());
+    assert!((&setup.github).request_merge(&id(), &reviewed(8)).is_err());
     assert!(setup.requests("PUT /repos/o/r/pulls/9/merge").is_empty());
-    assert!((&setup.github).request_merge(&id(), &reviewed(9), false).unwrap());
+    (&setup.github).request_merge(&id(), &reviewed(9)).unwrap();
     let asked = setup.requests("POST /graphql");
     assert_eq!(
         asked.last().unwrap()["variables"],
@@ -317,7 +313,7 @@ fn a_change_that_goes_around_the_merge_queue() {
             _ => (200, json!({})),
         }),
     );
-    assert!((&setup.github).request_merge(&id(), &reviewed(9), false).is_err());
+    assert!((&setup.github).request_merge(&id(), &reviewed(9)).is_err());
     let asked = setup.requests("POST /graphql");
     assert_eq!(
         asked.last().unwrap()["variables"],
@@ -650,22 +646,13 @@ fn a_verdict_that_someone_else_can_write_or_a_token_that_can_do_too_much() {
                 (200, json!({ "check_runs": [run] }))
             }
             _ => {
-                let run = json!({
-                    "name": VERDICT, "conclusion": "success", "app": { "id": 42, "client_id": "y" },
-                    "output": { "summary": "Good" },
-                });
+                let run = json!({ "name": VERDICT, "conclusion": "success", "app": { "id": 42, "client_id": "y" } });
                 (200, json!({ "check_runs": [run] }))
             }
         }),
     );
-    assert!(!(&setup.github).has_verdict(&id(), "fake", None).unwrap());
-    assert!((&setup.github).has_verdict(&id(), "real", None).unwrap());
-    assert!((&setup.github).has_verdict(&id(), "real", Some("Good")).unwrap());
-    assert!(
-        !(&setup.github)
-            .has_verdict(&id(), "real", Some("Not reviewed"))
-            .unwrap()
-    );
+    assert!(!(&setup.github).has_verdict(&id(), "fake").unwrap());
+    assert!((&setup.github).has_verdict(&id(), "real").unwrap());
     (&setup.github).write_verdict(&id(), "real", "Good", &[]).unwrap();
     let written = &setup.requests("POST /repos/o/r/check-runs")[0];
     assert_eq!(
