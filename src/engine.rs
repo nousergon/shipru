@@ -768,6 +768,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             if !self.let_go(id, item)? {
                 return Ok(Next::Again);
             }
+            // Its author was faster than the stop that gives this version up.
+            if self.is_turned_down(item) {
+                self.workshop.start_again(id)?;
+            }
             let withdrawn = Event::Withdrawn { why };
             let Some(label) = issue.label.filter(|_| issue.open) else {
                 self.record(id, &withdrawn)?;
