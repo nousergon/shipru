@@ -337,6 +337,7 @@ fn land_the_round_of(head: &str, rounds: &mut Vec<Round>) {
     };
     (landed.ended, landed.why, landed.again) = (None, None, true);
     for round in later {
+        landed.labels = round.labels;
         landed.drafts += round.drafts;
         landed.redone |= round.redone;
         landed.sessions.extend(round.sessions);
@@ -1206,7 +1207,7 @@ mod tests {
         };
         let again = |label: &str| Event::Relabelled {
             label: label.into(),
-            labels: vec![],
+            labels: vec![format!("complexity:{label}"), format!("kind:{label}")],
         };
         let started = Event::Started {
             writer: "a".into(),
@@ -1240,9 +1241,14 @@ mod tests {
         };
         let replaced = [&[failed], &next[..], &relabelled].concat();
         let same = [&drafted[..4], &[committed("a")]].concat();
-        for (between, drafts) in [(twice, 1), (drafted, 2), (replaced, 2), (same, 2)] {
+        for (between, drafts, latest) in [(twice, 1, "3"), (drafted, 2, "2"), (replaced, 2, "2"), (same, 2, "2")] {
             let events = [&first[..], &between, std::slice::from_ref(&merged)].concat();
-            let metrics = Metrics::of(&entries("o/r#1", &events), 0, 9000);
+            let (_folder, ledger) = ledger(&entries("o/r#1", &events));
+            let report = Metrics::with_days(&ledger, 0, 9000).unwrap();
+            let landing = report.days.iter().find(|day| day.counts.merged == 1).unwrap();
+            assert_eq!(landing.key.complexity.as_deref(), Some(latest));
+            assert_eq!(landing.key.kind.as_deref(), Some(latest));
+            let metrics = report.metrics;
             assert_eq!((metrics.total.landed, metrics.total.withdrawn), (1, 0));
             assert_eq!((metrics.rounds[0].edited, metrics.rounds[0].drafts), (false, drafts));
             let good = metrics.models.iter().find(|one| one.model == "good").unwrap();

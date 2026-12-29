@@ -198,7 +198,7 @@ impl Reader {
     pub(crate) fn local_date(&self, at: u64) -> Result<String, Error> {
         self.0
             .prepare_cached("SELECT date(?1, 'unixepoch', 'localtime')")
-            .and_then(|mut date| date.query_row([i64::try_from(at / 1000).unwrap_or(i64::MAX)], |row| row.get(0)))
+            .and_then(|mut date| date.query_row([at / 1000], |row| row.get(0)))
             .map_err(|_| Error::LocalDate)
     }
 

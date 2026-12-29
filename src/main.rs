@@ -92,7 +92,7 @@ enum Command {
     /// Show what was done, how well and at what cost
     Metrics {
         /// Only issues taken in the last so many days (daily JSON totals always cover the whole ledger)
-        #[arg(long, alias = "since")]
+        #[arg(long)]
         days: Option<u64>,
         /// Everything, for another program to read
         #[arg(long)]
@@ -164,15 +164,12 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             let since = days.map_or(0, |days| now.saturating_sub(days.saturating_mul(86_400)));
             let (since, now) = (since * 1000, now * 1000);
+            let reader = Reader::open(&ledger)?;
             if *json {
-                let metrics = Reader::open(&ledger)
-                    .and_then(|reader| Metrics::with_days(&reader, since, now))
-                    .map_err(|_| "ledger error in run: metrics --json")?;
-                let json = serde_json::to_string(&metrics)
-                    .map_err(|_| "JSON serialization error in run: metrics --json")?;
-                println!("{json}");
+                let metrics = Metrics::with_days(&reader, since, now)?;
+                println!("{}", serde_json::to_string(&metrics)?);
             } else {
-                let metrics = Metrics::of(&Reader::open(&ledger)?.entries()?, since, now);
+                let metrics = Metrics::of(&reader.entries()?, since, now);
                 if *prometheus {
                     print!("{}", metrics.prometheus());
                 } else {
@@ -595,15 +592,7 @@ mod tests {
 
     #[test]
     fn a_since_filter_cannot_be_used_with_json() {
-        let cli = Cli::try_parse_from(["shipru", "metrics", "--json", "--since", "7"]).unwrap();
-        assert!(matches!(
-            cli.command,
-            Command::Metrics {
-                days: Some(7),
-                json: true,
-                prometheus: false,
-            }
-        ));
+        assert!(Cli::try_parse_from(["shipru", "metrics", "--json", "--since", "7"]).is_err());
     }
 
     #[test]
