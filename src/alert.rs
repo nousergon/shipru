@@ -132,6 +132,24 @@ impl Alerts {
         );
     }
 
+    /// Shipru's own drafts have waited too long for a review.
+    pub fn awaiting_review(&self, items: &[String]) {
+        if items.is_empty() || self.told("awaiting_review", QUIET) {
+            return;
+        }
+        let first = items[..items.len().min(5)].join(", ");
+        self.send(
+            "awaiting_review",
+            "awaiting_review",
+            &first,
+            &format!(
+                "{} of Shipru's own drafts have waited too long for a review, such as {first}. Check which reviewer \
+                 may take them, or why the one that may is resting.",
+                items.len()
+            ),
+        );
+    }
+
     /// GitHub was asked to merge these and does not.
     pub fn unmerged(&self, items: &[String]) {
         if items.is_empty() || self.told("unmerged", QUIET) {

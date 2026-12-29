@@ -184,11 +184,31 @@ impl Faults {
 }
 
 impl Metrics {
+    /// Our own drafts in the reviewing stage now, each with how long it has waited in milliseconds.
+    pub fn waiting_for_review(entries: &[Entry], now: u64) -> Vec<(String, u64)> {
+        let mut waiting = vec![];
+        let mut reviewing_since = None;
+        for (n, entry) in entries.iter().enumerate() {
+            if entry.after.stage == Stage::Reviewing {
+                reviewing_since.get_or_insert(entry.at);
+            } else {
+                reviewing_since = None;
+            }
+            // Only the last state of each item counts, before filtering historical rounds by date.
+            let next = entries.get(n + 1).filter(|next| next.id == entry.id);
+            if next.is_none()
+                && let Some(at) = reviewing_since.take()
+                && entry.after.offered.is_none()
+            {
+                waiting.push((entry.id.to_string(), now.saturating_sub(at)));
+            }
+        }
+        waiting
+    }
+
     /// `entries` are grouped by item, in order within each. Only rounds taken at `since` or later count toward history.
     pub fn of(entries: &[Entry], since: u64, now: u64) -> Self {
         let mut rounds: Vec<Round> = vec![];
-        let mut reviewing_since = None;
-        let (mut awaiting_review, mut oldest_review_wait_seconds) = (0, 0);
         for (n, entry) in entries.iter().enumerate() {
             if let Event::Admitted { labels, .. } | Event::Relabelled { labels, .. } = &entry.event {
                 let mut round = Round::new(entry, labels);
@@ -211,20 +231,10 @@ impl Metrics {
             if let Some(round) = rounds.last_mut() {
                 round.note(entry, next.map_or(now, |next| next.at));
             }
-            if entry.after.stage == Stage::Reviewing {
-                reviewing_since.get_or_insert(entry.at);
-            } else {
-                reviewing_since = None;
-            }
-            // Only the last state of each item counts, before filtering historical rounds by date.
-            if next.is_none()
-                && let Some(at) = reviewing_since.take()
-                && entry.after.offered.is_none()
-            {
-                awaiting_review += 1;
-                oldest_review_wait_seconds = oldest_review_wait_seconds.max(now.saturating_sub(at) / 1000);
-            }
         }
+        let waiting = Self::waiting_for_review(entries, now);
+        let awaiting_review = u32::try_from(waiting.len()).unwrap_or(u32::MAX);
+        let oldest_review_wait_seconds = waiting.iter().map(|(_, waited)| waited / 1000).max().unwrap_or(0);
         rounds.retain(|round| round.taken >= since);
         Self {
             format: FORMAT,
@@ -716,7 +726,7 @@ mod tests {
     }
 
     #[test]
-    fn a_draft_waiting_for_review_is_hidden_or_an_offered_review_counts() {
+    fn only_shiprus_own_drafts_waiting_for_review_are_counted() {
         let mut all = entries(
             "o/r#1",
             &[Event::Offered {

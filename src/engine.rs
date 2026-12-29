@@ -25,6 +25,7 @@ use crate::{
     compare::Choice,
     ledger::{self, Ledger, Waiting},
     log,
+    metrics::Metrics,
 };
 
 /// How often one change is brought up to date and reviewed again. Few ever need three.
@@ -39,8 +40,8 @@ const LATER: Duration = Duration::from_secs(8 * 60);
 const HOUR: Duration = Duration::from_secs(60 * 60);
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
-/// How long GitHub may take to merge what it was asked to, with all its checks.
-const UNMERGED: Duration = Duration::from_secs(6 * 60 * 60);
+/// How long GitHub may take to merge what it was asked to, or one of our drafts wait for a review, before a person is told.
+const STALLED: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// How long after a change landed it is looked at again.
 const AGED: Duration = Duration::from_secs(14 * 24 * 60 * 60);
@@ -529,8 +530,9 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         Ok(())
     }
 
-    /// Tells a person if GitHub leaves a change unmerged, or if too little was finished in the last day although there
-    /// was work all along. An empty queue is fine, and so is a change that waits for a person to merge it.
+    /// Tells a person if GitHub leaves a change unmerged, if one of our drafts waits too long for a review, or if too
+    /// little was finished in the last day although there was work all along. An empty queue is fine, and so is a
+    /// change that waits for a person to merge it.
     pub fn keeps_up(&self, now: SystemTime) -> Result<(), ledger::Error> {
         let before = |time| {
             let then = now.duration_since(UNIX_EPOCH).unwrap_or_default().saturating_sub(time);
@@ -541,13 +543,21 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         for item in &waiting {
             if item.stage == Stage::Landing
                 && self.lands(&item.id)
-                && item.last <= before(UNMERGED)
+                && item.last <= before(STALLED)
                 && self.item(&item.id)?.is_some_and(|item| item.asked)
             {
                 unmerged.push(item.id.to_string());
             }
         }
         self.alerts.unmerged(&unmerged);
+        let now_ms = u64::try_from(now.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()).unwrap_or(u64::MAX);
+        let stalled_ms = u64::try_from(STALLED.as_millis()).unwrap_or(u64::MAX);
+        let awaiting_review: Vec<_> = Metrics::waiting_for_review(&self.ledger().entries()?, now_ms)
+            .into_iter()
+            .filter(|(_, waited)| *waited >= stalled_ms)
+            .map(|(id, _)| id)
+            .collect();
+        self.alerts.awaiting_review(&awaiting_review);
         let Some(wanted) = self.settings.finished_a_day else {
             return Ok(());
         };

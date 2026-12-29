@@ -833,7 +833,7 @@ fn fail(problem: &str) -> Result<Verdict, Failure> {
 }
 
 #[test]
-fn a_repair_adds_a_new_family_even_though_one_that_wrote_it_can_start() {
+fn a_repair_goes_to_a_family_that_wrote_the_draft_or_the_next_writer_when_it_rests() {
     for (resting, writer) in [(vec![], "four"), (vec!["one".into(), "four".into()], "two")] {
         let mut setup = Setup::new();
         setup.settings.writers.push(agent("four", "red"));
@@ -851,6 +851,23 @@ fn a_repair_adds_a_new_family_even_though_one_that_wrote_it_can_start() {
             format!(r#"{writer} writes, told Some("a:3: wrong")"#)
         );
     }
+}
+
+#[test]
+fn a_version_started_again_goes_to_the_next_writer() {
+    let mut setup = Setup::new();
+    setup.settings.writers.push(agent("four", "green"));
+    // Reviews are answered last first.
+    setup.world.state().reviews = vec![fail("second"), fail("first")];
+    let engine = setup.engine();
+    engine.admit().unwrap();
+    for _ in 0..7 {
+        assert_eq!(engine.step(&id()).unwrap(), Next::Again);
+    }
+    assert_eq!(
+        setup.world.state().asked[4],
+        r#"four writes, told None and a:3: first and a:3: second"#
+    );
 }
 
 #[test]
@@ -1712,6 +1729,42 @@ fn a_change_that_github_never_merges_is_told_to_nobody() {
     assert_eq!(told(5), None);
     assert!(told(7).unwrap().contains(&id().to_string()));
     assert_eq!(told(7), None, "it was told already");
+}
+
+#[test]
+fn a_draft_that_waits_hours_for_review_is_told_and_one_offered_by_others_is_not() {
+    let inbox = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let mut setup = Setup::new();
+    setup.alerts = Some(format!("http://{}", inbox.server_addr()));
+    let engine = setup.engine();
+    engine.admit().unwrap();
+    // The draft is written and checked, and now waits for a reviewer of another family.
+    for _ in 0..2 {
+        assert_eq!(engine.step(&id()).unwrap(), Next::Again);
+    }
+    let told = |hours: u32| {
+        let now = SystemTime::now() + Duration::from_secs(60 * 60) * hours;
+        heard(&inbox, || engine.keeps_up(now).unwrap()).pop()
+    };
+    assert_eq!(told(5), None);
+    let alert = told(7).unwrap();
+    assert!(
+        alert.contains("awaiting_review") && alert.contains(&id().to_string()),
+        "{alert}"
+    );
+    assert_eq!(told(7), None, "it was told already");
+
+    let mut offered = Setup::new();
+    offered.alerts = Some(format!("http://{}", inbox.server_addr()));
+    offered.world.state().issues.clear();
+    offered.world.state().offer = Some(offer("p1", "1"));
+    let engine = offered.engine();
+    engine.admit().unwrap();
+    let now = SystemTime::now() + Duration::from_secs(60 * 60 * 7);
+    assert!(
+        heard(&inbox, || engine.keeps_up(now).unwrap()).is_empty(),
+        "somebody else's pull request is not one of our drafts"
+    );
 }
 
 #[test]
