@@ -332,7 +332,10 @@ impl Workshop for &World {
                 };
             }
             s.drafts += 1;
-            s.wrote.push(writer.into());
+            // A claim that nothing has to change leaves no commit, so git names no writer.
+            if !s.already_done {
+                s.wrote.push(writer.into());
+            }
             Session {
                 work: Some(work(writer, Role::Writer)),
                 result: Ok(Change {
@@ -902,7 +905,7 @@ fn a_writer_that_says_there_is_nothing_to_do_is_believed() {
     setup.drive();
     assert_eq!(
         setup.world.state().asked[1..3],
-        ["two reviews c1", r#"one writes, told Some("a.rs:3: nothing retries")"#]
+        ["two reviews c1", r#"two writes, told Some("a.rs:3: nothing retries")"#]
     );
 }
 
