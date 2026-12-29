@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{Fault, Issue};
+use crate::{Fault, Issue, Note};
 
 /// Something that happened to an item. The ledger is a list of these.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +186,9 @@ pub struct Work {
     pub cost: Option<u64>,
     /// Defects a reviewer named. `None` for a writer.
     pub findings: Option<u32>,
+    /// What a reviewer noted without turning the change down for it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<Note>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

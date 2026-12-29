@@ -397,10 +397,12 @@ fn a_writer_or_reviewer_does_not_hear_the_rules_or_an_answer_is_missing() {
         ..issue()
     };
     setup.act(
-        r#"grep -q "Do little" "$HOME/prompt" && grep -q "nothing else reads" "$HOME/prompt" && SAY='{\"verdict\":\"pass\"}'"#,
+        r#"grep -q "Do little" "$HOME/prompt" && grep -q "nothing else reads" "$HOME/prompt" && SAY='{\"verdict\":\"pass\",\"notes\":[{\"file\":\"b.txt\",\"line\":1,\"problem\":\"typed twice\"},{\"file\":\"gone.txt\",\"line\":1,\"problem\":\"x\"}]}'"#,
     );
     let session = setup.shop.review(&setup.id, &issue, &change.head, "fake", None);
     assert_eq!(session.result.unwrap(), Verdict::Pass);
+    let notes = session.work.unwrap().notes;
+    assert_eq!((notes.len(), notes[0].at.file.as_str()), (1, "b.txt"), "a note is lost");
 
     // It runs out of time over an answer. The work was done by then.
     setup.act(r#"grep -q reviewer: "$HOME/prompt" && sleep 20; echo d > d.txt; SAY='1a: d'"#);

@@ -21,7 +21,7 @@ use std::{
 };
 
 use sha2::{Digest, Sha256};
-use shipru_core::{Draft, Fault, ItemId, Ours, Role, Seconds, Verdict, Work, spec};
+use shipru_core::{Draft, Fault, Finding, ItemId, Ours, Role, Seconds, Verdict, Work, spec};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -404,6 +404,13 @@ impl<S: Source> Workshop for Shop<S> {
         let (mut work, answer) = self.ask(id, reviewer, &room, prompt, (Role::Reviewer, &once_more), budget);
         secrets.extend(self.secrets(id, reviewer, &room));
         let safe = |text: &String| !secrets.iter().any(|secret| text.contains(secret));
+        // What is said of a file or line that doesn't exist is no help to anyone.
+        let real = |finding: &Finding| {
+            let lines = repo.lines(head, &finding.file)?;
+            let there = lines.is_some_and(|lines| (1..=lines.max(1)).contains(&(finding.line as usize)));
+            Ok::<_, Failure>(there && !finding.problem.trim().is_empty())
+        };
+        let mut notes = Vec::new();
         // What it found may be shown on GitHub. An answer with a secret in it counts as none.
         let result = answer
             .map(|(text, mut answers)| {
@@ -414,19 +421,22 @@ impl<S: Source> Workshop for Shop<S> {
             })
             .map(|text| Some(text).filter(safe).unwrap_or_default())
             .and_then(|text| match Verdict::find(&text) {
-                Some(Verdict::Fail { mut findings }) => {
-                    // A defect in a file or line that doesn't exist is no help to anyone.
-                    let mut real = Vec::new();
-                    for finding in findings.drain(..) {
-                        let lines = repo.lines(head, &finding.file)?;
-                        let there = lines.is_some_and(|lines| (1..=lines.max(1)).contains(&(finding.line as usize)));
-                        if there && !finding.problem.trim().is_empty() {
-                            real.push(finding);
+                Some(mut verdict) => {
+                    for note in Verdict::notes(&text) {
+                        // The verdict counts without it.
+                        if real(&note.at).unwrap_or(false) {
+                            notes.push(note);
                         }
                     }
-                    Ok(Verdict::Fail { findings: real })
+                    if let Verdict::Fail { findings } = &mut verdict {
+                        for finding in std::mem::take(findings) {
+                            if real(&finding)? {
+                                findings.push(finding);
+                            }
+                        }
+                    }
+                    Ok(verdict)
                 }
-                Some(Verdict::Pass) => Ok(Verdict::Pass),
                 None => Err(Failure {
                     fault: Fault::Ours(Ours::NoVerdict),
                     detail: "The review gave no verdict in the form asked for.".into(),
@@ -437,6 +447,7 @@ impl<S: Source> Workshop for Shop<S> {
                 Verdict::Pass => 0,
                 Verdict::Fail { findings } => u32::try_from(findings.len()).unwrap_or(u32::MAX),
             });
+            work.notes = notes;
         }
         Session { work, result }
     }
@@ -938,6 +949,7 @@ impl<S: Source> Shop<S> {
             tokens: tokens.or_else(|| program.is_pi.then(|| pi::tokens(&room.home)).flatten()),
             cost: cost.filter(|_| program.knows_cost),
             findings: None,
+            notes: vec![],
         };
         (Some(work), result.map(|()| (text, answers)))
     }
@@ -1286,8 +1298,8 @@ fn reviewing(issue: &Issue, diff: &str, rules: Option<&str>, since: Option<&str>
     let rules = rules.map_or_else(String::new, |rules| {
         format!(
             "# The rules for every change\n\nThey say when a change is turned down. Where they differ from what stands above, \
-             they count. Judge every numbered line by the change itself, and see that what the author says to it is \
-             true. That its author wrote nothing about a line is no defect.\n\n{rules}\n\n"
+             they count. The numbered lines only say where to look: don't judge them one by one. See that what the \
+             author says to them is true. That its author wrote nothing about a line is no defect.\n\n{rules}\n\n"
         )
     });
     let answers = match issue.answers.as_str() {
