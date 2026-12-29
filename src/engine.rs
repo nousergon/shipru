@@ -30,8 +30,11 @@ use crate::{
 /// How often one change is brought up to date and reviewed again. Few ever need three.
 const CATCH_UPS: u32 = 10;
 
-/// How long an agent that failed us rests at first, and how often an unmerged pull request is looked at.
+/// How long an agent that failed us rests at first, how soon an item that has to wait is looked at again, and how often
+/// GitHub is asked for new ones.
 const REST: Duration = Duration::from_secs(60);
+/// The longest time until a waiting item is looked at again. Each look asks GitHub, which answers only so often in an hour.
+const LATER: Duration = Duration::from_secs(8 * 60);
 
 const HOUR: Duration = Duration::from_secs(60 * 60);
 
@@ -406,12 +409,12 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         while !stop.load(Ordering::Relaxed) {
             let mut unfinished = self.ledger().unfinished()?;
             unfinished.retain(|item| item.offered || !only_offers);
-            let Some(id) = queue.take(self.in_order(unfinished)) else {
+            let Some(id) = queue.take(self.in_order(unfinished), Instant::now()) else {
                 queue.wait(stop, Duration::from_secs(1));
                 continue;
             };
             let next = self.step(&id);
-            queue.give_back(&id, matches!(next, Ok(Next::Later)));
+            queue.give_back(&id, matches!(next, Ok(Next::Later)), Instant::now());
             next?;
         }
         Ok(())
@@ -593,7 +596,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                         (Some(agent), _) => agent.clone(),
                         (None, _) => id.to_string(),
                     };
-                    lock(&self.resting).failed(who, Instant::now());
+                    lock(&self.resting).again(who, Instant::now(), HOUR);
                 } else if !ours {
                     lock(&self.resting).0.remove(&id.to_string());
                 }
@@ -1475,10 +1478,10 @@ fn only_for(repo: &str, agent: &str) -> String {
 struct Resting(HashMap<String, (u32, Instant)>);
 
 impl Resting {
-    /// Twice as long after each failure, up to an hour.
-    fn failed(&mut self, who: String, now: Instant) {
+    /// Twice as long each time, up to this long.
+    fn again(&mut self, who: String, now: Instant, most: Duration) {
         let (times, until) = self.0.entry(who).or_insert((0, now));
-        *until = now + REST * 2_u32.pow((*times).min(6));
+        *until = now + most.min(REST * 2_u32.pow((*times).min(6)));
         *times += 1;
     }
 
@@ -1490,26 +1493,27 @@ impl Resting {
 /// Which items a worker holds, and which wait for something outside.
 #[derive(Default)]
 struct Queue {
-    state: Mutex<(HashSet<ItemId>, HashMap<ItemId, Instant>)>,
+    state: Mutex<(HashSet<ItemId>, Resting)>,
     changed: Condvar,
 }
 
 impl Queue {
-    fn take(&self, unfinished: Vec<ItemId>) -> Option<ItemId> {
+    fn take(&self, unfinished: Vec<ItemId>, now: Instant) -> Option<ItemId> {
         let (held, later) = &mut *lock(&self.state);
-        later.retain(|_, until| *until > Instant::now());
         let id = unfinished
             .into_iter()
-            .find(|id| !held.contains(id) && !later.contains_key(id))?;
+            .find(|id| !held.contains(id) && !later.has(&id.to_string(), now))?;
         held.insert(id.clone());
         Some(id)
     }
 
-    fn give_back(&self, id: &ItemId, later: bool) {
+    fn give_back(&self, id: &ItemId, later: bool, now: Instant) {
         let mut state = lock(&self.state);
         state.0.remove(id);
         if later {
-            state.1.insert(id.clone(), Instant::now() + REST);
+            state.1.again(id.to_string(), now, LATER);
+        } else {
+            state.1.0.remove(&id.to_string());
         }
         drop(state);
         self.wake();
@@ -1536,11 +1540,30 @@ mod tests {
         let (mut now, mut tries) = (start, 0);
         while now < start + DAY {
             if !resting.has("o/r#7", now) {
-                resting.failed("o/r#7".into(), now);
+                resting.again("o/r#7".into(), now, HOUR);
                 tries += 1;
             }
             now += REST;
         }
         assert!((25..35).contains(&tries), "{tries}");
+    }
+
+    #[test]
+    fn many_waiting_items_use_up_what_github_answers_in_an_hour() {
+        let (queue, start) = (Queue::default(), Instant::now());
+        let id: ItemId = "o/r#7".parse().unwrap();
+        let looks = |from: Instant| {
+            let minutes = (0..60).map(|minute| from + REST * minute);
+            let took = minutes.filter(|&now| {
+                let took = queue.take(vec![id.clone()], now);
+                took.inspect(|id| queue.give_back(id, true, now)).is_some()
+            });
+            took.count()
+        };
+        let first = looks(start);
+        assert!((8..12).contains(&first), "{first}");
+        // Once it moved on, its next wait is short again.
+        queue.give_back(&id, false, start + HOUR);
+        assert_eq!(looks(start + HOUR), first);
     }
 }
