@@ -247,6 +247,8 @@ pub trait Workshop: Sync {
     /// Lets the next draft begin from the default branch, with nothing of the last one. `false` if that would drop what a
     /// person wrote.
     fn start_again(&self, id: &ItemId) -> Result<bool, Trouble>;
+    /// What a change lacks to be worth a review, if anything, and what to do about it.
+    fn unready(&self, id: &ItemId, issue: &Issue, head: &str) -> Result<Option<String>, Failure>;
     /// Whether it changes workflow files. GitHub runs those with the repository's secrets as soon as they are pushed, so
     /// nothing may leave this machine before a review has passed it.
     fn changes_workflows(&self, id: &ItemId, head: &str) -> Result<bool, Failure>;
@@ -766,6 +768,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             if !self.let_go(id, item)? {
                 return Ok(Next::Again);
             }
+            // Its author was faster than the stop that gives this version up.
+            if self.is_turned_down(item) {
+                self.workshop.start_again(id)?;
+            }
             let withdrawn = Event::Withdrawn { why };
             let Some(label) = issue.label.filter(|_| issue.open) else {
                 self.record(id, &withdrawn)?;
@@ -1046,6 +1052,12 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 },
             )?;
             return Ok(Next::Again);
+        }
+        let unready = self.workshop.unready(id, issue, head);
+        if let Some(lacks) = unready.map_err(|failure| Interrupted::Failed(failure, None))? {
+            let why = StopReason::Unready;
+            let mark = format!("unready-{}-{head}", item.label);
+            return self.say_stop(id, item, why, &mark, &explain(why, &format!(" {lacks}")));
         }
         let families = match &item.offered {
             Some(families) => Some(families.clone()),
@@ -1448,7 +1460,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         self.comment_once(id, mark, text)?;
         self.record(id, &Event::Stopped { why })?;
         // Its author is told on the pull request, and nobody else has to act.
-        if item.offered.is_none() || why != StopReason::TurnedDown {
+        if item.offered.is_none() || !matches!(why, StopReason::TurnedDown | StopReason::Unready) {
             self.alerts.stopped(&id.to_string(), why);
         }
         Ok(Next::Finished)
@@ -1618,6 +1630,7 @@ fn explain(why: StopReason, last: &str) -> String {
             "the code changed again before each review of it ended",
             "Turn on GitHub's merge queue, which needs no such race",
         ),
+        StopReason::Unready => ("a review of this change would be wasted", "Correct that"),
         StopReason::Issue(why) => (why.words(), "Correct that"),
     };
     format!("Shipru stopped because {what}.{last}\n\n{next}, or remove the label and add it again to retry.")
