@@ -18,7 +18,7 @@ use std::{
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use shipru_core::{Draft, ItemId, LINEAR, Ours};
+use shipru_core::{Draft, ItemId, LINEAR, Ours, spec};
 use tracing::warn;
 
 pub(crate) use self::http::web;
@@ -533,7 +533,7 @@ impl Github {
                 if unseen.is_some() {
                     continue;
                 }
-                let _ = write!(body, "\n\n## The issue it closes: {}\n\n{}", issue.title, issue.body);
+                let _ = write!(body, "{}{}\n\n{}", spec::CLOSES, issue.title, issue.body);
             }
             let closes = node.closes.nodes.into_iter().map(|issue| issue.url).collect();
             let issue = Issue {

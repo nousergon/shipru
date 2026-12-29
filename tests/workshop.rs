@@ -95,6 +95,7 @@ impl Setup {
                 kept_free: 0,
                 review_lines: None,
                 uncounted: vec![],
+                rules_answered: false,
             },
             stop: Arc::new(AtomicBool::new(false)),
             sound: HashMap::new().into(),
@@ -634,6 +635,25 @@ fn a_change_counts_as_too_large_for_what_nobody_wrote_or_its_writer_never_hears_
         issue.body.push_str("\nSize: one list");
         assert_eq!(setup.shop.unready(&setup.id, &issue, &head).unwrap(), None);
     }
+}
+
+#[test]
+fn a_pull_request_whose_author_never_looked_at_the_rules_is_reviewed() {
+    let mut setup = Setup::new("echo b > b.txt", "");
+    let head = setup.written().head;
+    setup.shop.rules = Some("- **1a Small.** Do little.\n- **1b Whole.** Finish.\n".into());
+    setup.shop.limits.rules_answered = true;
+    let unready = |body: &str, offered| {
+        let (body, issue) = (body.into(), issue());
+        let issue = Issue { body, offered, ..issue };
+        setup.shop.unready(&setup.id, &issue, &head).unwrap()
+    };
+    assert!(unready("1a: one file", true).unwrap().contains("every change: 1b."));
+    assert_eq!(unready("- **1a:** one file\n- 1b: b.txt", true), None);
+    // Whoever wrote the issue didn't look at this change.
+    assert!(unready("1a: d\n\n## The issue it closes: A\n\n1b: d", true).is_some());
+    // The writer of our own is asked in its session, and not in the issue.
+    assert_eq!(unready("", false), None);
 }
 
 #[test]
