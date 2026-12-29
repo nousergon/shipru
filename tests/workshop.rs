@@ -567,6 +567,25 @@ fn a_draft_that_can_not_be_pushed_or_must_not_be() {
 }
 
 #[test]
+fn a_secret_that_json_writes_in_another_way_gets_out_with_a_review() {
+    let mut setup = Setup::new("echo three >> kept.txt", "Done");
+    let head = setup.written().head;
+    let key = "only \"for\" this test";
+    setup.agent().env.push(("KEY".into(), key.into()));
+    let part = |problem: &str| serde_json::json!({"file": "kept.txt", "line": 1, "problem": problem});
+    let mut said = |answer: serde_json::Value| {
+        let text = serde_json::to_string(&answer.to_string()).unwrap();
+        setup.act(&format!("SAY='{}'", text.trim_matches('"')));
+        setup.review(&head).result.map_err(|failure| failure.fault)
+    };
+    let refusal = |problem| serde_json::json!({"verdict": "fail", "findings": [part(problem)]});
+    let pass = |note| serde_json::json!({"verdict": "pass", "notes": [part(note)]});
+    assert_eq!(said(refusal(key)), Err(Fault::Ours(Ours::NoVerdict)));
+    assert_eq!(said(pass(key)), Err(Fault::Ours(Ours::NoVerdict)));
+    assert_eq!(said(pass("typed \"twice\"")), Ok(Verdict::Pass));
+}
+
+#[test]
 fn a_workflow_that_an_earlier_draft_left_in_the_history_goes_unseen() {
     let mut setup = Setup::new("mkdir -p .github/workflows; echo x > .github/workflows/a.yml", "Done");
     setup.shop.projects.get_mut("o/r").unwrap().workflows = true;

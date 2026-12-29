@@ -21,7 +21,7 @@ use std::{
 };
 
 use sha2::{Digest, Sha256};
-use shipru_core::{Draft, Fault, Finding, ItemId, Ours, Role, Seconds, Verdict, Work, spec};
+use shipru_core::{Draft, Fault, Finding, ItemId, Note, Ours, Role, Seconds, Verdict, Work, spec};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -419,45 +419,41 @@ impl<S: Source> Workshop for Shop<S> {
             let there = lines.is_some_and(|lines| (1..=lines.max(1)).contains(&(finding.line as usize)));
             Ok::<_, Failure>(there && !finding.problem.trim().is_empty())
         };
-        let mut notes = Vec::new();
-        // What it found may be shown on GitHub. An answer with a secret in it counts as none.
-        let result = answer
-            .map(|(text, mut answers)| {
-                answers
-                    .pop()
-                    .filter(|text| Verdict::find(text).is_some())
-                    .unwrap_or(text)
-            })
-            .map(|text| Some(text).filter(safe).unwrap_or_default())
-            .and_then(|text| match Verdict::find(&text) {
-                Some(mut verdict) => {
-                    for note in Verdict::notes(&text) {
-                        // The verdict counts without it.
-                        if real(&note.at).unwrap_or(false) {
-                            notes.push(note);
-                        }
-                    }
-                    if let Verdict::Fail { findings } = &mut verdict {
-                        for finding in std::mem::take(findings) {
-                            if real(&finding)? {
-                                findings.push(finding);
-                            }
-                        }
-                    }
-                    Ok(verdict)
-                }
-                None => Err(Failure {
+        // What it found may be shown on GitHub, and what it noted stays in the ledger. An answer with a secret in it counts as
+        // none. The parts are looked at as well, because JSON can write a secret in another way.
+        let clean = |text: &String, verdict: &Verdict, notes: &[Note]| {
+            let parts = verdict.findings().iter().chain(notes.iter().map(|note| &note.at));
+            safe(text)
+                && parts.flat_map(|part| [&part.file, &part.problem]).all(safe)
+                && notes.iter().filter_map(|note| note.rule.as_ref()).all(safe)
+        };
+        let result = answer.and_then(|(text, mut answers)| {
+            let text = answers
+                .pop()
+                .filter(|text| Verdict::find(text).is_some())
+                .unwrap_or(text);
+            let said = Verdict::find(&text).filter(|(verdict, notes)| clean(&text, verdict, notes));
+            let Some((mut verdict, mut notes)) = said else {
+                return Err(Failure {
                     fault: Fault::Ours(Ours::NoVerdict),
                     detail: "The review gave no verdict in the form asked for.".into(),
-                }),
-            });
-        if let (Some(work), Ok(verdict)) = (&mut work, &result) {
-            work.findings = Some(match verdict {
-                Verdict::Pass => 0,
-                Verdict::Fail { findings } => u32::try_from(findings.len()).unwrap_or(u32::MAX),
-            });
-            work.notes = notes;
-        }
+                });
+            };
+            if let Verdict::Fail { findings } = &mut verdict {
+                for finding in std::mem::take(findings) {
+                    if real(&finding)? {
+                        findings.push(finding);
+                    }
+                }
+            }
+            // The verdict counts without them.
+            notes.retain(|note| real(&note.at).unwrap_or(false));
+            if let Some(work) = &mut work {
+                work.findings = Some(u32::try_from(verdict.findings().len()).unwrap_or(u32::MAX));
+                work.notes = notes;
+            }
+            Ok(verdict)
+        });
         Session { work, result }
     }
 
