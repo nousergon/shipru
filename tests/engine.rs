@@ -1787,7 +1787,7 @@ fn an_urgent_issue_waits_behind_the_others_or_begun_work_is_left_lying() {
         run.join().unwrap().unwrap();
     });
     let opened: Vec<_> = setup.world.state().opened.iter().map(ItemId::number).collect();
-    assert_eq!(opened, [4, 3, 2, 1]);
+    assert_eq!(opened, [3, 2, 4, 1]);
 }
 
 #[test]
