@@ -231,6 +231,26 @@ fn a_kill_leaves_the_ledger_locked_or_broken() {
 }
 
 #[test]
+fn offers_from_before_base_branches_were_recorded_fail_to_reopen() {
+    let (_dir, path) = file();
+    drop(Ledger::open(&path).unwrap());
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            r#"INSERT INTO entry (item, seq, at, from_stage, to_stage, event)
+               VALUES ('acme/app#1', 1, 0, NULL, 'reviewing',
+                        '{"kind":"offered","label":"1","labels":[],"head":"a","families":[]}')"#,
+        )
+        .unwrap();
+    let ledger = Ledger::open(&path).unwrap();
+    let offer = ledger.item(&item(1)).unwrap().unwrap();
+    assert_eq!(
+        (offer.stage, offer.base, offer.off_default),
+        (Stage::Reviewing, None, false)
+    );
+}
+
+#[test]
 fn whoever_asks_again_overtakes_those_who_wait() {
     let (_dir, path) = file();
     let mut ledger = Ledger::open(&path).unwrap();
@@ -239,6 +259,9 @@ fn whoever_asks_again_overtakes_those_who_wait() {
         labels: vec![],
         head: head.into(),
         families: vec![],
+        base: None,
+        base_change: None,
+        off_default: false,
         closes: vec![],
     };
     ledger.record(&item(1), &offered("a")).unwrap();
@@ -259,6 +282,9 @@ fn a_pause_keeps_a_finished_review_from_its_author() {
         labels: vec![],
         head: "a".into(),
         families: vec![],
+        base: None,
+        base_change: None,
+        off_default: false,
         closes: vec![],
     };
     ledger.record(&item(1), &offered).unwrap();

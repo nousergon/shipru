@@ -17,6 +17,14 @@ pub enum Event {
         head: String,
         /// Whose models wrote it, as far as its own words tell. Empty if a person did.
         families: Vec<String>,
+        /// The branch the review was asked for. Older offers could only target the default branch.
+        #[serde(default)]
+        base: Option<String>,
+        /// The last retargeting, even if it brought the pull request back to the same branch.
+        #[serde(default)]
+        base_change: Option<String>,
+        #[serde(default)]
+        off_default: bool,
         /// The issues it closes, as their addresses.
         #[serde(default)]
         closes: Vec<String>,
@@ -61,8 +69,12 @@ pub enum Event {
         #[serde(default)]
         label: Option<String>,
     },
+    /// The author was told why this base branch cannot be reviewed.
+    BaseDeclined,
     /// The operator's own program has the verdict on this commit, for this pull request.
     Told { head: String, pull: u64 },
+    /// The operator's own program will never take this verdict.
+    VerdictRefused { head: String, pull: u64, reason: String },
     /// Two weeks after it landed: how many of the lines it added were still there, unchanged.
     Aged { kept: u32, added: u32 },
     /// A step failed.
@@ -122,6 +134,8 @@ pub enum StopReason {
     NoAgent,
     /// Every reviewer was asked and none gave a verdict.
     NoVerdict,
+    /// The operator's program will never take the verdict.
+    VerdictRefused,
     /// Someone else pushed to its pull request, or closed it.
     TakenOver,
     /// The code moved on before every review ended.

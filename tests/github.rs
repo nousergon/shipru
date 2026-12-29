@@ -10,7 +10,7 @@ use std::{
 
 use serde_json::{Value, json};
 use shipru::{
-    engine::{Blocked, Hub, Pull, PullState, Told, Trouble},
+    engine::{Blocked, Delivery, Hub, Pull, PullState, Told, Trouble},
     github::{App, Github, Labels, Linear, Registration, SignIn, VERDICT},
 };
 use shipru_core::{Draft, Issue, ItemId, Ours};
@@ -639,16 +639,24 @@ fn a_verdict_that_someone_else_can_write_or_a_token_that_can_do_too_much() {
     );
 }
 
-#[test]
-fn a_verdict_for_the_wrong_repository_or_one_that_was_refused_and_counts_as_told() {
-    let told = Told {
+fn verdict() -> Told {
+    Told {
         pull: 9,
         head: "c9".into(),
         passed: false,
         text: "a:3: wrong\0".into(),
         reviewer: "openai".into(),
         writers: vec!["anthropic".into(), "deepseek".into()],
-    };
+    }
+}
+
+fn shell(script: &str) -> Vec<String> {
+    ["/bin/sh", "-c", script].map(str::to_owned).to_vec()
+}
+
+#[test]
+fn a_verdict_for_the_wrong_repository() {
+    let told = verdict();
     let mut setup = Setup::with(
         issue(user("owner"), json!([]), &[]),
         json!([pull(9, "OPEN", None, false)]),
@@ -660,9 +668,8 @@ fn a_verdict_for_the_wrong_repository_or_one_that_was_refused_and_counts_as_told
         r#"echo "$REPO $PULL $HEAD $VERDICT $REVIEWER $WRITERS $TEXT" >> {}"#,
         got.display()
     );
-    let run = |script: &str| ["/bin/sh", "-c", script].map(str::to_owned).to_vec();
-    setup.github.tell_verdicts_to(run(&say));
-    (&setup.github).tell(&id(), &told).unwrap();
+    setup.github.tell_verdicts_to(shell(&say));
+    assert_eq!((&setup.github).tell(&id(), &told).unwrap(), Delivery::Delivered);
     // The issue may be in another place.
     let elsewhere: ItemId = "o/tracker#7:o/r".parse().unwrap();
     let passed = Told {
@@ -673,9 +680,58 @@ fn a_verdict_for_the_wrong_repository_or_one_that_was_refused_and_counts_as_told
     let got = std::fs::read_to_string(got).unwrap();
     let [failed, passed] = ["FAIL", "PASS"].map(|said| format!("o/r 9 c9 {said} openai anthropic deepseek a:3: wrong"));
     assert_eq!(got.lines().collect::<Vec<_>>(), [failed, passed]);
-    setup.github.tell_verdicts_to(run("echo no such head >&2; exit 1"));
-    let refused = (&setup.github).tell(&id(), &told).unwrap_err();
-    assert!(refused.detail.contains("no such head"), "{}", refused.detail);
+}
+
+#[test]
+fn what_the_program_wrote_to_its_error_output_is_shown_nowhere() {
+    let mut setup = Setup::new(SignIn::Token("t".into()), Box::new(|_, _| (500, json!({}))));
+    for code in [1, 65] {
+        setup.github.tell_verdicts_to(shell(&format!(
+            "echo private >&2; printf '%s' '{}'; echo still-private >&2; exit {code}",
+            "é".repeat(2_001)
+        )));
+        let answer = (&setup.github).tell(&id(), &verdict());
+        if code == 65 {
+            assert_eq!(answer.unwrap(), Delivery::Refused("é".repeat(2_000)));
+        } else {
+            let error = answer.unwrap_err();
+            assert_eq!(error.what, Ours::Refused);
+            assert!(error.detail.contains("exit status: 1"));
+            assert!(!error.detail.contains("private"));
+            assert!(!error.detail.contains('é'));
+        }
+        assert_eq!(fs::read_dir(setup._folder.path()).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn two_repositories_with_like_names_share_no_output() {
+    let mut setup = Setup::new(SignIn::Token("t".into()), Box::new(|_, _| (500, json!({}))));
+    let rendezvous = TempDir::new().unwrap();
+    setup.github.tell_verdicts_to(shell(&format!(
+        r#"cd '{}' || exit 1
+        case "$REPO" in a-b/c) me=one; other=two;; *) me=two; other=one;; esac
+        printf '%s ' "$REPO"
+        touch "$me"
+        for i in $(seq 1 500); do
+            if [ -f "$other" ]; then echo "$REPO"; exit 65; fi
+            sleep 0.01
+        done
+        exit 1"#,
+        rendezvous.path().display()
+    )));
+    std::thread::scope(|scope| {
+        let run = |repo: &str| {
+            let id = format!("{repo}#9").parse().unwrap();
+            assert_eq!(
+                (&setup.github).tell(&id, &verdict()).unwrap(),
+                Delivery::Refused(format!("{repo} {repo}"))
+            );
+        };
+        let first = scope.spawn(move || run("a-b/c"));
+        run("a/b-c");
+        first.join().unwrap();
+    });
 }
 
 #[test]
@@ -830,6 +886,7 @@ fn a_review_by_the_family_that_wrote_it_or_for_a_stranger() {
                 let pull = json!({
                     "number": 9, "title": "Mend it", "body": "As asked", "headRefName": branch, "headRefOid": "c1",
                     "baseRefName": base, "isDraft": branch == "draft", "isCrossRepository": branch == "fork", "labels": { "nodes": [{ "name": "review" }] },
+                    "baseChanges": { "nodes": if base == "main" { json!([]) } else { json!([{ "id": "B1" }]) } },
                     "timelineItems": { "nodes": [{
                         "__typename": "LabeledEvent", "id": "L1", "createdAt": "2026-01-01T00:00:00Z",
                         "label": { "name": "review" }, "actor": user(labelled),
@@ -863,7 +920,13 @@ fn a_review_by_the_family_that_wrote_it_or_for_a_stranger() {
     let elsewhere = from("fix", "Mend", "main", "owner owner passer-by").unwrap();
     assert_eq!(elsewhere.issue.problem, None);
     assert!(!elsewhere.issue.body.contains("Badly"), "{}", elsewhere.issue.body);
-    assert!(from("fix", "Mend", "old-release", "owner").is_none());
+    let retargeted = from("fix", "Mend", "old-release", "owner").unwrap();
+    assert!(retargeted.off_default);
+    assert_eq!(retargeted.base, "old-release");
+    assert_eq!(retargeted.base_change.as_deref(), Some("B1"));
+    assert_eq!(retargeted.issue.label, both.issue.label);
+    assert!(!both.off_default);
+    assert_eq!(both.base_change, None);
     assert!(from("shipru/7", "Mend", "main", "owner").is_none(), "it had its review");
     for (branch, follow) in [("fix", true), ("draft", false), ("fork", false)] {
         assert_eq!(

@@ -14,8 +14,8 @@ use std::{
 use shipru::{
     alert::Alerts,
     engine::{
-        Agent, Blocked, Change, Engine, Failure, Hub, Issue, Next, Offer, Pull, PullState, ReviewBy, Session, Settings,
-        Told, Trouble, Workshop,
+        Agent, Blocked, Change, Delivery, Engine, Failure, Hub, Issue, Next, Offer, Pull, PullState, ReviewBy, Session,
+        Settings, Told, Trouble, Workshop,
     },
     ledger::{Ledger, Reader},
 };
@@ -82,6 +82,8 @@ struct State {
     told: Vec<Told>,
     tells: bool,
     deaf: bool,
+    refusal: Option<String>,
+    reject_comment: bool,
     /// GitHub doesn't say whether a verdict is there.
     mute: bool,
     /// Crash at this call to the outside, before it or after it.
@@ -203,13 +205,13 @@ impl Hub for &World {
     fn tells(&self) -> bool {
         self.state().tells
     }
-    fn tell(&self, _: &ItemId, told: &Told) -> Result<(), Trouble> {
+    fn tell(&self, _: &ItemId, told: &Told) -> Result<Delivery, Trouble> {
         self.call(|s| {
             if s.deaf {
                 return Err(REFUSED);
             }
             s.told.push(told.clone());
-            Ok(())
+            Ok(s.refusal.clone().map_or(Delivery::Delivered, Delivery::Refused))
         })
     }
     fn has_verdict(&self, _: &ItemId, head: &str) -> Result<bool, Trouble> {
@@ -268,9 +270,13 @@ impl Hub for &World {
         Ok(self.call(|s| s.leaks))
     }
     fn has_comment(&self, _: &ItemId, mark: &str) -> Result<bool, Trouble> {
-        Ok(self.call(|s| s.comments.iter().any(|c| c.starts_with(mark))))
+        let prefix = format!("{mark} ");
+        Ok(self.call(|s| s.comments.iter().any(|c| c.starts_with(&prefix))))
     }
     fn comment(&self, _: &ItemId, mark: &str, text: &str) -> Result<(), Trouble> {
+        if self.state().reject_comment {
+            return Err(REFUSED);
+        }
         self.change("comment".into(), |s| s.comments.push(format!("{mark} {text}")))
     }
 }
@@ -556,6 +562,9 @@ fn offer(head: &str, label: &str) -> Offer {
             ..Issue::default()
         },
         head: head.into(),
+        base: "main".into(),
+        base_change: None,
+        off_default: false,
         follow: false,
         families: vec!["red".into(), "blue".into()],
         closes: vec!["issue 7".into()],
@@ -713,10 +722,8 @@ fn a_verdict_that_the_operators_program_never_gets_or_that_names_the_wrong_revie
             offered: true,
             ..Issue::default()
         },
-        head: "p1".into(),
-        follow: false,
-        families: vec!["red".into(), "blue".into()],
         closes: vec![],
+        ..offer("p1", "1")
     });
     setup.world.state().reviews = vec![Ok(Verdict::Fail {
         findings: vec![Finding {
@@ -733,6 +740,112 @@ fn a_verdict_that_the_operators_program_never_gets_or_that_names_the_wrong_revie
         Vec::<String>::new(),
         "it takes the place of the comment"
     );
+}
+
+#[test]
+fn a_verdict_refused_for_good_runs_the_program_once() {
+    for (reason, shown) in [("No such check", "No such check"), ("", "The program gave no reason.")] {
+        let setup = Setup::new();
+        {
+            let mut state = setup.world.state();
+            state.issues.clear();
+            state.offer = Some(offer("p1", "1"));
+            state.tells = true;
+            state.refusal = Some(reason.into());
+            state.reject_comment = true;
+        }
+        setup.drive();
+        let item = setup.item();
+        assert_eq!(item.refusal("p1", 1), Some(reason));
+        assert_eq!(item.pending, Some(shipru_core::Action::Comment));
+        assert!(setup.world.state().comments.is_empty());
+        setup.world.state().reject_comment = false;
+        setup.drive();
+        setup.drive();
+        let state = setup.world.state();
+        assert_eq!(state.told.len(), 1);
+        assert_eq!(state.comments.len(), 1);
+        for text in ["PASS at head p1", "could not be passed on", shown] {
+            assert!(state.comments[0].contains(text));
+        }
+        assert_eq!(setup.item().stage, Stage::Reviewed);
+    }
+}
+
+#[test]
+fn a_refused_draft_of_our_own_stops_with_the_reason() {
+    let setup = Setup::new();
+    {
+        let mut state = setup.world.state();
+        state.tells = true;
+        state.refusal = Some("No such check".into());
+        state.leaks = true;
+    }
+    setup.drive();
+    assert_eq!(setup.changes(), ["push c1", "open pull", "comment"]);
+    assert!(setup.world.state().comments[0].contains("No such check"));
+    let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+    assert!(matches!(
+        reader.entries().unwrap().last().unwrap().event,
+        Event::Stopped {
+            why: StopReason::VerdictRefused
+        }
+    ));
+}
+
+#[test]
+fn a_corrected_base_branch_gets_its_review() {
+    let setup = Setup::new();
+    let mut wrong = offer("p1", "1");
+    wrong.base = "release".into();
+    wrong.off_default = true;
+    setup.world.state().issues.clear();
+    setup.world.state().offer = Some(wrong.clone());
+    setup.drive();
+    wrong.head = "another-head".into();
+    wrong.follow = true;
+    setup.world.state().offer = Some(wrong);
+    setup.drive();
+    assert_eq!(setup.item().base.as_deref(), Some("release"));
+    assert!(setup.world.state().asked.is_empty());
+    assert_eq!(setup.changes(), ["comment"]);
+    assert!(setup.world.state().comments[0].contains("default branch"));
+
+    let mut fixed = offer("p1", "1");
+    fixed.base_change = Some("B1".into());
+    setup.world.state().offer = Some(fixed.clone());
+    // It changes away and back during the review; only the latest retargeting id is different.
+    fixed.base_change = Some("B3".into());
+    {
+        let mut state = setup.world.state();
+        state.pushed = Some(fixed);
+        state.tells = true;
+        state.refusal = Some("No such check".into());
+        state.reviews = vec![Ok(Verdict::Fail {
+            findings: vec![Finding {
+                file: "a".into(),
+                line: 3,
+                problem: "stale finding".into(),
+            }],
+        })];
+    }
+    setup.drive();
+    let state = setup.world.state();
+    assert_eq!(state.asked, ["three reviews p1", "three reviews p1"]);
+    assert_eq!(state.comments.len(), 2);
+    assert!(state.comments[1].contains("PASS at head p1"));
+    assert_eq!(setup.item().base_change.as_deref(), Some("B3"));
+    drop(state);
+
+    // A new review gets its own comment, even though the program still refuses this head.
+    let mut again = offer("p1", "1");
+    again.base_change = Some("B5".into());
+    setup.world.state().offer = Some(again);
+    setup.drive();
+    let state = setup.world.state();
+    assert_eq!(state.told.len(), 1);
+    assert_eq!(state.comments.len(), 3);
+    assert!(state.comments[2].contains("No such check"));
 }
 
 #[test]
@@ -922,6 +1035,9 @@ fn an_issue_whose_versions_all_fail_gets_one_new_pull_request_after_the_other() 
                 labels: vec![],
                 head: "o1".into(),
                 families: vec![],
+                base: None,
+                base_change: None,
+                off_default: false,
                 closes: vec!["issue 7".into()],
             };
             let failed = Event::Failed {
@@ -1445,10 +1561,9 @@ fn a_review_that_others_asked_for_waits_until_a_draft_ends() {
         }
         setup.world.state().offer = Some(Offer {
             issue: Issue { offered: true, ..issue },
-            head: "p1".into(),
-            follow: false,
             families: vec!["red".into()],
             closes: vec![],
+            ..offer("p1", "1")
         });
         engine.admit().unwrap();
         let answered = (0..500).any(|_| {

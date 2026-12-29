@@ -9,7 +9,7 @@ mod sign_in;
 use std::{
     collections::{BTreeMap, HashMap},
     fmt::Write as _,
-    fs::{self, File},
+    io::{Read, Seek},
     path::PathBuf,
     process::{Command, Stdio},
     sync::{Mutex, PoisonError},
@@ -32,8 +32,10 @@ pub use self::{
 const TOLD: Duration = Duration::from_secs(600);
 /// How many characters of a verdict it gets. Linux takes no variable above 128 KiB.
 const TEXT: usize = 30_000;
-/// How much of what it said is kept.
+/// How much of a permanent refusal's reason is kept.
 const SAID: usize = 2_000;
+/// BSD sysexits.h: the program cannot take this verdict.
+const EX_DATAERR: i32 = 65;
 /// GitHub's address for programs.
 pub const API: &str = "https://api.github.com";
 use self::{
@@ -41,7 +43,7 @@ use self::{
     sign_in::Purpose,
 };
 use crate::{
-    engine::{Blocked, Hub, Issue, Offer, Pull, PullState, Told, Trouble},
+    engine::{Blocked, Delivery, Hub, Issue, Offer, Pull, PullState, Told, Trouble},
     git::{self, Remote, Repo},
     workshop::{Source, tail},
 };
@@ -95,6 +97,9 @@ query($owner: String!, $name: String!, $label: String!, $after: String) {
     defaultBranchRef { name }
     offers: pullRequests(labels: [$label], states: OPEN, first: 5, after: $after) { pageInfo { hasNextPage endCursor } nodes {
       number title body headRefName headRefOid baseRefName isDraft isCrossRepository
+      baseChanges: timelineItems(last: 1, itemTypes: [BASE_REF_CHANGED_EVENT]) { nodes {
+        ... on BaseRefChangedEvent { id }
+      } }
       labels(first: 100) { nodes { name } }
       userContentEdits(first: 50) { nodes { editedAt editor { login __typename } } }
       timelineItems(last: 100, itemTypes: [LABELED_EVENT, RENAMED_TITLE_EVENT]) { nodes {
@@ -457,31 +462,27 @@ impl Github {
         };
         let (owner, name) = repo.split_once('/').unwrap_or_default();
         let (mut found, mut after) = (vec![], None);
-        let default = loop {
+        loop {
             let variables = json!({ "owner": owner, "name": name, "label": label, "after": after });
             let at = self.ask(repo, OFFERS, &variables)?;
-            let more = at.offers.and_then(|page| {
-                found.extend(page.nodes);
-                page.page_info.end_cursor.filter(|_| page.page_info.has_next_page)
-            });
-            if more.is_none() {
-                break at.default_branch_ref.map(|branch| branch.name);
+            let missing = |what: &str| trouble(Ours::Unreachable, format!("GitHub did not return {what} for offers"));
+            let page = at.offers.ok_or_else(|| missing("the list"))?;
+            if !page.nodes.is_empty() {
+                let default = at.default_branch_ref.ok_or_else(|| missing("the default branch"))?;
+                found.extend(page.nodes.into_iter().map(|node| {
+                    let off_default = node.base_ref_name != default.name;
+                    (node, off_default)
+                }));
             }
-            after = more;
-        };
+            if !page.page_info.has_next_page {
+                break;
+            }
+            after = Some(page.page_info.end_cursor.ok_or_else(|| missing("the next cursor"))?);
+        }
         let mut offers = vec![];
-        for node in found {
+        for (node, off_default) in found {
             // Our own had their review.
             if node.head_ref_name.starts_with(&git::branch("")) {
-                continue;
-            }
-            // Our copy of the code only knows how a change differs from the default branch.
-            if Some(&node.base_ref_name) != default.as_ref() {
-                warn!(
-                    repo,
-                    pull = node.number,
-                    "is not for the default branch, so it gets no review"
-                );
                 continue;
             }
             let Some(event) = labelled(label, &node.labels, &node.timeline_items) else {
@@ -532,6 +533,9 @@ impl Github {
                 Offer {
                     issue,
                     head: node.head_ref_oid,
+                    base: node.base_ref_name,
+                    base_change: node.base_changes.nodes.into_iter().next().map(|change| change.id),
+                    off_default,
                     follow: !node.is_draft && !node.is_cross_repository,
                     families,
                     closes,
@@ -702,16 +706,14 @@ impl Hub for &Github {
         !self.verdict_command.is_empty()
     }
 
-    fn tell(&self, id: &ItemId, told: &Told) -> Result<(), Trouble> {
+    fn tell(&self, id: &ItemId, told: &Told) -> Result<Delivery, Trouble> {
         let Some((program, args)) = self.verdict_command.split_first() else {
-            return Ok(());
+            return Ok(Delivery::Delivered);
         };
-        let failed = |error: &dyn std::fmt::Display| trouble(Ours::Refused, format!("verdict_command: {error}"));
-        // A pipe would block a program that says much.
-        let place = self
-            .folder
-            .join(format!("verdict-{}-{}.log", id.repo().replace('/', "-"), told.pull));
-        let said = File::create(&place).map_err(|error| failed(&error))?;
+        let failed = |step: &str| trouble(Ours::Refused, format!("verdict_command: {step}"));
+        // A pipe would block a program that says much. This private file is unique to the invocation and unlinked.
+        let mut said = tempfile::tempfile().map_err(|_| failed("could not open stdout"))?;
+        let stdout = said.try_clone().map_err(|_| failed("could not duplicate stdout"))?;
         let mut child = Command::new(program)
             .args(args)
             .env("REPO", id.repo())
@@ -722,24 +724,34 @@ impl Hub for &Github {
             .env("WRITERS", told.writers.join(" "))
             .env("TEXT", shorten(&told.text, TEXT).replace('\0', ""))
             .stdin(Stdio::null())
-            .stdout(said.try_clone().map_err(|error| failed(&error))?)
-            .stderr(said)
+            .stdout(stdout)
+            .stderr(Stdio::null())
             .spawn()
-            .map_err(|error| failed(&error))?;
+            .map_err(|_| failed("could not start"))?;
         let began = Instant::now();
         let status = loop {
-            match child.try_wait().map_err(|error| failed(&error))? {
+            match child.try_wait().map_err(|_| failed("could not wait"))? {
                 Some(status) => break Some(status),
                 None if began.elapsed() < TOLD => std::thread::sleep(Duration::from_millis(50)),
                 None => break child.kill().and_then(|()| child.wait()).ok().and(None),
             }
         };
-        let said = fs::read_to_string(&place).unwrap_or_default();
-        let _ = fs::remove_file(&place);
         match status {
-            Some(status) if status.success() => Ok(()),
-            Some(status) => Err(failed(&format!("{status}: {}", tail(&said, SAID)))),
-            None => Err(failed(&"it took too long")),
+            Some(status) if status.success() => Ok(Delivery::Delivered),
+            Some(status) if status.code() == Some(EX_DATAERR) => {
+                let mut bytes = Vec::new();
+                let read = said
+                    .rewind()
+                    .and_then(|()| said.take((4 * SAID) as u64).read_to_end(&mut bytes));
+                let reason = if read.is_ok() {
+                    shorten(&String::from_utf8_lossy(&bytes), SAID).trim().to_owned()
+                } else {
+                    "The program's reason could not be read.".into()
+                };
+                Ok(Delivery::Refused(reason))
+            }
+            Some(status) => Err(failed(&status.to_string())),
+            None => Err(failed("it took too long")),
         }
     }
 
@@ -1059,6 +1071,7 @@ struct OfferNode {
     head_ref_name: String,
     head_ref_oid: String,
     base_ref_name: String,
+    base_changes: Nodes<BaseChange>,
     is_draft: bool,
     is_cross_repository: bool,
     labels: Nodes<Name>,
@@ -1067,6 +1080,11 @@ struct OfferNode {
     commits: Nodes<Written>,
     #[serde(rename = "closingIssuesReferences")]
     closes: Nodes<Closes>,
+}
+
+#[derive(Deserialize)]
+struct BaseChange {
+    id: String,
 }
 
 #[derive(Deserialize)]
