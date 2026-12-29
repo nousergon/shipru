@@ -516,15 +516,15 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             let (label, labels) = (label, issue.labels);
             let event = match self.item(&id)? {
                 None => Event::Admitted { label, labels },
-                // One that was closed, or named another repository for a while, is wanted again as soon as it is listed.
-                Some(item) if item.stage == Stage::Withdrawn => Event::Relabelled { label, labels },
-                Some(item) if !item.stage.unfinished() && item.label != label => Event::Relabelled { label, labels },
+                Some(item) if wants_round(&item, &label) => Event::Relabelled { label, labels },
                 Some(_) => continue,
             };
             self.record(&id, &event)?;
         }
         for (id, offer) in offers {
-            if !self.available(&offer)? {
+            if let Some(origin) = &offer.origin
+                && self.finished_origin(origin)?.is_none()
+            {
                 continue;
             }
             let label = offer.issue.label.as_deref();
@@ -666,13 +666,14 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         Ok(self.item(id)?.is_some_and(|item| item.stage == Stage::Landing))
     }
 
-    fn available(&self, offer: &Offer) -> Result<bool, ledger::Error> {
-        let Some(origin) = &offer.origin else {
-            return Ok(true);
-        };
-        Ok(self
-            .item(origin)?
-            .is_some_and(|item| item.offered.is_none() && matches!(item.stage, Stage::Stopped | Stage::Withdrawn)))
+    fn finished_origin(&self, origin: &ItemId) -> Result<Option<Item>, ledger::Error> {
+        let ledger = self.ledger();
+        if ledger.newer().contains(origin) {
+            return Ok(None);
+        }
+        Ok(ledger.item(origin)?.filter(|item| {
+            item.offered.is_none() && matches!(item.stage, Stage::Stopped | Stage::Withdrawn | Stage::AlreadyDone)
+        }))
     }
 
     /// Reviews an offered pull request, and says what came out of it.
@@ -682,9 +683,18 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             self.record(id, &Event::Withdrawn { why })?;
             return Ok(Next::Finished);
         };
-        // The issue may have been relabelled since admission.
-        if !self.available(&offer)? {
-            return Ok(Next::Later);
+        if let Some(origin) = &offer.origin {
+            let Some(finished) = self.finished_origin(origin)? else {
+                return Ok(Next::Later);
+            };
+            // The issue may be wanted again before admission records that it is.
+            let issue = self.hub.issue(origin).map_err(|error| Trouble {
+                what: error.what,
+                detail: "Could not read the origin issue in Engine::answer".into(),
+            })?;
+            if issue.open && !issue.blocked && issue.label.is_some_and(|label| wants_round(&finished, &label)) {
+                return Ok(Next::Later);
+            }
         }
         let head = item.head.as_deref().unwrap_or_default();
         // A review of another commit, author or base does not answer the current request.
@@ -1582,6 +1592,11 @@ fn refused(reason: &str) -> &str {
     } else {
         reason
     }
+}
+
+fn wants_round(item: &Item, label: &str) -> bool {
+    // One that was closed, or named another repository for a while, is wanted again as soon as it is listed.
+    !item.stage.unfinished() && (item.stage == Stage::Withdrawn || item.label != label)
 }
 
 fn base_changed(offer: &Offer, item: &Item) -> bool {

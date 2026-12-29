@@ -508,8 +508,10 @@ impl Github {
             let Ok(id) = format!("{repo}#{}", node.number).parse() else {
                 continue;
             };
-            let problem = self.stranger(&id, event, &node.user_content_edits, &node.timeline_items)?;
-            let origin = if let Some(key) = node.head_ref_name.strip_prefix(&git::branch("")) {
+            // A branch of the same name in a fork does not belong to our item.
+            let origin = if !node.is_cross_repository
+                && let Some(key) = node.head_ref_name.strip_prefix(&git::branch(""))
+            {
                 let Some(item) = branch_item(&id, key) else {
                     continue;
                 };
@@ -517,6 +519,7 @@ impl Github {
             } else {
                 None
             };
+            let problem = self.stranger(&id, event, &node.user_content_edits, &node.timeline_items)?;
             let mut words = if origin.is_some() {
                 String::new()
             } else {
