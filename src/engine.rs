@@ -684,7 +684,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             return self.stop(id, item, StopReason::Issue(why));
         }
         if item.stage == Stage::Reviewing {
-            if self.rivals_turned_down(id)? >= VERSIONS {
+            if self.rivals_turned_down(id, VERSIONS)? {
                 return self.stop_with_advice(id, item, StopReason::TurnedDown, Some(RETHINK));
             }
             // Asked again about the same commit, another reviewer judges whether the findings are right.
@@ -1124,10 +1124,9 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         item.turned_down.len() >= self.settings.review_rounds
     }
 
-    /// How many other versions have had all their reviews, up to the limit.
-    fn rivals_turned_down(&self, id: &ItemId) -> Result<usize, Interrupted> {
+    /// Whether enough other versions have had all their reviews.
+    fn rivals_turned_down(&self, id: &ItemId, mut needed: usize) -> Result<bool, Interrupted> {
         let rivals = self.ledger().rivals(id)?;
-        let mut count = 0;
         for rival in rivals {
             let (id, files_only) = match rival {
                 Rival::SameIssue(id) => (id, false),
@@ -1139,19 +1138,20 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 rival => rival?.is_some_and(|rival| self.is_turned_down(&rival)),
             };
             if turned_down && (!files_only || !self.hub.offer_merged(&id)?) {
-                count += 1;
-                if count == VERSIONS {
-                    break;
+                needed -= 1;
+                if needed == 0 {
+                    return Ok(true);
                 }
             }
         }
-        Ok(count)
+        Ok(false)
     }
 
     /// What the author of a pull request is to do instead of another repair.
     fn instead(&self, id: &ItemId, item: &Item) -> Result<&'static str, Interrupted> {
-        let versions = self.rivals_turned_down(id)? + usize::from(self.is_turned_down(item));
-        Ok(if versions < VERSIONS { ANEW } else { RETHINK })
+        let needed = VERSIONS - usize::from(self.is_turned_down(item));
+        let exhausted = self.rivals_turned_down(id, needed)?;
+        Ok(if exhausted { RETHINK } else { ANEW })
     }
 
     fn changes_workflows(&self, id: &ItemId, head: &str) -> Result<bool, Interrupted> {

@@ -176,7 +176,8 @@ impl Reader {
         Ok(waiting)
     }
 
-    /// Other offers that close the same issue or recently changed at least half of this offer's files.
+    /// Other offers that close the same issue, followed by recent offers in the same repository that share at least
+    /// half of this offer's listed paths. The caller checks whether GitHub merged the file-only matches.
     pub fn rivals(&self, id: &ItemId) -> Result<Vec<Rival>, Error> {
         const RECENT: Duration = Duration::from_secs(14 * 24 * 60 * 60);
         let since = SystemTime::now()
@@ -205,7 +206,7 @@ impl Reader {
                          SELECT value FROM json_each(e.event, '$.files')
                      )) >= (SELECT count(*) FROM own_files)
              )
-             SELECT item, max(same_issue) FROM matches GROUP BY item",
+             SELECT item, max(same_issue) FROM matches GROUP BY item ORDER BY max(same_issue) DESC, item",
         )?;
         let since = i64::try_from(since.as_millis()).unwrap_or(i64::MAX);
         let rows = others.query_map((id.to_string(), id.repo(), since), |row| {

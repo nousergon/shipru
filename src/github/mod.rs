@@ -618,10 +618,18 @@ impl Hub for &Github {
         let pull = self
             .token(id.repo(), Purpose::Read)
             .and_then(|token| self.http.get(&token, &path))
-            .map_err(|error| trouble(error.what, "GitHub could not read the merge state of a rival offer".into()))?;
-        pull["merged"]
-            .as_bool()
-            .ok_or_else(|| trouble(Ours::Unreachable, "GitHub did not return the merge state of a rival offer".into()))
+            .map_err(|error| {
+                trouble(
+                    error.what,
+                    "GitHub could not read the merge state of a rival offer".into(),
+                )
+            })?;
+        pull["merged"].as_bool().ok_or_else(|| {
+            trouble(
+                Ours::Unreachable,
+                "GitHub did not return the merge state of a rival offer".into(),
+            )
+        })
     }
 
     fn ready(&self, place: &str) -> Result<Vec<(ItemId, Issue)>, Trouble> {

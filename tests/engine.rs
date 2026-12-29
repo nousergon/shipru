@@ -164,8 +164,8 @@ impl Hub for &World {
             s.offer
                 .clone()
                 .filter(|_| id.repo() == place)
-                .into_iter()
                 .map(|offer| (id, offer))
+                .into_iter()
                 .collect()
         }))
     }
@@ -179,7 +179,12 @@ impl Hub for &World {
         }))
     }
     fn offer_merged(&self, id: &ItemId) -> Result<bool, Trouble> {
-        Ok(self.call(|s| s.pulls.get(id).is_some_and(|pull| matches!(pull.state, PullState::Merged { .. }))))
+        self.call(|s| {
+            s.pulls
+                .get(id)
+                .map(|pull| matches!(pull.state, PullState::Merged { .. }))
+                .ok_or(REFUSED)
+        })
     }
     fn pushed(&self, id: &ItemId) -> Result<Option<String>, Trouble> {
         Ok(self.call(|s| s.branch.get(id).cloned()))
@@ -1181,6 +1186,14 @@ fn offer_files(setup: &Setup, number: u64, head: &str, files: &[&str], families:
     let mut state = setup.world.state();
     state.offer_id = Some(id.clone());
     state.offer = Some(offer);
+    state.pulls.insert(
+        id.clone(),
+        Pull {
+            number,
+            head: head.into(),
+            state: PullState::Open,
+        },
+    );
     id
 }
 
@@ -1189,7 +1202,13 @@ fn two_rejected_offers() -> Setup {
     setup.world.state().issues.clear();
     for (number, head) in [(100, "a"), (101, "b")] {
         for round in 1..=2 {
-            let id = offer_files(&setup, number, &format!("{head}{round}"), &["src/a.rs", "src/b.rs"], &["red"]);
+            let id = offer_files(
+                &setup,
+                number,
+                &format!("{head}{round}"),
+                &["src/a.rs", "src/b.rs"],
+                &["red"],
+            );
             setup.world.state().reviews = vec![fail("wrong")];
             setup.drive_item(&id);
             assert_eq!(setup.item_at(&id).turned_down.len(), round);
@@ -1202,8 +1221,10 @@ fn two_rejected_offers() -> Setup {
 fn the_same_files_without_a_closing_issue_get_fresh_rounds_in_every_pull_request() {
     let setup = two_rejected_offers();
     let asked = setup.world.state().asked.len();
+    assert_eq!(asked, 4);
     let id = offer_files(&setup, 102, "c1", &["src/a.rs", "src/b.rs"], &["green"]);
     setup.drive_item(&id);
+    assert_eq!(setup.item_at(&id).stage, Stage::Stopped);
     setup.world.state().offer.as_mut().unwrap().issue.label = Some("again".into());
     setup.drive_item(&id);
     setup.drive_item(&id);
@@ -1237,30 +1258,43 @@ fn sharing_fewer_than_half_of_its_files_stops_an_unrelated_offer() {
 fn a_merged_or_old_offer_uses_up_a_version() {
     for merged in [true, false] {
         let setup = two_rejected_offers();
-        let rival = "acme/app#100";
+        let rival = "acme/app#100".parse::<ItemId>().unwrap();
         if merged {
-            setup.world.state().pulls.insert(
-                rival.parse().unwrap(),
-                Pull {
-                    number: 100,
-                    head: "a2".into(),
-                    state: PullState::Merged {
-                        commit: "merged".into(),
-                        automatic: false,
-                    },
-                },
-            );
+            let mut state = setup.world.state();
+            let pull = state.pulls.get_mut(&rival).unwrap();
+            pull.state = PullState::Merged {
+                commit: "merged".into(),
+                automatic: false,
+            };
         } else {
             let db = rusqlite::Connection::open(setup.dir.path().join("shipru.db")).unwrap();
             db.execute_batch("DROP TRIGGER entry_is_never_changed").unwrap();
-            let age = Duration::from_secs(15 * 24 * 60 * 60).as_millis() as i64;
-            db.execute("UPDATE entry SET at = at - ?1 WHERE item = ?2", (age, rival))
+            let age = i64::try_from(Duration::from_secs(15 * 24 * 60 * 60).as_millis()).unwrap();
+            db.execute("UPDATE entry SET at = at - ?1 WHERE item = ?2", (age, rival.to_string()))
                 .unwrap();
         }
         let id = offer_files(&setup, 102, "c1", &["src/a.rs", "src/b.rs"], &["green"]);
         setup.drive_item(&id);
         assert_eq!(setup.item_at(&id).stage, Stage::Reviewed, "merged={merged}");
     }
+}
+
+#[test]
+fn an_unknown_rival_merge_state_still_allows_a_review() {
+    let setup = two_rejected_offers();
+    let id = offer_files(&setup, 102, "c1", &["src/a.rs", "src/b.rs"], &["green"]);
+    let asked = {
+        let mut state = setup.world.state();
+        state.pulls.remove(&"acme/app#100".parse::<ItemId>().unwrap());
+        state.asked.len()
+    };
+    setup.drive_item(&id);
+    assert_eq!(setup.item_at(&id).stage, Stage::Reviewing);
+    assert_eq!(setup.world.state().asked.len(), asked);
+    let ledger = Ledger::open(&setup.dir.path().join("shipru.db")).unwrap();
+    assert!(ledger.entries().unwrap().iter().any(|entry| {
+        entry.id == id && matches!(&entry.event, Event::Failed { fault: Fault::Ours(Ours::Refused), .. })
+    }));
 }
 
 #[test]
