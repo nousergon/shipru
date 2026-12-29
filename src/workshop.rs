@@ -2,7 +2,7 @@
 //! and an agent or the project's own check inside.
 
 use std::{
-    cell::OnceCell,
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt::Write as _,
     fs,
@@ -247,31 +247,35 @@ impl<S: Source> Workshop for Shop<S> {
             );
         }
         // A sign-in may be renewed meanwhile, and the old one may still work.
-        let mut secrets = self.secrets(id, writer, &room);
+        let secrets = RefCell::new(self.secrets(id, writer, &room));
         let (title, name) = (&issue.title, id.issue());
         let message = format!("{title}\n\nFor {name}\n\nWritten-by: {writer}");
-        let take = || {
-            let head = repo.commit(&id.key(), &base, &room.code, &installed, &message)?;
-            // An earlier draft may be in the folder, so what counts is the difference from the default branch.
-            let change = repo.change(&default, head.clone().unwrap_or_else(|| base.clone()))?;
-            Ok::<_, Trouble>((head, change))
+        let says_done = |text: &str| {
+            text.lines()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .is_some_and(|line| line.trim_matches([' ', '*', '.']) == DONE)
         };
-        // Taken before the writer is asked about it, so nothing that it does meanwhile touches its work.
-        let taken = OnceCell::new();
-        let further = |_: &str, answers: &[String]| {
+        let further = |text: &str, answers: &[String]| {
             let rules = rules?;
-            let (_, change) = taken.get_or_init(take).as_ref().ok()?;
-            (change.files > 0).then(|| further(rules, answers)).flatten()
+            if says_done(text) {
+                return None;
+            }
+            let mut secrets = secrets.borrow_mut();
+            secrets.extend(self.secrets(id, writer, &room));
+            further(rules, &Self::answers(answers, &secrets), answers.len())
         };
         let (work, answer) = self.ask(id, writer, &room, prompt, (Role::Writer, &further), budget);
+        let mut secrets = secrets.into_inner();
         secrets.extend(self.secrets(id, writer, &room));
         let result = answer.and_then(|(text, answers)| {
             let answered = |change| Change {
                 answers: Self::answers(&answers, &secrets),
                 ..change
             };
-            let (head, change) = taken.into_inner().unwrap_or_else(take)?;
-            let says_done = text.lines().rev().find(|line| !line.trim().is_empty());
+            let head = repo.commit(&id.key(), &base, &room.code, &installed, &message)?;
+            // An earlier draft may be in the folder, so what counts is the difference from the default branch.
+            let change = repo.change(&default, head.clone().unwrap_or_else(|| base.clone()))?;
             // The last draft may have lacked only the reason why a listed file stays as it is, or only the newest code.
             // To anything else that was wrong with it, the same draft is no answer.
             let lacked = || findings.is_none_or(|findings| findings.contains(LEFT_ALONE));
@@ -281,22 +285,19 @@ impl<S: Source> Workshop for Shop<S> {
                 && unfinished(&repo, issue, &default, &base, &text)?.is_none();
             match head {
                 _ if ready => Ok(answered(change)),
-                _ if change.files == 0 && says_done.is_some_and(|line| line.trim_matches([' ', '*', '.']) == DONE) => {
-                    Ok(Change {
-                        head: default.clone(),
-                        ..change
-                    })
-                }
+                _ if change.files == 0 && says_done(&text) => Ok(Change {
+                    head: default.clone(),
+                    ..change
+                }),
                 Some(head) if change.files > 0 => {
                     if let Some(problem) = Self::forbidden(&repo, &secrets, &base, &head, self.project(id)?.workflows)?
                     {
-                        // The next draft builds on this one, so it must not even be in the history.
-                        repo.forget(&id.key(), &base)?;
                         return Err(Failure {
                             fault: Fault::Draft(Draft::Forbidden),
                             detail: problem,
                         });
                     }
+                    repo.keep(&id.key(), &head)?;
                     if let Some(problem) = unfinished(&repo, issue, &default, &head, &text)? {
                         return Err(Failure {
                             fault: Fault::Draft(Draft::CheckFailed),
@@ -1249,21 +1250,18 @@ fn once_more(text: &str, answers: &[String]) -> Option<String> {
     ))
 }
 
-/// Asks a writer that is done with its change for its answer to every rule that it has not answered yet.
-fn further(rules: &str, answers: &[String]) -> Option<String> {
-    let left = spec::unanswered(rules, &answers.join("\n"));
-    info!(
-        asked = answers.len(),
-        unanswered = left.join(", "),
-        "a writer's answers to the rules"
-    );
-    if left.is_empty() || answers.len() == ASKED {
+/// Asks the writer to mend its change and answer the rules still unanswered.
+fn further(rules: &str, answers: &str, asked: usize) -> Option<String> {
+    let left = spec::unanswered(rules, answers);
+    info!(asked, unanswered = left.join(", "), "a writer's answers to the rules");
+    if left.is_empty() || asked == ASKED {
         return None;
     }
     Some(format!(
-        "Now answer these of the rules for every change, for the reviewer: {}. Your change is taken as it is now, so \
-         change nothing more. Say for each how the change meets it and where to see that, why it can't apply, or what is \
-         missing. Give each one line that begins with its number and a colon, such as `1a: why`, and say nothing else.",
+        "Go through your change by the rules for every change. Mend what doesn't meet them and change nothing else. \
+         Then answer these rules for the reviewer: {}. Say for each how the change meets it and where to see that, \
+         why it can't apply, or what is missing. Give each one line that begins with its number and a colon, such as \
+         `1a: why`, and say nothing else.",
         left.join(", ")
     ))
 }
