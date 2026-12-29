@@ -322,6 +322,11 @@ impl Repo {
         self.git(["diff", "--no-ext-diff", "--no-textconv", "--no-color", &range])
     }
 
+    /// All that differs between two commits, wherever each came from.
+    pub fn since(&self, earlier: &str, head: &str) -> Result<String, Trouble> {
+        self.git(["diff", "--no-ext-diff", "--no-textconv", "--no-color", earlier, head])
+    }
+
     /// The size of that same change, for the record.
     pub fn change(&self, default: &str, head: String) -> Result<Change, Trouble> {
         let range = format!("{default}...{head}");

@@ -16,7 +16,7 @@ use shipru::{
     git::{Remote, Repo},
     workshop::{Install, Limits, Program, Project, Shop, Source},
 };
-use shipru_core::{Draft, Fault, Finding, ItemId, Ours, Tokens, Verdict};
+use shipru_core::{Draft, Fault, Finding, ItemId, Ours, Tokens, TurnedDown, Verdict};
 use tempfile::TempDir;
 
 struct Folder(PathBuf);
@@ -153,6 +153,7 @@ fn issue() -> Issue {
         wishes: vec![],
         given_up: vec![],
         answers: String::new(),
+        heard: vec![],
     }
 }
 
@@ -677,6 +678,39 @@ fn a_pull_request_from_a_fork_that_the_reviewer_never_sees() {
         ..issue()
     };
     let session = setup.shop.review(&setup.id, &offered, tree.trim(), "fake", None);
+    assert_eq!(session.result.unwrap(), Verdict::Pass);
+}
+
+#[test]
+fn a_second_review_searches_the_whole_change_again() {
+    let mut setup = Setup::new("echo three >> kept.txt", r#"{\"verdict\":\"pass\"}"#);
+    let first = setup.written().head;
+    setup.act("echo four >> kept.txt");
+    let head = setup.written().head;
+    let turned_down = |head: &str, findings: &str| TurnedDown {
+        head: head.into(),
+        by: None,
+        findings: findings.into(),
+    };
+    let again = Issue {
+        heard: vec![turned_down(&first, "kept.txt:3: three is one too few")],
+        ..issue()
+    };
+    // Without what was found, and what changed since, it can't keep to them. It would hang and run out of time.
+    setup.shop.limits.review = Duration::from_secs(10);
+    let knows = r#"grep -q "one too few" "$HOME/prompt" && grep -q "since.diff" "$HOME/prompt""#;
+    setup.act(&format!(
+        r#"{knows} && grep -q "^+four" "$HOME/since.diff" && ! grep -q "^+three" "$HOME/since.diff" || sleep 60"#
+    ));
+    let session = setup.shop.review(&setup.id, &again, &head, "fake", None);
+    assert_eq!(session.result.unwrap(), Verdict::Pass);
+    // Asked again about the same commit, there is nothing that changed.
+    let same = Issue {
+        heard: vec![turned_down(&head, "kept.txt:3: three is one too few")],
+        ..issue()
+    };
+    setup.act(r#"grep -q "one too few" "$HOME/prompt" && ! grep -q "since.diff" "$HOME/prompt" || sleep 60"#);
+    let session = setup.shop.review(&setup.id, &same, &head, "fake", None);
     assert_eq!(session.result.unwrap(), Verdict::Pass);
 }
 

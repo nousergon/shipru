@@ -16,7 +16,7 @@ use std::{
 use serde::Deserialize;
 use shipru_core::{
     Action, Cancelled, Draft, Event, Fault, Item, ItemId, LINEAR, MergedBy, Ours, Review, Stage, StopReason,
-    Unreviewed, Verdict, Work,
+    TurnedDown, Unreviewed, Verdict, Work,
 };
 use tracing::{error, field::debug, info, warn};
 
@@ -88,6 +88,8 @@ pub struct Issue {
     pub given_up: Vec<String>,
     /// What the writer of the change says about it.
     pub answers: String,
+    /// The reviews that turned this version down before, oldest first.
+    pub heard: Vec<TurnedDown>,
 }
 
 /// Somebody else's pull request that waits for a review.
@@ -1082,7 +1084,11 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         };
 
         info!(item = %id, agent = reviewer.name, "a review begins");
-        let session = self.workshop.review(id, issue, head, &reviewer.name, allowance.budget);
+        let issue = Issue {
+            heard: item.turned_down.clone(),
+            ..issue.clone()
+        };
+        let session = self.workshop.review(id, &issue, head, &reviewer.name, allowance.budget);
         let verdict = self.finish(id, &reviewer.name, session);
         drop(allowance);
         // Check before applying the result: even a failure might stop the old request.
