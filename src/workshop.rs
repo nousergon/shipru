@@ -138,6 +138,8 @@ pub struct Limits {
     /// The most lines that a change may add if it is to be reviewed, and the files that don't count.
     pub review_lines: Option<u32>,
     pub uncounted: Vec<String>,
+    /// Somebody else's pull request has to answer the rules in its text before it is reviewed.
+    pub rules_answered: bool,
 }
 
 /// Where the code comes from.
@@ -483,6 +485,21 @@ impl<S: Source> Workshop for Shop<S> {
     }
 
     fn unready(&self, id: &ItemId, issue: &Issue, head: &str) -> Result<Option<String>, Failure> {
+        if let Some(rules) = self
+            .rules
+            .as_deref()
+            .filter(|_| issue.offered && self.limits.rules_answered)
+        {
+            let own = issue.body.split(spec::CLOSES).next().unwrap_or_default();
+            let left = spec::unanswered(rules, own);
+            if !left.is_empty() {
+                return Ok(Some(format!(
+                    "Its text doesn't answer these of the rules for every change: {}. Go through your change by each, mend what \
+                     doesn't meet it, and add a line such as `1a: why` for each that says where to see it, or why it can't apply.",
+                    left.join(", ")
+                )));
+            }
+        }
         let Some(most) = self.limits.review_lines.filter(|_| !spec::may_be_large(&issue.body)) else {
             return Ok(None);
         };

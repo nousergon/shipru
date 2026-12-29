@@ -38,6 +38,9 @@ fn listed(body: &str) -> impl Iterator<Item = (&str, &str)> {
         })
 }
 
+/// What stands between the words of somebody else's pull request and those of each issue that it closes.
+pub const CLOSES: &str = "\n\n## The issue it closes: ";
+
 /// How an issue or a pull request says why its change has to be larger than others: a line with the reason after this.
 pub const SIZE: &str = "Size:";
 
