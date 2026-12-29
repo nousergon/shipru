@@ -380,16 +380,16 @@ fn a_writer_or_reviewer_does_not_hear_the_rules_or_an_answer_is_missing() {
     // It leaves one answer out, and is asked for that one again.
     setup.act(
         r#"case $(cat "$HOME/prompt") in
-        *"reviewer: 1a, 1b."*) echo late > b.txt; SAY='- **1a**: one line' ;;
-        *"reviewer: 1b."*) SAY='1b: nothing else reads it' ;;
+        *"every change: 1a, 1b."*) echo mended > b.txt; SAY='- **1a**: one line' ;;
+        *"every change: 1b."*) SAY='1b: nothing else reads it' ;;
         *"Do little"*) echo b > b.txt; SAY='Done' ;;
         esac"#,
     );
     let session = setup.write();
     assert_eq!(session.work.unwrap().tokens.unwrap().output, 30);
     let change = session.result.unwrap();
-    // What it did to its work while it was asked counts no more.
-    assert_eq!(setup.show(&format!("{}:b.txt", change.head)), "b\n");
+    // What it mended while it was asked is what gets reviewed.
+    assert_eq!(setup.show(&format!("{}:b.txt", change.head)), "mended\n");
     assert_eq!(change.answers, "- **1a**: one line\n1b: nothing else reads it");
 
     let issue = Issue {
@@ -402,10 +402,14 @@ fn a_writer_or_reviewer_does_not_hear_the_rules_or_an_answer_is_missing() {
     let session = setup.shop.review(&setup.id, &issue, &change.head, "fake", None);
     assert_eq!(session.result.unwrap(), Verdict::Pass);
 
-    // It runs out of time over an answer. The work was done by then.
-    setup.act(r#"grep -q reviewer: "$HOME/prompt" && sleep 20; echo d > d.txt; SAY='1a: d'"#);
-    setup.shop.limits.write = Duration::from_secs(3);
-    assert_eq!(setup.written().answers, "");
+    // It leaves one out for good. The next one has only that to add.
+    setup.act(r#"echo d > d.txt; SAY='1a: d'"#);
+    let (fault, detail) = fault(setup.write());
+    assert_eq!(fault, Fault::Draft(Draft::CheckFailed));
+    assert!(detail.ends_with("rules for every change: 1b"), "{detail}");
+    setup.act("SAY='1a: d\\n1b: d'");
+    let again = setup.shop.write(&setup.id, &self::issue(), "fake", Some(&detail), None);
+    assert_eq!(again.result.unwrap().answers, "1a: d\n1b: d");
 
     // It repeats a setting that may be a key. The reviewer hears nothing of that.
     let mut setup = Setup::new("echo c > c.txt", "1a: the agent has this in a setting");

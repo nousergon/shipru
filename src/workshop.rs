@@ -2,7 +2,6 @@
 //! and an agent or the project's own check inside.
 
 use std::{
-    cell::OnceCell,
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt::Write as _,
     fs,
@@ -244,31 +243,40 @@ impl<S: Source> Workshop for Shop<S> {
             let change = repo.change(&default, head.clone().unwrap_or_else(|| base.clone()))?;
             Ok::<_, Trouble>((head, change))
         };
-        // Taken before the writer is asked about it, so nothing that it does meanwhile touches its work.
-        let taken = OnceCell::new();
         let further = |_: &str, answers: &[String]| {
             let rules = rules?;
-            let (_, change) = taken.get_or_init(take).as_ref().ok()?;
+            let (_, change) = take().ok()?;
             (change.files > 0).then(|| further(rules, answers)).flatten()
         };
         let (work, answer) = self.ask(id, writer, &room, prompt, (Role::Writer, &further), budget);
         secrets.extend(self.secrets(id, writer, &room));
         let result = answer.and_then(|(text, answers)| {
-            let answered = |change| Change {
-                answers: Self::answers(&answers, &secrets),
-                ..change
+            // While it answered, it mended what it found.
+            let (head, change) = take()?;
+            let answered = |change| match rules.map(|rules| spec::unanswered(rules, &answers.join("\n"))) {
+                Some(left) if !left.is_empty() => Err(Failure {
+                    fault: Fault::Draft(Draft::CheckFailed),
+                    detail: format!("{UNANSWERED}: {}", left.join(", ")),
+                }),
+                _ => Ok(Change {
+                    answers: Self::answers(&answers, &secrets),
+                    ..change
+                }),
             };
-            let (head, change) = taken.into_inner().unwrap_or_else(take)?;
             let says_done = text.lines().rev().find(|line| !line.trim().is_empty());
-            // The last draft may have lacked only the reason why a listed file stays as it is, or only the newest code.
-            // To anything else that was wrong with it, the same draft is no answer.
-            let lacked = || findings.is_none_or(|findings| findings.contains(LEFT_ALONE));
+            // The last draft may have lacked only an answer to a rule, the reason why a listed file stays as it is, or the
+            // newest code. To anything else that was wrong with it, the same draft is no answer.
+            let answers_do = [LEFT_ALONE, UNANSWERED];
+            let lacked = || findings.is_none_or(|findings| answers_do.iter().any(|lack| findings.contains(lack)));
             let ready = head.is_none()
                 && change.files > 0
-                && (caught_up || lacked() && unfinished(&repo, issue, &default, &base, "")?.is_some())
+                && (caught_up
+                    || lacked()
+                        && (findings.is_some_and(|findings| findings.contains(UNANSWERED))
+                            || unfinished(&repo, issue, &default, &base, "")?.is_some()))
                 && unfinished(&repo, issue, &default, &base, &text)?.is_none();
             match head {
-                _ if ready => Ok(answered(change)),
+                _ if ready => answered(change),
                 _ if change.files == 0 && says_done.is_some_and(|line| line.trim_matches([' ', '*', '.']) == DONE) => {
                     Ok(Change {
                         head: default.clone(),
@@ -291,7 +299,7 @@ impl<S: Source> Workshop for Shop<S> {
                             detail: problem,
                         });
                     }
-                    Ok(answered(change))
+                    answered(change)
                 }
                 _ => Err(Failure {
                     fault: Fault::Draft(Draft::Empty),
@@ -1213,12 +1221,15 @@ fn further(rules: &str, answers: &[String]) -> Option<String> {
         return None;
     }
     Some(format!(
-        "Now answer these of the rules for every change, for the reviewer: {}. Your change is taken as it is now, so \
-         change nothing more. Say for each how the change meets it and where to see that, why it can't apply, or what is \
-         missing. Give each one line that begins with its number and a colon, such as `1a: why`, and say nothing else.",
+        "Before a reviewer gets your change, go through it by these of the rules for every change: {}. Mend what doesn't meet \
+         one now, and nothing else, because your change is handed over after this. Then say for each, for the reviewer, how \
+         the change meets it and in which file and line to see that, or why it can't apply. Give each one line that begins \
+         with its number and a colon, such as `1a: why`, and say nothing else.",
         left.join(", ")
     ))
 }
+
+const UNANSWERED: &str = "The last draft came without its writer's answer to these of the rules for every change";
 
 const LEFT_ALONE: &str = "The issue lists these files, and the last draft left them as they are without a reason";
 
