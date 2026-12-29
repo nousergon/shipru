@@ -20,7 +20,18 @@ pub struct Metrics {
     pub total: Total,
     /// What each model did, as a writer and as a reviewer.
     pub models: Vec<Model>,
+    /// The agents whose newest session failed through no fault of the item. While one fails, the next agent takes its work.
+    pub failing: Vec<Failing>,
     pub rounds: Vec<Round>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct Failing {
+    pub agent: String,
+    /// How the newest one failed.
+    pub trouble: Ours,
+    /// Sessions since the last one that worked.
+    pub tries: u32,
 }
 
 /// An issue from being labelled to its end. Labelling it again starts another round.
@@ -218,6 +229,7 @@ impl Metrics {
             format: FORMAT,
             total: total(&rounds, now),
             models: models(&rounds),
+            failing: failing(entries),
             rounds,
         }
     }
@@ -488,6 +500,15 @@ impl Metrics {
             by("fault", &whose),
         );
 
+        let help = "Sessions of an agent that failed since its last one that worked.";
+        let row = |one: &Failing| (format!("{{agent=\"{}\"}}", label(&one.agent)), one.tries.to_string());
+        family(
+            "agent_failing_sessions",
+            "gauge",
+            help,
+            self.failing.iter().map(row).collect(),
+        );
+
         let each = |value: fn(&Used) -> String| -> Vec<_> {
             self.models
                 .iter()
@@ -537,17 +558,18 @@ impl Metrics {
 
 impl Model {
     fn labels(&self, more: &str) -> String {
-        let name = self
-            .model
-            .replace('\\', r"\\")
-            .replace('"', "\\\"")
-            .replace('\n', r"\n");
+        let name = label(&self.model);
         let role = match self.role {
             Role::Writer => "writer",
             Role::Reviewer => "reviewer",
         };
         format!("{{model=\"{name}\",role=\"{role}\"{more}}}")
     }
+}
+
+/// Text as Prometheus wants it between quotes.
+fn label(text: &str) -> String {
+    text.replace('\\', r"\\").replace('"', "\\\"").replace('\n', r"\n")
 }
 
 /// A sum that misses some sessions says so.
@@ -600,6 +622,42 @@ fn total(rounds: &[Round], now: u64) -> Total {
     waits.sort_unstable();
     total.median_seconds_to_land = waits.get(waits.len() / 2).copied();
     total
+}
+
+/// Whatever the time that is asked for: it is about now.
+fn failing(entries: &[Entry]) -> Vec<Failing> {
+    let mut ends = vec![];
+    for pair in entries.windows(2).filter(|pair| pair[0].id == pair[1].id) {
+        let Event::Worked(work) = &pair[0].event else { continue };
+        let trouble = match &pair[1].event {
+            Event::Failed {
+                fault: Fault::Ours(what),
+                ..
+            } => Some(*what),
+            _ => None,
+        };
+        // These two say nothing about the agent: Shipru itself was stopped, or its disk is full.
+        if !matches!(trouble, Some(Ours::Interrupted | Ours::Disk)) {
+            ends.push((pair[1].at, &work.agent.name, trouble));
+        }
+    }
+    ends.sort_by_key(|(at, ..)| *at);
+    let mut failing = BTreeMap::new();
+    for (_, agent, trouble) in ends {
+        let tries = failing.get(agent).map_or(0, |last: &Failing| last.tries);
+        match trouble {
+            None => drop(failing.remove(agent)),
+            Some(trouble) => {
+                let agent_now = Failing {
+                    agent: agent.clone(),
+                    trouble,
+                    tries: tries + 1,
+                };
+                failing.insert(agent, agent_now);
+            }
+        }
+    }
+    failing.into_values().collect()
 }
 
 fn models(rounds: &[Round]) -> Vec<Model> {
@@ -708,6 +766,46 @@ mod tests {
         ] {
             assert!(text.lines().any(|one| one == line), "{line} is not in\n{text}");
         }
+    }
+
+    #[test]
+    fn an_agent_that_never_works_is_not_told_or_one_that_works_again_is() {
+        let admitted = Event::Admitted {
+            label: "1".into(),
+            labels: vec![],
+        };
+        let started = Event::Started {
+            writer: "a".into(),
+            wishes: 0,
+            anew: false,
+        };
+        let failed = |what| Event::Failed {
+            fault: Fault::Ours(what),
+            detail: String::new(),
+            agent: Some("a".into()),
+        };
+        let worked = work(Role::Writer, "m", None);
+        let begun = [admitted, started, worked.clone(), committed("a")];
+        let fails = [
+            worked.clone(),
+            failed(Ours::Credential),
+            worked.clone(),
+            failed(Ours::Unreachable),
+            worked.clone(),
+            failed(Ours::Interrupted),
+            worked.clone(),
+            failed(Ours::Disk),
+        ];
+        let stuck = [&begun[..3], &fails].concat();
+        let of = |events: &[Event]| Metrics::of(&entries("o/r#1", events), 0, 9000).failing;
+        let told = Failing {
+            agent: "a".into(),
+            trouble: Ours::Unreachable,
+            tries: 2,
+        };
+        assert_eq!(of(&stuck), [told]);
+        assert_eq!(of(&[&stuck[..], &[worked, committed("b")]].concat()), []);
+        assert_eq!(of(&begun), []);
     }
 
     #[test]
