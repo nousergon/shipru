@@ -17,6 +17,9 @@ pub enum Event {
         head: String,
         /// Whose models wrote it, as far as its own words tell. Empty if a person did.
         families: Vec<String>,
+        /// The issues it closes, as their addresses.
+        #[serde(default)]
+        closes: Vec<String>,
     },
     /// A writer took the item, or took over from one that could not finish.
     Started {
