@@ -1270,8 +1270,11 @@ fn a_merged_or_old_offer_uses_up_a_version() {
             let db = rusqlite::Connection::open(setup.dir.path().join("shipru.db")).unwrap();
             db.execute_batch("DROP TRIGGER entry_is_never_changed").unwrap();
             let age = i64::try_from(Duration::from_secs(15 * 24 * 60 * 60).as_millis()).unwrap();
-            db.execute("UPDATE entry SET at = at - ?1 WHERE item = ?2", (age, rival.to_string()))
-                .unwrap();
+            db.execute(
+                "UPDATE entry SET at = at - ?1 WHERE item = ?2",
+                (age, rival.to_string()),
+            )
+            .unwrap();
         }
         let id = offer_files(&setup, 102, "c1", &["src/a.rs", "src/b.rs"], &["green"]);
         setup.drive_item(&id);
@@ -1293,7 +1296,14 @@ fn an_unknown_rival_merge_state_still_allows_a_review() {
     assert_eq!(setup.world.state().asked.len(), asked);
     let ledger = Ledger::open(&setup.dir.path().join("shipru.db")).unwrap();
     assert!(ledger.entries().unwrap().iter().any(|entry| {
-        entry.id == id && matches!(&entry.event, Event::Failed { fault: Fault::Ours(Ours::Refused), .. })
+        entry.id == id
+            && matches!(
+                &entry.event,
+                Event::Failed {
+                    fault: Fault::Ours(Ours::Refused),
+                    ..
+                }
+            )
     }));
 }
 
