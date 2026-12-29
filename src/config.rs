@@ -247,7 +247,7 @@ struct LimitSettings {
     reviews: usize,
     one_check: bool,
     attempts: u32,
-    /// This many reviews in a row may turn one version of a change down. Then it is not mended again but begun anew.
+    /// This many reviews in a row may turn one version of a change down. Then its author thinks it through first.
     review_rounds: u32,
     /// A change that adds more lines gets no review, unless its issue or pull request says why it has to.
     review_lines: Option<u32>,

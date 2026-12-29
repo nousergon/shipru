@@ -373,10 +373,7 @@ impl<S: Source> Workshop for Shop<S> {
 
     fn review(&self, id: &ItemId, issue: &Issue, head: &str, reviewer: &str, budget: Option<u64>) -> Session<Verdict> {
         let start = || -> Result<_, Failure> {
-            let (repo, default) = self.update(id)?;
-            if issue.offered && repo.find(&format!("{head}^{{commit}}"))?.is_none() {
-                repo.fetch_pull(&self.source.remote(id.repo())?, id.number())?;
-            }
+            let (repo, default) = self.with_change(id, issue, head)?;
             let room = self.room(id, "review")?;
             repo.check_out(head, &room.code)?;
             let shown = |name: &str, diff: String| {
@@ -478,7 +475,7 @@ impl<S: Source> Workshop for Shop<S> {
         let Some(most) = self.limits.review_lines.filter(|_| !spec::may_be_large(&issue.body)) else {
             return Ok(None);
         };
-        let (repo, default) = self.update(id)?;
+        let (repo, default) = self.with_change(id, issue, head)?;
         let change = repo.change_without(&self.limits.uncounted, &default, head.to_owned())?;
         Ok((change.added > most).then(|| {
             format!(
@@ -590,6 +587,15 @@ impl<S: Source> Shop<S> {
         let _one_at_a_time = sound.lock().unwrap_or_else(PoisonError::into_inner);
         let repo = self.repo(id)?;
         let default = repo.fetch(&remote)?;
+        Ok((repo, default))
+    }
+
+    /// The same, and it holds this commit, also one that is only in somebody else's pull request.
+    fn with_change(&self, id: &ItemId, issue: &Issue, head: &str) -> Result<(Repo, String), Trouble> {
+        let (repo, default) = self.update(id)?;
+        if issue.offered && repo.find(&format!("{head}^{{commit}}"))?.is_none() {
+            repo.fetch_pull(&self.source.remote(id.repo())?, id.number())?;
+        }
         Ok((repo, default))
     }
 
@@ -1146,9 +1152,8 @@ fn task(issue: &Issue) -> String {
     if !issue.given_up.is_empty() {
         let _ = write!(
             task,
-            "\n# What was wrong with an earlier version\n\nReviews turned that version down again and again, so it was \
-             given up, and the change began anew from the code without it. Its faults may not come back. The way to that is \
-             a simpler design in which they can't happen, not a patch for each.\n\n{}\n",
+            "\n# What was wrong with an earlier version\n\nReviews turned that version down. Its faults may not come \
+             back. The way to that is a simpler design in which they can't happen, not a patch for each.\n\n{}\n",
             issue.given_up.join("\n")
         );
     }
