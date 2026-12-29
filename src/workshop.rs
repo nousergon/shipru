@@ -246,6 +246,8 @@ impl<S: Source> Workshop for Shop<S> {
         let further = |_: &str, answers: &[String]| {
             let rules = rules?;
             let (_, change) = take().ok()?;
+            // Nobody has looked for a key in it yet, so no later draft may build on it.
+            repo.forget(&id.key(), &base).ok()?;
             (change.files > 0).then(|| further(rules, answers)).flatten()
         };
         let (work, answer) = self.ask(id, writer, &room, prompt, (Role::Writer, &further), budget);
@@ -253,15 +255,16 @@ impl<S: Source> Workshop for Shop<S> {
         let result = answer.and_then(|(text, answers)| {
             // While it answered, it mended what it found.
             let (head, change) = take()?;
-            let answered = |change| match rules.map(|rules| spec::unanswered(rules, &answers.join("\n"))) {
-                Some(left) if !left.is_empty() => Err(Failure {
-                    fault: Fault::Draft(Draft::CheckFailed),
-                    detail: format!("{UNANSWERED}: {}", left.join(", ")),
-                }),
-                _ => Ok(Change {
-                    answers: Self::answers(&answers, &secrets),
-                    ..change
-                }),
+            let answered = |change| {
+                // Only what the reviewer gets to read counts.
+                let answers = Self::answers(&answers, &secrets);
+                match rules.map(|rules| spec::unanswered(rules, &answers)) {
+                    Some(left) if !left.is_empty() => Err(Failure {
+                        fault: Fault::Draft(Draft::CheckFailed),
+                        detail: format!("{UNANSWERED}: {}", left.join(", ")),
+                    }),
+                    _ => Ok(Change { answers, ..change }),
+                }
             };
             let says_done = text.lines().rev().find(|line| !line.trim().is_empty());
             // The last draft may have lacked only an answer to a rule, the reason why a listed file stays as it is, or the
@@ -1228,7 +1231,8 @@ fn further(rules: &str, answers: &[String]) -> Option<String> {
     ))
 }
 
-const UNANSWERED: &str = "The last draft came without its writer's answer to these of the rules for every change";
+const UNANSWERED: &str = "The reviewer would get no answer to these of the rules for every change, because the last writer gave none, \
+                          repeated a key or setting in it, or wrote too much";
 
 const LEFT_ALONE: &str = "The issue lists these files, and the last draft left them as they are without a reason";
 
