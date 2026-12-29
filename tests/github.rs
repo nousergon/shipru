@@ -883,6 +883,12 @@ fn a_review_by_the_family_that_wrote_it_or_for_a_stranger() {
                     let may = if what.contains("/owner/") { "write" } else { "read" };
                     return (200, json!({ "permission": may }));
                 }
+                assert!(
+                    body["query"]
+                        .as_str()
+                        .unwrap()
+                        .contains("files(first: 100) { nodes { path } }")
+                );
                 let pull = json!({
                     "number": 9, "title": "Mend it", "body": "As asked", "headRefName": branch, "headRefOid": "c1",
                     "baseRefName": base, "isDraft": branch == "draft", "isCrossRepository": branch == "fork", "labels": { "nodes": [{ "name": "review" }] },
@@ -893,6 +899,7 @@ fn a_review_by_the_family_that_wrote_it_or_for_a_stranger() {
                     }] },
                     "userContentEdits": edits,
                     "commits": { "nodes": [{ "commit": { "message": message } }] },
+                    "files": { "nodes": [{ "path": "src/lib.rs" }, { "path": "tests/a file.rs" }] },
                     "closingIssuesReferences": { "nodes": [{
                         "url": "https://github.com/o/r/issues/7", "title": "It is broken", "body": "Badly", "userContentEdits": closed,
                         "timelineItems": { "nodes": [] },
@@ -910,6 +917,7 @@ fn a_review_by_the_family_that_wrote_it_or_for_a_stranger() {
     };
     let both = from("codex/9", "Mend\n\nco-authored-by: claude <a@b>", "main", "owner").unwrap();
     assert_eq!(both.families, ["anthropic", "openai"]);
+    assert_eq!(both.files, ["src/lib.rs", "tests/a file.rs"]);
     assert!(both.issue.body.contains("Badly"), "{}", both.issue.body);
     assert_eq!(both.issue.problem, None);
     let stranger = from("fix", "Mend", "main", "passer-by").unwrap();
@@ -935,6 +943,25 @@ fn a_review_by_the_family_that_wrote_it_or_for_a_stranger() {
             "{branch}"
         );
     }
+}
+
+#[test]
+fn a_merged_offer_is_mistaken_for_an_unmerged_one_after_it_leaves_the_list() {
+    let setup = Setup::new(
+        SignIn::Token("t".into()),
+        Box::new(|what, _| match what {
+            "GET /repos/o/r/pulls/9" => (200, json!({ "state": "closed", "merged": true })),
+            "GET /repos/o/r/pulls/10" => (200, json!({ "state": "closed", "merged": false })),
+            "GET /repos/o/r/pulls/11" => (200, json!({ "state": "closed" })),
+            _ => (404, json!({ "message": "Not Found" })),
+        }),
+    );
+    let github = &setup.github;
+    assert!(github.offer_merged(&"o/r#9".parse().unwrap()).unwrap());
+    assert!(!github.offer_merged(&"o/r#10".parse().unwrap()).unwrap());
+    assert!(github.offer_merged(&"o/r#11".parse().unwrap()).is_err());
+    let missing = github.offer_merged(&"o/r#12".parse().unwrap()).unwrap_err();
+    assert_eq!(missing.detail, "GitHub could not read the merge state of a rival offer");
 }
 
 /// What a browser gets for a path on the page that makes the app.

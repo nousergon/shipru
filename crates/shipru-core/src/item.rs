@@ -607,6 +607,7 @@ mod tests {
             base_change: None,
             off_default: false,
             closes: vec![],
+            files: vec![],
         };
         let answered = Event::Answered {
             head: "a".into(),
