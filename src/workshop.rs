@@ -1190,6 +1190,11 @@ fn once_more(text: &str, answers: &[String]) -> Option<String> {
 /// Asks a writer that is done with its change for its answer to every rule that it has not answered yet.
 fn further(rules: &str, answers: &[String]) -> Option<String> {
     let left = spec::unanswered(rules, &answers.join("\n"));
+    info!(
+        asked = answers.len(),
+        unanswered = left.join(", "),
+        "a writer's answers to the rules"
+    );
     if left.is_empty() || answers.len() == ASKED {
         return None;
     }
