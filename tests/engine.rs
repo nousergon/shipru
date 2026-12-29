@@ -243,7 +243,9 @@ impl Hub for &World {
             if s.mute {
                 Err(REFUSED)
             } else {
-                Ok(s.verdicts.get(head).is_some_and(|known| text.is_none_or(|text| known == text)))
+                Ok(s.verdicts
+                    .get(head)
+                    .is_some_and(|known| text.is_none_or(|text| known == text)))
             }
         })
     }
