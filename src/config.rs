@@ -212,7 +212,7 @@ struct AgentSettings {
     #[serde(default)]
     env: Vec<String>,
     /// More variables, with their values. `{router}` in one stands for the scheme, host and port of `[router]`, and
-    /// `{router_key}` for its key.
+    /// `{router_key}` for its key. They don't replace the agent's own sign-in.
     #[serde(default)]
     set: BTreeMap<String, String>,
     /// More hosts it may reach, such as `example.com` or `example.com:8443`. `router` is the one in `[router]`.
@@ -701,13 +701,16 @@ impl Config {
 
     /// The value of a variable in an agent's `set`, with what stands in braces filled in.
     fn filled(&self, name: &str, value: &str, variable: &impl Fn(&str) -> Option<String>) -> Result<String, Error> {
-        let mut braced = value
+        let word = |text: &&str| !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        let words = value
             .split('{')
             .skip(1)
-            .filter_map(|text| Some(text.split_once('}')?.0));
-        let word = |text: &str| !text.is_empty() && text.chars().all(|c| c.is_ascii_lowercase() || c == '_');
-        if let Some(unknown) = braced.find(|text| word(text) && *text != "router" && *text != "router_key") {
-            return Err(wrong(format!("{name} sets {{{unknown}}}, which Shipru doesn't know")));
+            .filter_map(|text| Some(text.split_once('}')?.0))
+            .filter(word);
+        for word in words.map(|word| format!("{{{word}}}")) {
+            if word != ROUTER && word != ROUTER_KEY {
+                return Err(wrong(format!("{name} sets {word}, which Shipru doesn't know")));
+            }
         }
         let mut value = value.to_owned();
         if value.contains(ROUTER) {
@@ -716,7 +719,8 @@ impl Config {
         if value.contains(ROUTER_KEY) {
             let key = self.router.as_ref().and_then(|router| router.key_env.as_deref());
             let key = key.ok_or_else(|| wrong(format!("{name} sets {ROUTER_KEY}, but [router] has no key_env")))?;
-            let key = variable(key).ok_or_else(|| wrong(format!("{name} needs the variable {key}")))?;
+            let given = variable(key).filter(|key| !key.is_empty());
+            let key = given.ok_or_else(|| wrong(format!("{name} needs the variable {key}")))?;
             value = value.replace(ROUTER_KEY, &key);
         }
         Ok(value)
@@ -742,7 +746,7 @@ impl Config {
         };
         let mut variables = agent.env.clone();
         if agent.set.values().any(|value| value.contains(ROUTER_KEY)) {
-            // On its own too, so it is taken out of what the agent says.
+            // On its own too, so it is taken out of what the agent says, as every other value of its variables.
             variables.extend(self.router.iter().filter_map(|router| router.key_env.clone()));
         }
         // What to install when a program is missing.

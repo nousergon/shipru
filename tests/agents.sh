@@ -25,7 +25,6 @@ model=$!
 read -r port < "$work/port"
 
 failed=0
-config=
 # An agent, what must be in the log, and what else its settings say.
 try() {
     cat > "$work/$1.toml" << END
@@ -47,7 +46,7 @@ END
 }
 # With the settings in a file of that name.
 attempt() {
-    HOME=$work/home CODEX_CONFIG=$config ANTHROPIC_API_KEY=made-up ROUTER_KEY=made-up PATH=$work/node_modules/.bin:$PATH \
+    HOME=$work/home ANTHROPIC_API_KEY=made-up ROUTER_KEY=made-up PATH=$work/node_modules/.bin:$PATH \
         "$shipru" --config "$work/$1.toml" try "$work/issue.md" --code "$3" > "$work/said" 2>&1 || true
     if grep -q "$2" "$work/said"; then
         echo "$1: works"
@@ -59,9 +58,12 @@ attempt() {
 }
 try claude '"fault":"Ours(Credential)"' ''
 try codex '"fault":"Ours(Credential)"' ''
-config="{\"model_provider\":\"it\",\"model_providers\":{\"it\":{\"name\":\"it\",\"base_url\":\"http://127.0.0.1:$port/v1\",\"wire_api\":\"responses\"}}}"
-try codex '^The change is on the branch' "env = ['CODEX_CONFIG']
-hosts = ['127.0.0.1:$port']"
+uses="hosts = ['router']
+set = { CODEX_CONFIG = '{\"model_provider\":\"it\",\"model_providers\":{\"it\":{\"name\":\"it\",\"base_url\":\"{router}/v1\",\"wire_api\":\"responses\"}}}' }"
+router="[router]
+url = 'http://127.0.0.1:$port/v1'"
+try codex '^The change is on the branch' "$uses
+$router"
 try pi '^The change is on the branch' "model = 'stand-in'
 [router]
 url = 'http://127.0.0.1:$port/v1'
@@ -83,7 +85,9 @@ git add .
 git -c user.name=test -c user.email=test@example.com commit -qm start
 HOME=$work/home PATH=$work/node_modules/.bin:$PATH "$shipru" --config "$work/new.toml" init > /dev/null
 # Only the stand-in answers here, and it speaks as Codex.
+echo "$uses" > "$work/uses"
 sed "/^\[agents.claude\]/,/^family/d; s/, \"claude\"//; s/^review = .*/&\nreview_by = \"any\"/
-    s/^\[agents.codex\]/&\nenv = ['CODEX_CONFIG']\nhosts = ['127.0.0.1:$port']/" "$work/new.toml" > "$work/first minutes.toml"
+    /^\[agents.codex\]/r $work/uses" "$work/new.toml" > "$work/first minutes.toml"
+echo "$router" >> "$work/first minutes.toml"
 attempt "first minutes" '^The change is on the branch' "$work/new"
 exit $failed

@@ -24,6 +24,7 @@ fn shop_of(config: &Config, has: impl Fn(&str) -> bool) -> Result<Shop<()>, Erro
     }
     let variable = |name: &str| match name {
         "PATH" => Some(bin.path().display().to_string()),
+        "EMPTY" => Some(String::new()),
         _ if !has(name) => None,
         _ => Some(format!("the {name}")),
     };
@@ -144,8 +145,12 @@ fn an_agent_sent_to_another_address_than_the_router_or_with_its_key_left_in_what
     assert_eq!(env(&moved)[3], is("URL", "https://example.com:443/anthropic"));
     let said = refusal(&text.replace("key_env = \"ROUTER_KEY\"", ""));
     assert!(said.contains("[router] has no key_env"), "{said}");
-    let said = refusal(&text.replace("{router}/anthropic", "{ruoter}/anthropic"));
-    assert!(said.contains("{ruoter}"), "{said}");
+    for word in ["{ruoter}", "{Router}", "{router_key2}"] {
+        let said = refusal(&text.replace("{router}/anthropic", word));
+        assert!(said.contains(word), "{said}");
+    }
+    let said = refusal(&text.replace("key_env = \"ROUTER_KEY\"", "key_env = \"EMPTY\""));
+    assert!(said.contains("needs the variable EMPTY"), "{said}");
 }
 
 #[test]
