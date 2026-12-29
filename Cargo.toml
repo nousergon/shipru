@@ -46,6 +46,7 @@ toml = "1.2.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json"] }
 ureq = { version = "3", default-features = false, features = ["rustls", "json", "platform-verifier", "gzip"] }
+url = "2"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
