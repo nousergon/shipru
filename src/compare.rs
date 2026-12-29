@@ -261,7 +261,12 @@ pub fn run<O: Source>(
             };
             if fault == Some(Fault::Ours(Ours::ContentRefused)) {
                 // Another sitting on this task would most likely end the same way, but the next task can go on.
-                warn!(issue = task.issue, agent = name, why = Ours::ContentRefused.words(), "not graded");
+                warn!(
+                    issue = task.issue,
+                    agent = name,
+                    why = Ours::ContentRefused.words(),
+                    "not graded"
+                );
                 refused.insert(name);
             } else if solved.is_none() {
                 // Another try now would most likely end the same way.

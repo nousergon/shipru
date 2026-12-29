@@ -244,22 +244,17 @@ async fn talk(sandbox: &Sandbox<'_>, ask: &Ask<'_>, heard: &Arc<Mutex<Heard>>) -
     };
     let ended = ended.map_err(|error| {
         let names = error.data.as_ref().map(named).unwrap_or_default();
-        let bad_request = has_status(&error.message, &names, "400");
         let what = match error.code {
             ErrorCode::AUTH_REQUIRED => Ours::Credential,
             // A plan whose hours or week are used up starts again by itself.
             _ if i32::from(error.code) == QUOTA_EXCEEDED => Ours::Spent,
             _ if unpaid(&error.message, &names) => Ours::Unpaid,
-            _ if bad_request => Ours::ContentRefused,
+            _ if has_status(&error.message, &names, "400") => Ours::ContentRefused,
             _ => Ours::AgentStopped,
         };
-        // Even a short name in the data may repeat part of a refused job.
-        warn!(
-            agent = lock(heard).program,
-            code = i32::from(error.code),
-            named = (!bad_request).then(|| names.join(" ")),
-            "the agent failed"
-        );
+        // Even a short name in the data may repeat part of the job. Keep it only in the ledger detail.
+        let program = lock(heard).program.clone();
+        warn!(agent = program, code = i32::from(error.code), fault = ?what, "the agent failed");
         let complaints = String::from_utf8_lossy(&complaints);
         Failure {
             fault: Fault::Ours(what),

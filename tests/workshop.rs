@@ -1261,7 +1261,10 @@ fn a_refused_comparison_task_keeps_the_model_from_the_next_task() {
     assert_eq!(book.records.len(), 3, "one refusal and two graded sittings");
     let refusal = serde_json::to_value(&book.records[0]).unwrap();
     assert!(refusal["solved"].is_null());
-    assert_eq!(refusal["fault"], serde_json::to_value(Fault::Ours(Ours::ContentRefused)).unwrap());
+    assert_eq!(
+        refusal["fault"],
+        serde_json::to_value(Fault::Ours(Ours::ContentRefused)).unwrap()
+    );
     let comparison = Comparison::of(&book.records, &BTreeMap::from([("fake".into(), model)]));
     assert_eq!(comparison.tasks, 1);
     assert_eq!((comparison.models[0].solved, comparison.models[0].tried), (2, 2));

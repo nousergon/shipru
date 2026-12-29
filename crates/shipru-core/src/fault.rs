@@ -125,6 +125,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_old_agent_stopped_entry_is_read_as_a_refusal() {
+        let old = r#"{"kind":"failed","fault":{"whose":"ours","what":"agent_stopped"},"detail":"400","agent":"one"}"#;
+        assert!(matches!(
+            serde_json::from_str::<crate::Event>(old).unwrap(),
+            crate::Event::Failed {
+                fault: Fault::Ours(Ours::AgentStopped),
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn an_issue_that_never_says_when_it_is_done() {
         let missing = Some(Issue::NoAcceptance);
         assert_eq!(Issue::missing_from("Please fix it"), missing);

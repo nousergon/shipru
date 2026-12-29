@@ -1352,6 +1352,10 @@ fn a_refused_review_is_repeated_forever_or_its_reason_is_not_safe_to_tell() {
     assert!(state.comments[0].contains(Ours::ContentRefused.words()));
     assert!(!state.comments[0].contains("private refusal text"));
     let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+    assert_eq!(
+        reader.last_failure(&id()).unwrap().as_deref(),
+        Some(Ours::ContentRefused.words())
+    );
     assert!(reader.entries().unwrap().iter().any(|entry| matches!(
         &entry.event,
         Event::Failed { fault: Fault::Ours(Ours::ContentRefused), detail, .. } if detail == "private refusal text"
