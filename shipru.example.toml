@@ -80,7 +80,7 @@ tools = ["/home/me/.cargo", "/home/me/.rustup"]
 
 # What follows, up to [limits], can also stand in a file of its own. Name it at the top, as models_file = "models.toml".
 
-# For agents with a `model`: any address that speaks the OpenAI-compatible interface. The other agents may reach it too.
+# Only for agents with a `model`. Any address that speaks the OpenAI-compatible interface.
 [router]
 url = "http://localhost:4000/v1"
 key_env = "ROUTER_KEY"
@@ -88,6 +88,9 @@ key_env = "ROUTER_KEY"
 # Uses your own Codex sign-in.
 [agents.codex]
 family = "openai"
+# If it uses the router too, by settings of its own, it has to be allowed to reach it. Another host needs its port, such as
+# "example.com:443".
+# hosts = ["router"]
 
 # While this program fails, the agent begins nothing new. For a plan with a limit of its own, it can look at how much of
 # that is used.

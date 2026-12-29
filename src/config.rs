@@ -210,7 +210,7 @@ struct AgentSettings {
     /// Variables it needs, by name. Their values come from Shipru's own environment.
     #[serde(default)]
     env: Vec<String>,
-    /// More hosts it may reach than its own and the router, such as `example.com:443`.
+    /// More hosts it may reach, such as `example.com:443`. `router` is the one in `[router]`.
     #[serde(default)]
     hosts: Vec<String>,
 }
@@ -676,6 +676,12 @@ impl Config {
         agent.ok_or_else(|| wrong(format!("roles names {name}, but there is no [agents.{name}]")))
     }
 
+    fn router_host(&self) -> Result<Host, Error> {
+        let router = self.router.as_ref().ok_or_else(|| wrong("there is no [router]"))?;
+        // The address may hold a secret.
+        address(&router.url).map_err(|_| wrong("the url of [router] is not an address"))
+    }
+
     fn program(&self, name: &str, variable: &impl Fn(&str) -> Option<String>) -> Result<Program, Error> {
         let agent = self.agent(name)?;
         let runs = agent.runs(name);
@@ -739,6 +745,7 @@ impl Config {
                 program.command = vec!["pi-acp".into()];
                 from = Some("pi-acp @earendil-works/pi-coding-agent");
                 also = Some("pi".to_owned());
+                program.hosts = vec![self.router_host()?];
                 program.knows_cost = agent.price.is_some();
                 program.files = pi::files(&router.url, router.key_env.as_deref(), model, agent.price)
                     .map(|(path, text)| (path.into(), text))
@@ -774,11 +781,11 @@ impl Config {
             })?;
             program.places.extend(places);
         }
-        if let Some(router) = &self.router {
-            program.hosts.push(address(&router.url)?);
-        }
         for host in &agent.hosts {
-            program.hosts.push(address(&format!("tcp://{host}"))?);
+            program.hosts.push(match host.as_str() {
+                "router" => self.router_host()?,
+                _ => address(&format!("tcp://{host}"))?,
+            });
         }
         for wanted in variables {
             let value = variable(&wanted).ok_or_else(|| wrong(format!("{name} needs the variable {wanted}")))?;
