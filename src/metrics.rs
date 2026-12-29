@@ -77,11 +77,15 @@ struct Version {
     removed: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Failed {
+    /// Milliseconds since 1970, UTC.
+    pub at: u64,
     pub stage: &'static str,
     #[serde(flatten)]
     pub fault: Fault,
+    /// Whose session it was, if it failed in one.
+    pub agent: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -342,11 +346,13 @@ impl Round {
                 });
             }
             Event::Worked(work) => self.sessions.push(work.clone()),
-            Event::Failed { fault, .. } => {
+            Event::Failed { fault, agent, .. } => {
                 self.faults.add(*fault);
                 self.failures.push(Failed {
+                    at: entry.at,
                     stage: before,
                     fault: *fault,
+                    agent: agent.clone(),
                 });
             }
             Event::Stopped { why } => self.why = Some(*why),
@@ -847,7 +853,7 @@ mod tests {
         let failed = |fault| Event::Failed {
             fault,
             detail: String::new(),
-            agent: None,
+            agent: Some("a".into()),
         };
         let merged = |head: &str, by| Event::Merged {
             head: head.into(),
@@ -930,10 +936,10 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&rounds[0].failures).unwrap(),
             serde_json::json!([
-                { "stage": "checking", "whose": "draft", "what": "check_failed" },
-                { "stage": "drafting", "whose": "ours", "what": "agent_stopped" },
+                { "at": 4000, "stage": "checking", "whose": "draft", "what": "check_failed", "agent": "a" },
+                { "at": 6000, "stage": "drafting", "whose": "ours", "what": "agent_stopped", "agent": "a" },
             ]),
-            "a failure is counted against the step after it"
+            "a failure is counted against another step, time or agent"
         );
         assert_eq!(rounds[0].seconds.values().sum::<u64>(), 16);
         assert_eq!(rounds[2].seconds["ready"], 9, "the wait until now is missing");
