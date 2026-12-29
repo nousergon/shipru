@@ -376,8 +376,11 @@ impl Item {
                 told: Some(*pull),
                 ..item.clone()
             }),
-            (Stage::Landing, Event::Answered { head }) if same_head(head) && item.offered.is_some() => {
-                Ok(to(Stage::Reviewed))
+            (Stage::Landing, Event::Answered { head, label }) if same_head(head) && item.offered.is_some() => {
+                Ok(Self {
+                    label: label.clone().unwrap_or_else(|| item.label.clone()),
+                    ..to(Stage::Reviewed)
+                })
             }
             (stage, Event::Failed { fault, detail, agent }) if stage.unfinished() => Ok(match fault {
                 Fault::Ours(Ours::NoVerdict) => {
@@ -553,7 +556,10 @@ mod tests {
             head: head.into(),
             families: vec![],
         };
-        let answered = Event::Answered { head: "a".into() };
+        let answered = Event::Answered {
+            head: "a".into(),
+            label: None,
+        };
         let turned_down = || failed(Fault::Draft(Draft::ReviewFindings));
         let events = [
             offered("a"),

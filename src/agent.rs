@@ -338,23 +338,26 @@ impl Usage {
 }
 
 /// Whether the model wants money before it goes on. The protocol has no code for that, so only the words of the provider
-/// or the name that the agent gave it say so.
+/// or the name that the agent gave it say so. Only their letters count: one writes `usageLimitExceeded`, another
+/// `usage_limit_exceeded` or "usage limit exceeded".
 fn unpaid(error: &Error) -> bool {
-    const SIGNS: [&str; 8] = [
-        "insufficient balance",
-        "insufficient credit",
-        "insufficient_quota",
-        "credit balance",
-        "payment required",
-        "usage limit",
-        "usagelimitexceeded",
-        "spendlimitexceeded",
+    const SIGNS: [&str; 9] = [
+        "insufficientbalance",
+        "insufficientcredit",
+        "insufficientquota",
+        "creditbalance",
+        "availablecredits",
+        "outofcredit",
+        "paymentrequired",
+        "usagelimit",
+        "spendlimit",
     ];
     let names = error.data.as_ref().map(named).unwrap_or_default();
     let said = format!("{} {}", error.message, names.join(" ")).to_lowercase();
+    let letters: String = said.chars().filter(char::is_ascii_alphabetic).collect();
     said.split(|c: char| !c.is_ascii_alphanumeric())
         .any(|word| word == "402")
-        || SIGNS.iter().any(|sign| said.contains(sign))
+        || SIGNS.iter().any(|sign| letters.contains(sign))
 }
 
 /// The names and numbers in what came with an error, such as `usageLimitExceeded` or an HTTP status.
@@ -389,9 +392,23 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    use agent_client_protocol::Error;
     use serde_json::json;
 
-    use super::named;
+    use super::{named, unpaid};
+
+    #[test]
+    fn a_used_up_credit_is_taken_for_an_agent_that_broke() {
+        for (said, empty) in [
+            ("429 credit_balance_exhausted", true),
+            ("spend_limit_exceeded", true),
+            ("spendLimitExceeded", true),
+            ("You have used all available credits.", true),
+            ("429 rate_limit_exceeded: try again in 20 s", false),
+        ] {
+            assert_eq!(unpaid(&Error::new(-32603, said)), empty, "{said}");
+        }
+    }
 
     #[test]
     fn a_log_that_hides_why_an_agent_failed_or_shows_a_key() {

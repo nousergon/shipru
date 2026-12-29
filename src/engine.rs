@@ -658,7 +658,11 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 self.hub.comment(id, &mark, &comment).map(|()| true)
             })?;
         }
-        self.record(id, &Event::Answered { head: head.to_owned() })?;
+        let answered = Event::Answered {
+            head: head.to_owned(),
+            label: offer.issue.label,
+        };
+        self.record(id, &answered)?;
         Ok(Next::Finished)
     }
 

@@ -617,6 +617,10 @@ fn a_pull_request_of_others_is_judged_by_its_own_kind_or_twice_or_changed() {
     for (head, comments) in [("p3", 2), ("p3b", 3)] {
         fixed.head = head.into();
         setup.world.state().offer = Some(fixed.clone());
+        // Its author puts the label on again while the review runs, which asks for no second one.
+        fixed.issue.label = Some(format!("{head} again"));
+        setup.world.state().pushed = (head == "p3b").then(|| fixed.clone());
+        setup.drive();
         setup.drive();
         assert_eq!(
             setup.world.state().comments.len(),
