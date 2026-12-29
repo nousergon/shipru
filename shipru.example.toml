@@ -88,8 +88,8 @@ key_env = "ROUTER_KEY"
 # Uses your own Codex sign-in.
 [agents.codex]
 family = "openai"
-# If it uses the router too, by settings of its own, it has to be allowed to reach it. Another host needs its port, such as
-# "example.com:443".
+# If it uses the router too, by settings of its own, it has to be allowed to reach it. Another host can
+# stand here too, such as "example.com" or "example.com:8443".
 # hosts = ["router"]
 
 # While this program fails, the agent begins nothing new. For a plan with a limit of its own, it can look at how much of

@@ -117,9 +117,28 @@ fn an_agent_that_uses_the_router_too_can_not_reach_it_or_every_agent_can() {
         "example.com?key=secret",
         "://me:secret@example.com:443",
         "x://me:secret@example.com",
+        "https://me:secret@example.com:99999",
     ] {
         let said = refusal(&router(wrong));
-        assert!(!said.contains("secret"), "{said}");
+        assert!(said.contains("url of [router]") && !said.contains("secret"), "{said}");
+    }
+}
+
+#[test]
+fn a_host_in_a_list_that_opens_another_one() {
+    for wrong in [
+        "secret.example@other.example:443",
+        "secret:99999",
+        "secret:",
+        ":443",
+        "https://secret",
+    ] {
+        let of_an_agent = WHOLE.replace("[agents.codex]", &format!("[agents.codex]\nhosts = [{wrong:?}]"));
+        let of_an_install = WHOLE.replace("registry.npmjs.org", wrong);
+        for text in [of_an_agent, of_an_install] {
+            let said = refusal(&text);
+            assert!(said.contains("a list of hosts") && !said.contains("secret"), "{said}");
+        }
     }
 }
 

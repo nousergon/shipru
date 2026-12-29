@@ -13,7 +13,7 @@ use std::{
 use serde::Deserialize;
 use shipru_core::ItemId;
 use thiserror::Error;
-use ureq::http::Uri;
+use url::Url;
 
 use crate::{
     alert::Alerts,
@@ -211,7 +211,7 @@ struct AgentSettings {
     /// Variables it needs, by name. Their values come from Shipru's own environment.
     #[serde(default)]
     env: Vec<String>,
-    /// More hosts it may reach, such as `example.com:443`. `router` is the one in `[router]`.
+    /// More hosts it may reach, such as `example.com` or `example.com:8443`. `router` is the one in `[router]`.
     #[serde(default)]
     hosts: Vec<String>,
 }
@@ -613,7 +613,7 @@ impl Config {
                 .chain(repo.hold_command.first().map(String::as_str));
             let programs = words.filter(|word| !word.contains('/'));
             let install = repo.install.as_ref().map(|install| -> Result<_, Error> {
-                let hosts = install.hosts.iter().map(|host| address(&format!("https://{host}")));
+                let hosts = install.hosts.iter().map(|name| host(name));
                 Ok(Install {
                     command: install.command.clone(),
                     lists: install.lists.clone(),
@@ -679,7 +679,13 @@ impl Config {
 
     fn router_host(&self) -> Result<Host, Error> {
         let router = self.router.as_ref().ok_or_else(|| wrong("there is no [router]"))?;
-        address(&router.url)
+        // Told without the address, because it may hold a secret.
+        let unread = || wrong("the url of [router] can't be read");
+        let url = Url::parse(&router.url).map_err(|_| unread())?;
+        Ok(Host {
+            name: url.host_str().ok_or_else(unread)?.to_lowercase(),
+            port: url.port_or_known_default().ok_or_else(unread)?,
+        })
     }
 
     fn program(&self, name: &str, variable: &impl Fn(&str) -> Option<String>) -> Result<Program, Error> {
@@ -781,10 +787,10 @@ impl Config {
             })?;
             program.places.extend(places);
         }
-        for host in &agent.hosts {
-            program.hosts.push(match host.as_str() {
+        for name in &agent.hosts {
+            program.hosts.push(match name.as_str() {
                 "router" => self.router_host()?,
-                _ => address(&format!("tcp://{host}"))?,
+                _ => host(name)?,
             });
         }
         for wanted in variables {
@@ -796,24 +802,20 @@ impl Config {
 }
 
 fn hosts(names: &[&str]) -> Result<Vec<Host>, Error> {
-    names.iter().map(|name| address(&format!("tcp://{name}"))).collect()
+    names.iter().map(|name| host(name)).collect()
 }
 
-/// The host and port of an address. A mistake is told without the rest of it, which may hold a secret.
-fn address(url: &str) -> Result<Host, Error> {
-    let unread = || wrong("an address of [router] or in a list of hosts can't be read");
-    let url: Uri = url.parse().map_err(|_| unread())?;
-    let host = url.host().filter(|host| !host.is_empty()).ok_or_else(unread)?;
-    let port = url.port_u16().or(match url.scheme_str() {
-        Some("https") => Some(443),
-        Some("http") => Some(80),
-        // How the lists of hosts come here.
-        Some("tcp") => None,
-        _ => return Err(unread()),
-    });
+/// One of a list of hosts, such as `example.com` or `example.com:8443`.
+fn host(text: &str) -> Result<Host, Error> {
+    let (name, port) = text.split_once(':').unwrap_or((text, "443"));
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-._".contains(c);
+    let port = port
+        .parse()
+        .ok()
+        .filter(|_| !name.is_empty() && name.chars().all(plain));
     Ok(Host {
-        name: host.to_lowercase(),
-        port: port.ok_or_else(|| wrong(format!("{host} needs a port, such as {host}:443")))?,
+        name: name.to_lowercase(),
+        port: port.ok_or_else(|| wrong("a list of hosts has one that isn't like example.com or example.com:8443"))?,
     })
 }
 
