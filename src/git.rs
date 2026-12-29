@@ -332,8 +332,24 @@ impl Repo {
 
     /// The size of that same change, for the record.
     pub fn change(&self, default: &str, head: String) -> Result<Change, Trouble> {
+        self.change_without(&[], default, head)
+    }
+
+    /// Its size without the files that match any of these. A file that only moved adds no line.
+    pub fn change_without(&self, places: &[String], default: &str, head: String) -> Result<Change, Trouble> {
         let range = format!("{default}...{head}");
-        let stat = self.git(["diff", "--no-ext-diff", "--no-textconv", "--numstat", &range])?;
+        let args = [
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--find-renames",
+            "--numstat",
+            &range,
+            "--",
+            ".",
+        ];
+        let without: Vec<String> = places.iter().map(|place| format!(":(exclude){place}")).collect();
+        let stat = self.git(args.into_iter().chain(without.iter().map(String::as_str)))?;
         let mut change = Change {
             head,
             files: 0,

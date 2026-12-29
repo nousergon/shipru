@@ -249,6 +249,10 @@ struct LimitSettings {
     attempts: u32,
     /// This many reviews in a row may turn one version of a change down. Then it is not mended again but begun anew.
     review_rounds: u32,
+    /// A change that adds more lines gets no review, unless its issue or pull request says why it has to.
+    review_lines: Option<u32>,
+    /// Files that don't count there, because nobody writes them by hand.
+    uncounted: Vec<String>,
     write_minutes: u64,
     review_minutes: u64,
     check_minutes: u64,
@@ -263,6 +267,10 @@ impl Default for LimitSettings {
             one_check: false,
             attempts: 3,
             review_rounds: 2,
+            review_lines: None,
+            uncounted: ["*.lock", "*package-lock.json", "*pnpm-lock.yaml", "*go.sum"]
+                .map(String::from)
+                .into(),
             write_minutes: 60,
             review_minutes: 30,
             check_minutes: 30,
@@ -671,6 +679,8 @@ impl Config {
                 check: minutes(self.limits.check_minutes),
                 free: u64::from(self.limits.free_gb) << 30,
                 kept_free: u64::from(self.limits.free_gb) << 29,
+                review_lines: self.limits.review_lines,
+                uncounted: self.limits.uncounted.clone(),
             },
             stop,
             sound: HashMap::new().into(),

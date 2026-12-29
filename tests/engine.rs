@@ -53,6 +53,7 @@ struct State {
     /// The writer says that there is nothing to change.
     already_done: bool,
     held: Vec<String>,
+    too_large: Option<(u32, u32)>,
     /// Whose lines are in the branch.
     wrote: Vec<String>,
     /// Agents whose plan is used up.
@@ -322,6 +323,9 @@ impl Workshop for &World {
     }
     fn held(&self, _: &ItemId, _: &str) -> Result<Vec<String>, Failure> {
         Ok(self.call(|s| s.held.clone()))
+    }
+    fn too_large(&self, _: &ItemId, _: &str) -> Result<Option<(u32, u32)>, Failure> {
+        Ok(self.call(|s| s.too_large))
     }
     fn writers(&self, _: &ItemId) -> Result<Vec<String>, Trouble> {
         Ok(self.call(|s| s.wrote.clone()))
@@ -1046,6 +1050,38 @@ fn fail(problem: &str) -> Result<Verdict, Failure> {
             problem: problem.into(),
         }],
     })
+}
+
+#[test]
+fn a_change_too_large_to_pass_is_reviewed_all_the_same_or_one_with_a_reason_is_not() {
+    let own = |setup: &Setup, body: &str| {
+        setup.world.state().issues.get_mut(&id()).unwrap().body = body.into();
+    };
+    let others = |setup: &Setup, body: &str| {
+        let mut offer = offer("p1", "1");
+        offer.issue.body = body.into();
+        setup.world.state().issues.clear();
+        setup.world.state().offer = Some(offer);
+    };
+    for write in [&own as &dyn Fn(&Setup, &str), &others] {
+        for (body, reviewed) in [("Size:", false), ("Size: one table, all of it generated", true)] {
+            let setup = Setup::new();
+            write(&setup, body);
+            setup.world.state().too_large = Some((301, 300));
+            setup.drive();
+            let state = setup.world.state();
+            assert_eq!(
+                state.asked.iter().any(|asked| asked.contains("reviews")),
+                reviewed,
+                "{body}"
+            );
+            let told = state
+                .comments
+                .iter()
+                .any(|text| text.contains("It adds 301 lines, and 300 are the most"));
+            assert_eq!(told, !reviewed, "{:?}", state.comments);
+        }
+    }
 }
 
 #[test]

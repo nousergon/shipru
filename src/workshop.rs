@@ -124,7 +124,7 @@ pub struct Install {
     pub hosts: Vec<Host>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Limits {
     /// How long an agent may take to answer at all.
     pub start: Duration,
@@ -135,6 +135,9 @@ pub struct Limits {
     /// works. What an agent builds may take many times the room of the code.
     pub free: u64,
     pub kept_free: u64,
+    /// The most lines that a change may add if it is to be reviewed, and the files that don't count.
+    pub review_lines: Option<u32>,
+    pub uncounted: Vec<String>,
 }
 
 /// Where the code comes from.
@@ -233,7 +236,14 @@ impl<S: Source> Workshop for Shop<S> {
             Err(trouble) => return Session::failed(trouble.into()),
         };
         let rules = self.rules.as_deref();
-        let prompt = writing(issue, findings, drafted, rules);
+        let mut prompt = writing(issue, findings, drafted, rules);
+        if let Some(most) = self.limits.review_lines.filter(|_| !spec::may_be_large(&issue.body)) {
+            let _ = writeln!(
+                prompt,
+                "\nA change that adds more than {most} lines, tests included, gets no review and is lost. Write the smallest \
+                 one that does what the issue asks."
+            );
+        }
         // A sign-in may be renewed meanwhile, and the old one may still work.
         let mut secrets = self.secrets(id, writer, &room);
         let (title, name) = (&issue.title, id.issue());
@@ -462,6 +472,15 @@ impl<S: Source> Workshop for Shop<S> {
 
     fn writers(&self, id: &ItemId) -> Result<Vec<String>, Trouble> {
         self.repo(id)?.writers(&id.key())
+    }
+
+    fn too_large(&self, id: &ItemId, head: &str) -> Result<Option<(u32, u32)>, Failure> {
+        let Some(most) = self.limits.review_lines else {
+            return Ok(None);
+        };
+        let (repo, default) = self.update(id)?;
+        let change = repo.change_without(&self.limits.uncounted, &default, head.to_owned())?;
+        Ok((change.added > most).then_some((change.added, most)))
     }
 
     fn changes_workflows(&self, id: &ItemId, head: &str) -> Result<bool, Failure> {

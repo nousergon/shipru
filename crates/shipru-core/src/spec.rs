@@ -38,6 +38,15 @@ fn listed(body: &str) -> impl Iterator<Item = (&str, &str)> {
         })
 }
 
+/// How an issue or a pull request says why its change has to be larger than others: a line with the reason after this.
+pub const SIZE: &str = "Size:";
+
+/// Whether it gives such a reason.
+pub fn may_be_large(body: &str) -> bool {
+    let reasons = body.lines().filter_map(|line| line.trim().strip_prefix(SIZE));
+    reasons.into_iter().any(|why| why.chars().any(char::is_alphanumeric))
+}
+
 /// The rules, each a list entry that begins with a bold number such as `1a`, to which an answer has no line like `1a: why`.
 /// The writer is told that form when it is asked.
 pub fn unanswered<'a>(rules: &'a str, answer: &str) -> Vec<&'a str> {

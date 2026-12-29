@@ -143,6 +143,8 @@ pub enum StopReason {
     TakenOver,
     /// The code moved on before every review ended.
     Outpaced,
+    /// It adds more lines than one review may get.
+    TooLarge,
     /// The issue itself has to change.
     Issue(Issue),
 }
