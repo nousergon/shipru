@@ -1237,15 +1237,16 @@ fn the_same_files_without_a_closing_issue_get_fresh_rounds_in_every_pull_request
         assert!(comments.next().is_none());
         assert!(comment.contains("Reviews turned down more than one version"));
         assert!(comment.contains("Adding the review label again won't help"));
-        assert!(comment.contains("smaller pull requests that change other files, or have a person merge it"));
+        assert!(comment.contains("smaller pull requests, each with an issue of its own, or have a person merge it"));
     }
 }
 
 #[test]
-fn sharing_fewer_than_half_of_its_files_stops_an_unrelated_offer() {
+fn a_part_of_a_rejected_offer_is_refused_as_another_version_of_it() {
     for (files, stage) in [
-        (&["src/a.rs", "src/c.rs"][..], Stage::Stopped),
-        (&["src/a.rs", "src/c.rs", "src/d.rs"][..], Stage::Reviewed),
+        (&["src/a.rs", "src/b.rs", "src/c.rs"][..], Stage::Stopped),
+        (&["src/a.rs", "src/c.rs"][..], Stage::Reviewed),
+        (&["src/a.rs"][..], Stage::Reviewed),
     ] {
         let setup = two_rejected_offers();
         let id = offer_files(&setup, 102, "c1", files, &["green"]);
