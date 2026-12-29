@@ -400,12 +400,10 @@ fn a_writer_or_reviewer_does_not_hear_the_rules_or_an_answer_is_missing() {
         ..issue()
     };
     setup.act(
-        r#"grep -q "Do little" "$HOME/prompt" && grep -q "nothing else reads" "$HOME/prompt" && SAY='{\"verdict\":\"pass\",\"notes\":[{\"file\":\"b.txt\",\"line\":1,\"problem\":\"typed twice\"},{\"file\":\"gone.txt\",\"line\":1,\"problem\":\"x\"}]}'"#,
+        r#"grep -q "Do little" "$HOME/prompt" && grep -q "nothing else reads" "$HOME/prompt" && SAY='{\"verdict\":\"pass\"}'"#,
     );
     let session = setup.shop.review(&setup.id, &issue, &change.head, "fake", None);
     assert_eq!(session.result.unwrap(), Verdict::Pass);
-    let notes = session.work.unwrap().notes;
-    assert_eq!((notes.len(), notes[0].at.file.as_str()), (1, "b.txt"), "a note is lost");
 
     // It runs out of time over an answer. The work was done by then.
     setup.act(r#"grep -q reviewer: "$HOME/prompt" && sleep 20; echo d > d.txt; SAY='1a: d'"#);
@@ -572,17 +570,11 @@ fn a_secret_that_json_writes_in_another_way_gets_out_with_a_review() {
     let head = setup.written().head;
     let key = "only \"for\" this test";
     setup.agent().env.push(("KEY".into(), key.into()));
-    let part = |problem: &str| serde_json::json!({"file": "kept.txt", "line": 1, "problem": problem});
-    let mut said = |answer: serde_json::Value| {
-        let text = serde_json::to_string(&answer.to_string()).unwrap();
-        setup.act(&format!("SAY='{}'", text.trim_matches('"')));
-        setup.review(&head).result.map_err(|failure| failure.fault)
-    };
-    let refusal = |problem| serde_json::json!({"verdict": "fail", "findings": [part(problem)]});
-    let pass = |note| serde_json::json!({"verdict": "pass", "notes": [part(note)]});
-    assert_eq!(said(refusal(key)), Err(Fault::Ours(Ours::NoVerdict)));
-    assert_eq!(said(pass(key)), Err(Fault::Ours(Ours::NoVerdict)));
-    assert_eq!(said(pass("typed \"twice\"")), Ok(Verdict::Pass));
+    let finding = serde_json::json!({"file": "kept.txt", "line": 1, "problem": key});
+    let answer = serde_json::json!({"verdict": "fail", "findings": [finding]}).to_string();
+    let answer = serde_json::to_string(&answer).unwrap();
+    setup.act(&format!("SAY='{}'", answer.trim_matches('"')));
+    assert_eq!(fault(setup.review(&head)).0, Fault::Ours(Ours::NoVerdict));
 }
 
 #[test]

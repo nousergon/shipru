@@ -21,7 +21,7 @@ use std::{
 };
 
 use sha2::{Digest, Sha256};
-use shipru_core::{Draft, Fault, Finding, ItemId, Note, Ours, Role, Seconds, Verdict, Work, spec};
+use shipru_core::{Draft, Fault, ItemId, Ours, Role, Seconds, Verdict, Work, spec};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -413,47 +413,41 @@ impl<S: Source> Workshop for Shop<S> {
         let (mut work, answer) = self.ask(id, reviewer, &room, prompt, (Role::Reviewer, &once_more), budget);
         secrets.extend(self.secrets(id, reviewer, &room));
         let safe = |text: &String| !secrets.iter().any(|secret| text.contains(secret));
-        // What is said of a file or line that doesn't exist is no help to anyone.
-        let real = |finding: &Finding| {
-            let lines = repo.lines(head, &finding.file)?;
-            let there = lines.is_some_and(|lines| (1..=lines.max(1)).contains(&(finding.line as usize)));
-            Ok::<_, Failure>(there && !finding.problem.trim().is_empty())
-        };
-        // What it found may be shown on GitHub, and what it noted stays in the ledger. An answer with a secret in it counts as
-        // none. The parts are looked at as well, because JSON can write a secret in another way.
-        let clean = |text: &String, verdict: &Verdict, notes: &[Note]| {
-            let parts = verdict.findings().iter().chain(notes.iter().map(|note| &note.at));
-            safe(text)
-                && parts.flat_map(|part| [&part.file, &part.problem]).all(safe)
-                && notes.iter().filter_map(|note| note.rule.as_ref()).all(safe)
-        };
         let result = answer.and_then(|(text, mut answers)| {
-            let text = answers
-                .pop()
-                .filter(|text| Verdict::find(text).is_some())
-                .unwrap_or(text);
-            let said = Verdict::find(&text).filter(|(verdict, notes)| clean(&text, verdict, notes));
-            let Some((mut verdict, mut notes)) = said else {
-                return Err(Failure {
-                    fault: Fault::Ours(Ours::NoVerdict),
-                    detail: "The review gave no verdict in the form asked for.".into(),
-                });
-            };
+            let mut verdict = Verdict::read(&answers.pop().unwrap_or(text)).map_err(|_| Failure {
+                fault: Fault::Ours(Ours::NoVerdict),
+                detail: "The review gave no verdict in the form asked for.".into(),
+            })?;
             if let Verdict::Fail { findings } = &mut verdict {
+                // What it found may be shown on GitHub. A verdict with a secret in it counts as none. In the JSON itself a
+                // secret can be written in another way, so this looks at what the JSON says.
+                if !findings
+                    .iter()
+                    .flat_map(|finding| [&finding.file, &finding.problem])
+                    .all(safe)
+                {
+                    return Err(Failure {
+                        fault: Fault::Ours(Ours::NoVerdict),
+                        detail: "The review repeats a secret, so its verdict doesn't count.".into(),
+                    });
+                }
+                // A defect in a file or line that doesn't exist is no help to anyone.
                 for finding in std::mem::take(findings) {
-                    if real(&finding)? {
+                    let lines = repo.lines(head, &finding.file)?;
+                    let there = lines.is_some_and(|lines| (1..=lines.max(1)).contains(&(finding.line as usize)));
+                    if there && !finding.problem.trim().is_empty() {
                         findings.push(finding);
                     }
                 }
             }
-            // The verdict counts without them.
-            notes.retain(|note| real(&note.at).unwrap_or(false));
-            if let Some(work) = &mut work {
-                work.findings = Some(u32::try_from(verdict.findings().len()).unwrap_or(u32::MAX));
-                work.notes = notes;
-            }
             Ok(verdict)
         });
+        if let (Some(work), Ok(verdict)) = (&mut work, &result) {
+            work.findings = Some(match verdict {
+                Verdict::Pass => 0,
+                Verdict::Fail { findings } => u32::try_from(findings.len()).unwrap_or(u32::MAX),
+            });
+        }
         Session { work, result }
     }
 
@@ -994,7 +988,6 @@ impl<S: Source> Shop<S> {
             tokens: tokens.or_else(|| program.is_pi.then(|| pi::tokens(&room.home)).flatten()),
             cost: cost.filter(|_| program.knows_cost),
             findings: None,
-            notes: vec![],
         };
         (Some(work), result.map(|()| (text, answers)))
     }
@@ -1235,18 +1228,13 @@ type Said = (String, Vec<String>);
 /// Asks a reviewer once more when nobody can read its verdict. One quotation mark too many is enough for that, and another
 /// review would cost far more.
 fn once_more(text: &str, answers: &[String]) -> Option<String> {
-    if !answers.is_empty() || Verdict::find(text).is_some() {
+    if !answers.is_empty() {
         return None;
     }
-    // The log gets only the kind of mistake, because the answer may repeat a key.
-    let read = text
-        .rfind(r#"{"verdict""#)
-        .map(|at| serde_json::from_str::<Verdict>(&text[at..]));
-    let why = read
-        .and_then(Result::err)
-        .map(|error| format!("{:?}", error.classify()));
+    let mistake = Verdict::read(text).err()?;
     warn!(
-        why,
+        // The log gets only the kind of mistake, because the answer may repeat a key.
+        why = ?mistake.classify(),
         length = text.len(),
         "a review without a verdict, so its reviewer is asked once more"
     );
@@ -1342,7 +1330,8 @@ fn reviewing(issue: &Issue, diff: &str, rules: Option<&str>, since: Option<&str>
     let rules = rules.map_or_else(String::new, |rules| {
         format!(
             "# The rules for every change\n\nThey say when a change is turned down. Where they differ from what stands above, \
-             they count. See that what the author says to them is true. That its author wrote nothing about a line is no defect.\n\n{rules}\n\n"
+             they count. Judge every numbered line by the change itself, and see that what the author says to it is \
+             true. That its author wrote nothing about a line is no defect.\n\n{rules}\n\n"
         )
     });
     let answers = match issue.answers.as_str() {

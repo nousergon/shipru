@@ -1,5 +1,4 @@
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::{Deserialize, Serialize, de::Error};
 
 /// A defect a reviewer found, exact enough to act on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -9,18 +8,7 @@ pub struct Finding {
     pub problem: String,
 }
 
-/// What a reviewer thinks worth fixing later. It turns nothing down.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Note {
-    #[serde(flatten)]
-    pub at: Finding,
-    /// The id of the rule it is about, if the project's rules have one.
-    #[serde(default)]
-    pub rule: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "verdict", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     Pass,
     Fail { findings: Vec<Finding> },
@@ -28,45 +16,26 @@ pub enum Verdict {
 
 impl Verdict {
     /// The form a reviewer is told to answer in.
-    pub const FORM: &str = r#"End your answer with exactly one line of JSON and nothing after it. If the change passes:
-{"verdict":"pass","notes":[]}
+    pub const FORM: &str = r#"End your answer with exactly one line of JSON, not in a code block, and nothing after it. If the change is good:
+{"verdict":"pass"}
 If it has a defect, name every one with its file and the line in the new code:
-{"verdict":"fail","findings":[{"file":"src/a.py","line":12,"problem":"What goes wrong, and when"}],"notes":[]}
-In "notes", put whatever is worth fixing later but doesn't turn the change down, each like a finding, with the id of the rule it is about: {"file":"src/a.py","line":12,"problem":"What, and why","rule":"3a"}."#;
+{"verdict":"fail","findings":[{"file":"src/a.py","line":12,"problem":"What goes wrong, and when"}]}"#;
 
-    /// Reads the last verdict in an answer, with the notes beside it. `None` if that one is not in the right form. An object
-    /// inside another is no verdict. A note in the wrong form is left out, because the verdict counts without it.
-    pub fn find(answer: &str) -> Option<(Self, Vec<Note>)> {
-        let (mut rest, mut last) = (answer, None);
-        while let Some(start) = rest.find('{') {
-            rest = &rest[start..];
-            let mut objects = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
-            let read = objects.next();
-            let Some(Ok(object)) = read else {
-                rest = &rest[1..];
-                // It is broken or cut off, and may be the verdict itself.
-                if rest.trim_start().is_empty() || rest.trim_start().starts_with('"') {
-                    return None;
-                }
-                continue;
-            };
-            let (text, after) = rest.split_at(objects.byte_offset());
-            if object.get("verdict").is_some() {
-                last = Some((text, object));
-            }
-            rest = after;
+    /// Reads the last line of an answer, which has to be a verdict in exactly this form. Nothing else in an answer counts,
+    /// because it may quote a verdict or break off.
+    pub fn read(answer: &str) -> serde_json::Result<Self> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Line {
+            verdict: String,
+            #[serde(default)]
+            findings: Vec<Finding>,
         }
-        let (text, object) = last?;
-        let notes = object.get("notes").and_then(Value::as_array).into_iter().flatten();
-        let notes = notes.filter_map(|note| Note::deserialize(note).ok()).collect();
-        Some((serde_json::from_str(text).ok()?, notes))
-    }
-
-    /// The defects it names.
-    pub fn findings(&self) -> &[Finding] {
-        match self {
-            Self::Pass => &[],
-            Self::Fail { findings } => findings,
+        let line: Line = serde_json::from_str(answer.trim_end().lines().last().unwrap_or_default())?;
+        match (line.verdict.as_str(), line.findings) {
+            ("pass", findings) if findings.is_empty() => Ok(Self::Pass),
+            ("fail", findings) if !findings.is_empty() => Ok(Self::Fail { findings }),
+            _ => Err(serde_json::Error::custom("neither a pass nor a fail with findings")),
         }
     }
 }
@@ -75,69 +44,51 @@ In "notes", put whatever is worth fixing later but doesn't turn the change down,
 mod tests {
     use super::*;
 
+    const FAIL: &str = r#"{"verdict":"fail","findings":[{"file":"a.rs","line":3,"problem":"drops the last {item}"}]}"#;
+
     #[test]
-    fn a_verdict_missed_because_of_the_words_around_it() {
-        let fail = r#"I read {the} code.
-```json
-{"verdict": "fail", "findings": [
-  {"file": "a.rs", "line": 3, "problem": "drops the last {item}"}
-]}
-```
-"#;
+    fn a_verdict_missed_because_of_the_words_before_it() {
         let finding = Finding {
             file: "a.rs".into(),
             line: 3,
             problem: "drops the last {item}".into(),
         };
-        assert_eq!(
-            Verdict::find(fail),
-            Some((
-                Verdict::Fail {
-                    findings: vec![finding]
-                },
-                vec![]
-            ))
-        );
-        assert_eq!(
-            Verdict::find("Fine.\n{\"verdict\":\"pass\"}"),
-            Some((Verdict::Pass, vec![]))
-        );
+        let words = r#"I read {the} code, as in `{"a": b}`. {"verdict":"pass"}"#;
+        let fail = Verdict::Fail {
+            findings: vec![finding],
+        };
+        assert_eq!(Verdict::read(&format!("{words}\n{FAIL}\n\n")).unwrap(), fail);
+        assert_eq!(Verdict::read("Fine.\n{\"verdict\":\"pass\"}").unwrap(), Verdict::Pass);
     }
 
     #[test]
-    fn a_note_lost_or_taken_for_a_defect() {
-        let answer = r#"{"verdict":"pass","notes":["unclear",{"file":"a.rs","line":3,"problem":"typed twice, as in {b}","rule":"4a"}]}"#;
-        let (verdict, notes) = Verdict::find(answer).unwrap();
-        assert_eq!(verdict, Verdict::Pass);
-        assert_eq!(notes.len(), 1);
-        assert_eq!((notes[0].at.line, notes[0].rule.as_deref()), (3, Some("4a")));
-    }
-
-    #[test]
-    fn a_refusal_overruled_by_an_object_inside_it() {
-        let whole =
-            r#"{"verdict":"fail","findings":[{"file":"a.rs","line":3,"problem":"x"}],"notes":[{"verdict":"pass"}]}"#;
-        let (verdict, notes) = Verdict::find(whole).unwrap();
-        assert_eq!((verdict.findings().len(), notes.len()), (1, 0));
-        let broken = whole.replace("\"x\"", "\"an \"x\"\"");
-        assert_eq!(Verdict::find(&broken), None);
-        let before = r#"Without this it would be {"verdict":"pass"}. But: "#;
-        for end in 1..whole.len() {
-            assert_eq!(Verdict::find(&format!("{before}{}", &whole[..end])), None, "{end}");
+    fn a_pass_quoted_before_a_refusal_that_is_broken_or_cut_off_counts() {
+        for end in 1..FAIL.len() {
+            let cut = format!("{{\"verdict\":\"pass\"}}\n{}", &FAIL[..end]);
+            assert!(Verdict::read(&cut).is_err(), "{cut}");
         }
-        let later = format!("{whole}\n{{\"verdict\":\"unsure\",\"notes\":[]}}");
-        assert_eq!(Verdict::find(&later), None, "notes of one and the verdict of another");
+        for broken in [
+            r#"{verdict:"fail","findings":[]}"#,
+            "{'verdict':'fail'}",
+            r#"{"verdict":"fail","findings":[],"notes":[{"verdict":"pass"}]}"#,
+        ] {
+            let answer = format!("{{\"verdict\":\"pass\"}}\n{broken}");
+            assert!(Verdict::read(&answer).is_err(), "{answer}");
+        }
     }
 
     #[test]
     fn a_vague_answer_taken_for_a_verdict() {
         for vague in [
+            "",
             "Looks good to me",
             r#"{"verdict":"maybe"}"#,
             r#"{"verdict":"fail"}"#,
             r#"{"verdict":"fail","findings":[{"problem":"unclear"}]}"#,
+            r#"{"verdict":"pass"} unless it runs twice"#,
+            &FAIL.replace("fail", "pass"),
         ] {
-            assert_eq!(Verdict::find(vague), None, "{vague}");
+            assert!(Verdict::read(vague).is_err(), "{vague}");
         }
     }
 }

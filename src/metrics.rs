@@ -672,7 +672,6 @@ mod tests {
             tokens: None,
             cost,
             findings: None,
-            notes: vec![],
         })
     }
 
