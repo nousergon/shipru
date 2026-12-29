@@ -479,7 +479,8 @@ impl<S: Source> Workshop for Shop<S> {
             .as_deref()
             .filter(|_| issue.offered && self.limits.rules_answered)
         {
-            let left = spec::unanswered(rules, &issue.body);
+            let own = issue.body.split(spec::CLOSES).next().unwrap_or_default();
+            let left = spec::unanswered(rules, own);
             if !left.is_empty() {
                 return Ok(Some(format!(
                     "Its text doesn't answer these of the rules for every change: {}. Go through your change by each, mend what \

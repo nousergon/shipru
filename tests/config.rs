@@ -239,6 +239,24 @@ fn a_file_of_models_that_is_ignored_or_changes_something_else() {
 }
 
 #[test]
+fn answers_are_asked_for_and_there_is_nothing_to_answer() {
+    let folder = TempDir::new().unwrap();
+    let file = folder.path().join("rules.md");
+    for (rules, good) in [
+        (None, false),
+        (Some("Do little."), false),
+        (Some("- **1a** Do little."), true),
+    ] {
+        let mut text = WHOLE.replace("# [limits]", "[limits]\nrules_answered = true");
+        if let Some(rules) = rules {
+            std::fs::write(&file, rules).unwrap();
+            text = text.replace("[roles]", &format!("[roles]\nrules_file = {file:?}"));
+        }
+        assert_eq!(shop_with(&text, |_| true).is_ok(), good, "{rules:?}");
+    }
+}
+
+#[test]
 fn an_agent_changes_the_rules_that_its_own_work_is_judged_by() {
     let folder = TempDir::new().unwrap();
     std::fs::write(folder.path().join("rules.md"), "- **1a** Do little.").unwrap();

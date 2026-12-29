@@ -11,7 +11,7 @@ use std::{
 };
 
 use serde::Deserialize;
-use shipru_core::ItemId;
+use shipru_core::{ItemId, spec};
 use thiserror::Error;
 use url::Url;
 
@@ -621,6 +621,12 @@ impl Config {
             Ok::<_, Error>((names, text))
         });
         let (rules_names, rules) = rules.transpose()?.unzip();
+        let none = |rules: &String| spec::unanswered(rules, "").is_empty();
+        if self.limits.rules_answered && rules.as_ref().is_none_or(none) {
+            return Err(wrong(
+                "rules_answered needs a rules_file with numbered rules, such as `- **1a** Do little.`",
+            ));
+        }
         let path = variable("PATH").unwrap_or_default();
         let project = |repo: &Repository| -> Result<_, Error> {
             let install_command = repo.install.iter().map(|install| install.command.as_str());

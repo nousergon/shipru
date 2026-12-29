@@ -650,6 +650,8 @@ fn a_pull_request_whose_author_never_looked_at_the_rules_is_reviewed() {
     };
     assert!(unready("1a: one file", true).unwrap().contains("every change: 1b."));
     assert_eq!(unready("- **1a:** one file\n- 1b: b.txt", true), None);
+    // Whoever wrote the issue didn't look at this change.
+    assert!(unready("1a: d\n\n## The issue it closes: A\n\n1b: d", true).is_some());
     // The writer of our own is asked in its session, and not in the issue.
     assert_eq!(unready("", false), None);
 }
