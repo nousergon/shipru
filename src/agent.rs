@@ -40,8 +40,9 @@ const FURTHER: Duration = Duration::from_secs(5 * 60);
 /// The protocol's own code for it.
 const QUOTA_EXCEEDED: i32 = -32003;
 
-/// What to ask in the same session once the work is done, by what the agent said to each question before. `None` ends it.
-pub type Further<'a> = dyn Fn(&[String]) -> Option<String> + 'a;
+/// What to ask in the same session once the work is done, by the last message of the work and what the agent said to each
+/// question since. `None` ends it.
+pub type Further<'a> = dyn Fn(&str, &[String]) -> Option<String> + 'a;
 
 /// How to start an agent and what to ask of it.
 pub struct Ask<'a> {
@@ -208,9 +209,11 @@ async fn talk(sandbox: &Sandbox<'_>, ask: &Ask<'_>, heard: &Arc<Mutex<Heard>>) -
                 };
                 let ended = turn(ask.prompt.clone()).await?;
                 while lock(heard).done {
-                    let Some(question) = (ask.further)(&lock(heard).answers) else {
-                        break;
+                    let question = {
+                        let heard = lock(heard);
+                        (ask.further)(&heard.text, &heard.answers)
                     };
+                    let Some(question) = question else { break };
                     lock(heard).answers.push(String::new());
                     if !matches!(tokio::time::timeout(FURTHER, turn(question)).await, Ok(Ok(_))) {
                         warn!(
