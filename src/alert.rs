@@ -49,7 +49,7 @@ impl Alerts {
             StopReason::VerdictRefused => "stopped_verdict_refused",
             StopReason::TakenOver => "stopped_taken_over",
             StopReason::Outpaced => "stopped_outpaced",
-            StopReason::TooLarge => "stopped_too_large",
+            StopReason::Unready => "stopped_unready",
             StopReason::Issue(_) => "stopped_issue",
         };
         if self.told(kind, QUIET) {

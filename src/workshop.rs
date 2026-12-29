@@ -474,13 +474,20 @@ impl<S: Source> Workshop for Shop<S> {
         self.repo(id)?.writers(&id.key())
     }
 
-    fn too_large(&self, id: &ItemId, head: &str) -> Result<Option<(u32, u32)>, Failure> {
-        let Some(most) = self.limits.review_lines else {
+    fn unready(&self, id: &ItemId, issue: &Issue, head: &str) -> Result<Option<String>, Failure> {
+        let Some(most) = self.limits.review_lines.filter(|_| !spec::may_be_large(&issue.body)) else {
             return Ok(None);
         };
         let (repo, default) = self.update(id)?;
         let change = repo.change_without(&self.limits.uncounted, &default, head.to_owned())?;
-        Ok((change.added > most).then_some((change.added, most)))
+        Ok((change.added > most).then(|| {
+            format!(
+                "It adds {} lines, and {most} are the most. Split it into parts that each work alone. If that can't be, say \
+                 why in a line that starts with `{}`.",
+                change.added,
+                spec::SIZE
+            )
+        }))
     }
 
     fn changes_workflows(&self, id: &ItemId, head: &str) -> Result<bool, Failure> {

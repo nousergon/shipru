@@ -16,7 +16,7 @@ use std::{
 use serde::Deserialize;
 use shipru_core::{
     Action, Cancelled, Draft, Event, Fault, Item, ItemId, LINEAR, MergedBy, Ours, Review, Stage, StopReason,
-    TurnedDown, Unreviewed, Verdict, Work, spec,
+    TurnedDown, Unreviewed, Verdict, Work,
 };
 use tracing::{error, field::debug, info, warn};
 
@@ -247,8 +247,8 @@ pub trait Workshop: Sync {
     /// Lets the next draft begin from the default branch, with nothing of the last one. `false` if that would drop what a
     /// person wrote.
     fn start_again(&self, id: &ItemId) -> Result<bool, Trouble>;
-    /// The lines that a change adds, and how many one review may get, if it adds more than that.
-    fn too_large(&self, id: &ItemId, head: &str) -> Result<Option<(u32, u32)>, Failure>;
+    /// What a change lacks to be worth a review, if anything, and what to do about it.
+    fn unready(&self, id: &ItemId, issue: &Issue, head: &str) -> Result<Option<String>, Failure>;
     /// Whether it changes workflow files. GitHub runs those with the repository's secrets as soon as they are pushed, so
     /// nothing may leave this machine before a review has passed it.
     fn changes_workflows(&self, id: &ItemId, head: &str) -> Result<bool, Failure>;
@@ -1055,13 +1055,11 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             )?;
             return Ok(Next::Again);
         }
-        if !spec::may_be_large(&issue.body) {
-            let size = self.workshop.too_large(id, head);
-            if let Some((added, most)) = size.map_err(|failure| Interrupted::Failed(failure, None))? {
-                let why = StopReason::TooLarge;
-                let text = explain(why, &format!(" It adds {added} lines, and {most} are the most."));
-                return self.say_stop(id, item, why, &format!("too-large-{}-{head}", item.label), &text);
-            }
+        let unready = self.workshop.unready(id, issue, head);
+        if let Some(lacks) = unready.map_err(|failure| Interrupted::Failed(failure, None))? {
+            let why = StopReason::Unready;
+            let mark = format!("unready-{}-{head}", item.label);
+            return self.say_stop(id, item, why, &mark, &explain(why, &format!(" {lacks}")));
         }
         let families = match &item.offered {
             Some(families) => Some(families.clone()),
@@ -1464,7 +1462,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         self.comment_once(id, mark, text)?;
         self.record(id, &Event::Stopped { why })?;
         // Its author is told on the pull request, and nobody else has to act.
-        if item.offered.is_none() || !matches!(why, StopReason::TurnedDown | StopReason::TooLarge) {
+        if item.offered.is_none() || !matches!(why, StopReason::TurnedDown | StopReason::Unready) {
             self.alerts.stopped(&id.to_string(), why);
         }
         Ok(Next::Finished)
@@ -1633,10 +1631,7 @@ fn explain(why: StopReason, last: &str) -> String {
             "the code changed again before each review of it ended",
             "Turn on GitHub's merge queue, which needs no such race",
         ),
-        StopReason::TooLarge => (
-            "the change is too large for one review",
-            "Split it into parts that each work alone. If that can't be, say why in a line that starts with `Size:`",
-        ),
+        StopReason::Unready => ("a review of this change would be wasted", "Correct that"),
         StopReason::Issue(why) => (why.words(), "Correct that"),
     };
     format!("Shipru stopped because {what}.{last}\n\n{next}, or remove the label and add it again to retry.")

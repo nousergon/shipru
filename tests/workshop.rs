@@ -622,13 +622,17 @@ fn a_writer_is_forgotten_whose_lines_the_next_draft_keeps() {
 #[test]
 fn a_change_counts_as_too_large_for_what_nobody_wrote_or_its_writer_never_hears_the_limit() {
     let act = r#"grep -q "more than 2 lines" "$HOME/prompt" && git mv kept.txt moved.txt; seq 9 > sub.lock; seq "$SEQ" > new.txt"#;
-    for (lines, size) in [(2, None), (3, Some((3, 2)))] {
+    for (lines, fits) in [(2, true), (3, false)] {
         let mut setup = Setup::new(&act.replace("$SEQ", &lines.to_string()), "Done");
         setup.shop.limits.review_lines = Some(2);
         setup.shop.limits.uncounted = vec!["*.lock".into()];
         let head = setup.written().head;
         assert!(!setup.show(&format!("{head}:moved.txt")).is_empty());
-        assert_eq!(setup.shop.too_large(&setup.id, &head).unwrap(), size);
+        let mut issue = issue();
+        let unready = setup.shop.unready(&setup.id, &issue, &head).unwrap();
+        assert_eq!(unready.is_none(), fits, "{unready:?}");
+        issue.body.push_str("\nSize: one list");
+        assert_eq!(setup.shop.unready(&setup.id, &issue, &head).unwrap(), None);
     }
 }
 
