@@ -103,15 +103,24 @@ fn a_model_that_can_reach_more_than_its_router() {
 
 #[test]
 fn an_agent_that_uses_the_router_too_can_not_reach_it_or_every_agent_can() {
-    let reaches = |text: &str| {
-        let hosts = &shop(text).unwrap().programs["codex"].hosts;
-        hosts.iter().any(|host| host.name == "localhost" && host.port == 4000)
-    };
-    assert!(!reaches(WHOLE));
+    let hosts = |text: &str| shop(text).unwrap().programs["codex"].hosts.clone();
     let named = WHOLE.replace("[agents.codex]", "[agents.codex]\nhosts = [\"router\"]");
-    assert!(reaches(&named));
-    let secret = named.replace("http://localhost:4000", "localhost?key=secret");
-    assert!(!refusal(&secret).contains("secret"), "{}", refusal(&secret));
+    let router = |url| named.replace("http://localhost:4000/v1", url);
+    assert!(!hosts(WHOLE).iter().any(|host| host.port == 4000));
+    assert!(hosts(&named).iter().any(|host| host.port == 4000));
+    let example = Host {
+        name: "example.com".into(),
+        port: 443,
+    };
+    assert!(hosts(&router("https://me:secret@Example.com?key=secret")).contains(&example));
+    for wrong in [
+        "example.com?key=secret",
+        "://me:secret@example.com:443",
+        "x://me:secret@example.com",
+    ] {
+        let said = refusal(&router(wrong));
+        assert!(!said.contains("secret"), "{said}");
+    }
 }
 
 #[test]
@@ -165,7 +174,7 @@ fn an_update_that_starts_an_empty_record_because_it_looks_in_another_folder() {
 #[test]
 fn a_file_of_models_that_is_ignored_or_changes_something_else() {
     let folder = TempDir::new().unwrap();
-    let start = WHOLE.find("# Only for agents with a `model`").unwrap();
+    let start = WHOLE.find("# For each agent with a `model`").unwrap();
     let main = folder.path().join("shipru.toml");
     let open = |rest: &str, models: &str| {
         std::fs::write(&main, format!("models_file = \"models.toml\"\n{rest}")).unwrap();

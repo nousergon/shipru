@@ -13,6 +13,7 @@ use std::{
 use serde::Deserialize;
 use shipru_core::ItemId;
 use thiserror::Error;
+use ureq::http::Uri;
 
 use crate::{
     alert::Alerts,
@@ -678,8 +679,7 @@ impl Config {
 
     fn router_host(&self) -> Result<Host, Error> {
         let router = self.router.as_ref().ok_or_else(|| wrong("there is no [router]"))?;
-        // The address may hold a secret.
-        address(&router.url).map_err(|_| wrong("the url of [router] is not an address"))
+        address(&router.url)
     }
 
     fn program(&self, name: &str, variable: &impl Fn(&str) -> Option<String>) -> Result<Program, Error> {
@@ -799,23 +799,21 @@ fn hosts(names: &[&str]) -> Result<Vec<Host>, Error> {
     names.iter().map(|name| address(&format!("tcp://{name}"))).collect()
 }
 
-/// The host and port of an address.
+/// The host and port of an address. A mistake is told without the rest of it, which may hold a secret.
 fn address(url: &str) -> Result<Host, Error> {
-    let bad = || wrong(format!("{url:?} is not an address"));
-    let (scheme, rest) = url.split_once("://").ok_or_else(bad)?;
-    let host = rest.split('/').next().unwrap_or_default();
-    let (name, port) = match host.rsplit_once(':') {
-        Some((name, port)) => (name, port.parse().map_err(|_| bad())?),
-        None if scheme == "https" => (host, 443),
-        None if scheme == "http" => (host, 80),
-        None => return Err(bad()),
-    };
-    if name.is_empty() {
-        return Err(bad());
-    }
+    let unread = || wrong("an address of [router] or in a list of hosts can't be read");
+    let url: Uri = url.parse().map_err(|_| unread())?;
+    let host = url.host().filter(|host| !host.is_empty()).ok_or_else(unread)?;
+    let port = url.port_u16().or(match url.scheme_str() {
+        Some("https") => Some(443),
+        Some("http") => Some(80),
+        // How the lists of hosts come here.
+        Some("tcp") => None,
+        _ => return Err(unread()),
+    });
     Ok(Host {
-        name: name.to_lowercase(),
-        port,
+        name: host.to_lowercase(),
+        port: port.ok_or_else(|| wrong(format!("{host} needs a port, such as {host}:443")))?,
     })
 }
 
