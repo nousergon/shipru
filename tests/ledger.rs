@@ -1,11 +1,12 @@
 use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::Duration,
 };
 
 use rusqlite::Connection;
 use shipru::ledger::{Error, Ledger, Reader};
-use shipru_core::{Action, Event, ItemId, Stage};
+use shipru_core::{Action, Draft, Event, Fault, ItemId, Ours, Stage};
 use tempfile::TempDir;
 
 fn file() -> (TempDir, PathBuf) {
@@ -80,6 +81,119 @@ fn a_dead_or_stuck_shipru_looks_healthy() {
     assert!(Reader::seen(&path).unwrap().unwrap().as_secs() > 1000);
     drop(ledger);
     assert_eq!(Reader::seen(&path).unwrap(), None);
+}
+
+/// Keep the ledger's real schema and event encoding, but choose when each failure happened.
+fn failures(path: &Path, failures: &[(u64, u64, Option<&str>, Fault)]) -> Reader {
+    let mut ledger = Ledger::open(path).unwrap();
+    for (number, _, _, _) in failures {
+        if ledger.item(&item(*number)).unwrap().is_none() {
+            ledger.record_both(&item(*number), [&admitted(), &started()]).unwrap();
+        }
+    }
+    drop(ledger);
+    let db = Connection::open(path).unwrap();
+    for (number, second, agent, fault) in failures {
+        let event = serde_json::to_string(&Event::Failed {
+            fault: *fault,
+            agent: agent.map(str::to_owned),
+            detail: String::new(),
+        })
+        .unwrap();
+        // A draft failure goes back to Ready; use a different item for each one.
+        let stage = if matches!(fault, Fault::Draft(_)) {
+            Stage::Ready
+        } else {
+            Stage::Drafting
+        };
+        db.execute(
+            "INSERT INTO entry (item, seq, at, from_stage, to_stage, event)
+             SELECT item, seq + 1, ?2, to_stage, ?3, ?4 FROM entry WHERE item = ?1 ORDER BY seq DESC LIMIT 1",
+            (
+                item(*number).to_string(),
+                i64::try_from(*second * 1000).unwrap(),
+                stage.name(),
+                event,
+            ),
+        )
+        .unwrap();
+    }
+    Reader::open(path).unwrap()
+}
+
+#[test]
+fn polling_after_the_first_failure_ages_out_misses_a_broken_agent() {
+    let (_dir, path) = file();
+    let hour = 3600;
+    let last = 4 * hour - 30;
+    let reader = failures(
+        &path,
+        &[
+            (1, 0, Some("one"), Fault::Ours(Ours::Unreachable)),
+            (2, 2 * hour - 60, Some("one"), Fault::Ours(Ours::Credential)),
+            (1, last, Some("one"), Fault::Ours(Ours::AgentStopped)),
+        ],
+    );
+    assert!(reader.failing_agents(Duration::from_secs(last - 1)).unwrap().is_empty());
+    for poll in [4 * hour, 4 * hour + 3 * 60, last + 4 * hour] {
+        assert_eq!(
+            reader.failing_agents(Duration::from_secs(poll)).unwrap(),
+            [("one".into(), 3, Ours::AgentStopped)]
+        );
+    }
+    assert!(
+        reader
+            .failing_agents(Duration::from_secs(last + 4 * hour + 1))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn too_few_failures_make_an_agent_look_broken() {
+    let fault = Fault::Ours(Ours::Credential);
+    for events in [
+        vec![(1, 0, Some("one"), fault), (1, 1, Some("one"), fault)],
+        vec![
+            (1, 0, Some("one"), fault),
+            (1, 1, Some("two"), fault),
+            (1, 2, Some("one"), fault),
+        ],
+        vec![
+            (1, 0, Some("one"), fault),
+            (1, 1, Some("one"), fault),
+            (1, 5 * 3600, Some("one"), fault),
+        ],
+    ] {
+        let (_dir, path) = file();
+        let poll = events.last().unwrap().1;
+        assert!(
+            failures(&path, &events)
+                .failing_agents(Duration::from_secs(poll))
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn failures_outside_the_three_agent_faults_make_an_agent_look_broken() {
+    for (agent, fault) in [
+        (Some("one"), Fault::Ours(Ours::Unpaid)),
+        (Some("one"), Fault::Ours(Ours::Spent)),
+        (Some("one"), Fault::Ours(Ours::OutOfTime)),
+        (Some("one"), Fault::Draft(Draft::CheckFailed)),
+        (None, Fault::Ours(Ours::Unreachable)),
+    ] {
+        let (_dir, path) = file();
+        let events = [1, 2, 3].map(|number| (number, number, agent, fault));
+        assert!(
+            failures(&path, &events)
+                .failing_agents(Duration::from_secs(3))
+                .unwrap()
+                .is_empty()
+        );
+    }
 }
 
 #[test]

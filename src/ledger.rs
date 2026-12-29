@@ -2,7 +2,7 @@
 //! own: it is always computed from the events.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{File, OpenOptions, TryLockError},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -294,6 +294,48 @@ impl Reader {
             })),
             _ => Err(Error::Damaged("a failed entry could not be read".into())),
         }
+    }
+
+    /// Agents with repeated session failures, the count in each one's latest qualifying window, and its last fault.
+    pub fn failing_agents(&self, now: Duration) -> Result<Vec<(String, usize, Ours)>, Error> {
+        // Three failures in four hours are enough to flag an agent even when another takes over its work.
+        const FAILURES: usize = 3;
+        const WINDOW_MS: i64 = 4 * 60 * 60 * 1000;
+
+        let now = i64::try_from(now.as_millis()).unwrap_or(i64::MAX);
+        let active = now.saturating_sub(WINDOW_MS);
+        // A report can still be active when the start of its qualifying window is nearly eight hours old.
+        let mut query = self.0.prepare_cached(
+            "SELECT at, event FROM entry WHERE kind = 'failed' AND at BETWEEN ?1 AND ?2 ORDER BY at, id",
+        )?;
+        let mut rows = query.query((active.saturating_sub(WINDOW_MS), now))?;
+        let mut agents = BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            let (at, event): (i64, String) = (row.get(0)?, row.get(1)?);
+            let Event::Failed {
+                fault: Fault::Ours(what @ (Ours::Unreachable | Ours::Credential | Ours::AgentStopped)),
+                agent: Some(agent),
+                ..
+            } = serde_json::from_str(&event)?
+            else {
+                continue;
+            };
+            let (window, report) = agents.entry(agent).or_insert_with(|| (VecDeque::new(), None));
+            while window
+                .front()
+                .is_some_and(|first| *first < at.saturating_sub(WINDOW_MS))
+            {
+                window.pop_front();
+            }
+            window.push_back(at);
+            if at >= active && window.len() >= FAILURES {
+                *report = Some((window.len(), what));
+            }
+        }
+        Ok(agents
+            .into_iter()
+            .filter_map(|(agent, (_, report))| report.map(|(count, what)| (agent, count, what)))
+            .collect())
     }
 
     /// What an agent used lately. It counts only what the agent reported.

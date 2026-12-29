@@ -78,7 +78,7 @@ enum Command {
         #[arg(long, default_value = ".")]
         code: PathBuf,
     },
-    /// Say whether Shipru is running, and what it is doing. It fails if it is not running or stuck
+    /// Say what Shipru is doing. It fails if Shipru is down or stuck, or an agent keeps failing
     Status,
     /// Begin no new issue, but finish those that were begun. It works at once, also on a Shipru that is running
     Pause,
@@ -266,17 +266,28 @@ fn status(ledger: &Path, pause_file: &Path) -> Result<(), Box<dyn Error>> {
     if pause_file.exists() {
         println!("Paused. No new issue is begun until `shipru resume`.");
     }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    let agents = reader
+        .failing_agents(now)
+        .map_err(|_| "ledger::Error in Reader::failing_agents")?;
+    let mut problems = vec![];
     match Reader::seen(ledger)? {
-        None => Err("Shipru is not running".into()),
-        Some(ago) if ago > STUCK => Err(format!(
+        None => problems.push("Shipru is not running".into()),
+        Some(ago) if ago > STUCK => problems.push(format!(
             "Shipru is stuck: it has not listed its issues in the last {} minutes. Its log says why",
             STUCK.as_secs() / 60
-        )
-        .into()),
-        Some(ago) => {
-            println!("Running. It last looked around {} seconds ago.", ago.as_secs());
-            Ok(())
-        }
+        )),
+        Some(ago) => println!("Running. It last looked around {} seconds ago.", ago.as_secs()),
+    }
+    for (agent, count, what) in agents {
+        problems.push(format!(
+            "Agent {agent:?} failed in {count} sessions (last failure: {what:?})"
+        ));
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("; ").into())
     }
 }
 
