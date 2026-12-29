@@ -368,6 +368,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
     pub fn run(&self, stop: &AtomicBool) -> Result<(), ledger::Error> {
         let newer = self.ledger().newer().clone();
         if !newer.is_empty() {
+            let newer: Vec<_> = newer.iter().map(ToString::to_string).collect();
             error!(items = ?newer, "a newer release wrote about them what this one can't read, so they are left alone");
         }
         let queue = Queue::default();
@@ -485,8 +486,8 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
 
     fn take_in(&self, mut ready: Vec<(ItemId, Issue)>, mut offers: Vec<(ItemId, Offer)>) -> Result<(), ledger::Error> {
         let newer = self.ledger().newer().clone();
-        ready.retain(|(id, _)| !newer.contains(&id.to_string()));
-        offers.retain(|(id, _)| !newer.contains(&id.to_string()));
+        ready.retain(|(id, _)| !newer.contains(id));
+        offers.retain(|(id, _)| !newer.contains(id));
         for (id, issue) in ready {
             if issue.blocked {
                 continue;
@@ -1071,7 +1072,11 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         let rivals = self.ledger().rivals(id)?;
         let mut count = 0;
         for rival in rivals {
-            count += usize::from(self.item(&rival)?.is_some_and(|rival| self.is_turned_down(&rival)));
+            count += usize::from(match self.item(&rival) {
+                // Nobody here can tell, and one review too many is paid for.
+                Err(ledger::Error::Newer(_)) => true,
+                rival => rival?.is_some_and(|rival| self.is_turned_down(&rival)),
+            });
         }
         Ok(count)
     }

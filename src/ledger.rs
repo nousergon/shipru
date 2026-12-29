@@ -9,7 +9,6 @@ use std::{
 };
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
-use serde_json::error::Category;
 use shipru_core::{Event, Illegal, Item, ItemId, Stage};
 
 /// One row, with the item as it was after it.
@@ -54,7 +53,7 @@ pub enum Error {
     #[error("the ledger does not balance: {item} entry {seq}: {problem}")]
     Unbalanced { item: String, seq: i64, problem: String },
     #[error("a newer release of Shipru wrote about {0} what this one can't read")]
-    Newer(String),
+    Newer(ItemId),
     #[error("the ledger file is damaged: {0}")]
     Damaged(String),
     #[error("the ledger could not be read or written: {0}")]
@@ -80,7 +79,7 @@ pub struct Used {
 /// A ledger opened for reading. Any number may be open while Shipru runs. The second part names the items about which a
 /// newer release wrote what this one can't read. They are left alone, so that a step back to an older release can work on
 /// the others.
-pub struct Reader(Connection, BTreeSet<String>);
+pub struct Reader(Connection, BTreeSet<ItemId>);
 
 /// The only ledger that can be written. It holds the lock until it is dropped or its process dies.
 pub struct Ledger {
@@ -101,13 +100,17 @@ impl Reader {
     }
 
     fn over(db: Connection) -> Result<Self, Error> {
-        let mut newer = items(&db)?;
-        newer.retain(|id| matches!(replay(&db, id, |_| ()), Err(Error::Newer(_))));
-        Ok(Self(db, newer.into_iter().collect()))
+        let mut newer = BTreeSet::new();
+        for item in items(&db)? {
+            if let Err(Error::Newer(id)) = replay(&db, &item, |_| ()) {
+                newer.insert(id);
+            }
+        }
+        Ok(Self(db, newer))
     }
 
     /// The items that only a newer release can work on.
-    pub fn newer(&self) -> &BTreeSet<String> {
+    pub fn newer(&self) -> &BTreeSet<ItemId> {
         &self.1
     }
 
@@ -146,11 +149,10 @@ impl Reader {
         let mut waiting = vec![];
         while let Some(row) = rows.next()? {
             let (item, stage, labels): (String, String, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
-            if self.1.contains(&item) {
-                continue;
-            }
             let stage = Stage::ALL.into_iter().find(|known| known.name() == stage);
-            if let (Ok(id), Some(stage)) = (item.parse(), stage.filter(|stage| stage.unfinished())) {
+            if let (Ok(id), Some(stage)) = (item.parse(), stage.filter(|stage| stage.unfinished()))
+                && !self.1.contains(&id)
+            {
                 let labels = serde_json::from_str(&labels)?;
                 let since = row.get::<_, i64>(3)?.unsigned_abs();
                 waiting.push(Waiting {
@@ -180,7 +182,6 @@ impl Reader {
         Ok(rows
             .collect::<Result<Vec<_>, _>>()?
             .iter()
-            .filter(|id| !self.1.contains(*id))
             .filter_map(|id| id.parse().ok())
             .collect())
     }
@@ -227,10 +228,9 @@ impl Reader {
         let mut found = vec![];
         while let Some(row) = rows.next()? {
             let (item, commit, at): (String, String, i64) = (row.get(0)?, row.get(1)?, row.get(2)?);
-            if self.1.contains(&item) {
-                continue;
-            }
-            if let Ok(id) = item.parse() {
+            if let Ok(id) = item.parse()
+                && !self.1.contains(&id)
+            {
                 found.push((id, commit, at.unsigned_abs()));
             }
         }
@@ -270,7 +270,8 @@ impl Reader {
         })?)
     }
 
-    /// Reads every entry again and proves that nothing was lost, changed or added by anyone else.
+    /// Reads every entry again and proves that nothing was lost, changed or added by anyone else. The stages of the items
+    /// that only a newer release can work on are not known, so those are not in the balance.
     pub fn verify(&self) -> Result<Balance, Error> {
         let found: String = self.0.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
         if found != "ok" {
@@ -294,10 +295,10 @@ impl Reader {
     fn each(&self, mut show: impl FnMut(Entry)) -> Result<Vec<Item>, Error> {
         // One view of the file, even while Shipru writes to it.
         let view = self.0.unchecked_transaction()?;
-        let mut ids = items(&view)?;
-        ids.retain(|id| !self.1.contains(id));
+        let ids = items(&view)?;
         let items = ids.iter().map(|id| replay(&view, id, &mut show));
         items
+            .filter(|item| !matches!(item, Err(Error::Newer(_))))
             .filter_map(|item| Some(item.transpose()?.map(|(item, _)| item)))
             .collect()
     }
@@ -426,6 +427,8 @@ fn replay(db: &Connection, id: &str, mut show: impl FnMut(Entry)) -> Result<Opti
         db.prepare_cached("SELECT seq, from_stage, to_stage, event, at FROM entry WHERE item = ?1 ORDER BY seq")?;
     let mut rows = entries.query([id])?;
     let mut now: Option<(Item, i64)> = None;
+    // Since the first event that only a newer release knows: the number and the stage of the last entry.
+    let mut newer: Option<(i64, String)> = None;
     while let Some(row) = rows.next()? {
         let seq: i64 = row.get(0)?;
         let wrong = |problem: String| Error::Unbalanced {
@@ -434,18 +437,29 @@ fn replay(db: &Connection, id: &str, mut show: impl FnMut(Entry)) -> Result<Opti
             problem,
         };
         let (from, to, event): (Option<String>, String, String) = (row.get(1)?, row.get(2)?, row.get(3)?);
-        let (before, last) = now.map_or((None, 0), |(item, last)| (Some(item), last));
+        let (before, last) = match &newer {
+            Some((last, _)) => (None, *last),
+            None => now.map_or((None, 0), |(item, last)| (Some(item), last)),
+        };
+        let ended = newer.as_ref().map(|(_, stage)| stage.as_str());
 
         if seq != last + 1 {
             return Err(wrong(format!("the entry before it is {last}")));
         }
-        if from.as_deref() != before.as_ref().map(|item: &Item| item.stage.name()) {
+        if from.as_deref() != ended.or(before.as_ref().map(|item: &Item| item.stage.name())) {
             return Err(wrong("it does not start where the last one ended".into()));
         }
-        let event: Event = serde_json::from_str(&event).map_err(|error| match error.classify() {
-            Category::Data => Error::Newer(id.to_owned()),
-            _ => wrong(error.to_string()),
-        })?;
+        let event = match serde_json::from_str::<Event>(&event) {
+            _ if newer.is_some() => None,
+            // Of all that can be wrong with an event, only this comes from a newer release.
+            Err(error) if error.to_string().starts_with("unknown variant") => None,
+            event => Some(event.map_err(|error| wrong(error.to_string()))?),
+        };
+        let Some(event) = event else {
+            newer = Some((seq, to));
+            now = None;
+            continue;
+        };
         let item = Item::after(before.as_ref(), &event).map_err(|error| wrong(error.to_string()))?;
         if item.stage.name() != to {
             return Err(wrong(format!(
@@ -460,6 +474,16 @@ fn replay(db: &Connection, id: &str, mut show: impl FnMut(Entry)) -> Result<Opti
             after: item.clone(),
         });
         now = Some((item, seq));
+    }
+    if newer.is_some() {
+        return Err(id.parse().map_or_else(
+            |_| Error::Unbalanced {
+                item: id.to_owned(),
+                seq: 1,
+                problem: "its name is not an issue".into(),
+            },
+            Error::Newer,
+        ));
     }
     Ok(now)
 }

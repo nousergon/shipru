@@ -116,7 +116,13 @@ fn a_damaged_ledger_is_used() {
     let not_ours = r#"INSERT INTO entry (item, seq, at, from_stage, to_stage, event)
         VALUES ('acme/app#1', 3, 0, 'drafting', 'landed', '{"kind":"started","writer":"one"}')"#;
     let gone = "DROP TRIGGER entry_is_never_deleted; DELETE FROM entry WHERE seq = 1";
-    for sql in [not_ours, gone] {
+    let half = r#"INSERT INTO entry (item, seq, at, from_stage, to_stage, event)
+        VALUES ('acme/app#1', 3, 0, 'drafting', 'stopped', '{"kind":"stopped"}')"#;
+    let gap_after_newer = r#"DROP TRIGGER entry_follows_the_last_one;
+        INSERT INTO entry (item, seq, at, from_stage, to_stage, event) VALUES
+            ('acme/app#1', 3, 0, 'drafting', 'ready', '{"kind":"a new event"}'),
+            ('acme/app#1', 5, 0, 'ready', 'ready', '{"kind":"a new event"}')"#;
+    for sql in [not_ours, gone, half, gap_after_newer] {
         let (_dir, path) = file();
         drafting(&path);
         Connection::open(&path).unwrap().execute_batch(sql).unwrap();
@@ -150,10 +156,7 @@ fn an_older_release_can_not_start_after_a_step_back() {
         .unwrap();
 
     let mut ledger = Ledger::open(&path).unwrap();
-    assert_eq!(
-        Vec::from_iter(ledger.newer()),
-        [&item(1).to_string(), &item(2).to_string()]
-    );
+    assert_eq!(Vec::from_iter(ledger.newer()), [&item(1), &item(2)]);
     assert!(matches!(ledger.record(&item(1), &started()), Err(Error::Newer(_))));
     assert!(ledger.unaged(u64::MAX).unwrap().is_empty());
     ledger.record(&item(3), &started()).unwrap();
