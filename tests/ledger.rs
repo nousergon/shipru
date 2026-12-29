@@ -125,6 +125,44 @@ fn a_damaged_ledger_is_used() {
 }
 
 #[test]
+fn an_older_release_can_not_start_after_a_step_back() {
+    let (_dir, path) = file();
+    drafting(&path);
+    let mut ledger = Ledger::open(&path).unwrap();
+    for number in [2, 3] {
+        ledger.record(&item(number), &admitted()).unwrap();
+    }
+    let merged = Event::Merged {
+        head: "a".into(),
+        commit: "b".into(),
+        by: shipru_core::MergedBy::Person,
+    };
+    ledger.record(&item(2), &merged).unwrap();
+    drop(ledger);
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            r#"INSERT INTO entry (item, seq, at, from_stage, to_stage, event) VALUES
+                ('acme/app#1', 3, 0, 'drafting', 'stopped', '{"kind":"stopped","why":"a new reason"}'),
+                ('acme/app#1', 4, 0, 'stopped', 'ready', '{"kind":"relabelled","label":"2","labels":[]}'),
+                ('acme/app#2', 3, 0, 'landed', 'landed', '{"kind":"a new event"}');"#,
+        )
+        .unwrap();
+
+    let mut ledger = Ledger::open(&path).unwrap();
+    assert_eq!(
+        Vec::from_iter(ledger.newer()),
+        [&item(1).to_string(), &item(2).to_string()]
+    );
+    assert!(matches!(ledger.record(&item(1), &started()), Err(Error::Newer(_))));
+    assert!(ledger.unaged(u64::MAX).unwrap().is_empty());
+    ledger.record(&item(3), &started()).unwrap();
+    let waiting = Reader::open(&path).unwrap().unfinished().unwrap();
+    assert_eq!(waiting.iter().map(|one| &one.id).collect::<Vec<_>>(), [&item(3)]);
+    assert_eq!(ledger.verify().unwrap().values().sum::<u64>(), 1);
+}
+
+#[test]
 fn a_ledger_from_another_version_is_changed() {
     let (_dir, path) = file();
     drafting(&path);

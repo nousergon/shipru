@@ -2,13 +2,14 @@
 //! own: it is always computed from the events.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{File, OpenOptions, TryLockError},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
+use serde_json::error::Category;
 use shipru_core::{Event, Illegal, Item, ItemId, Stage};
 
 /// One row, with the item as it was after it.
@@ -52,6 +53,8 @@ pub enum Error {
     Illegal { item: ItemId, source: Illegal },
     #[error("the ledger does not balance: {item} entry {seq}: {problem}")]
     Unbalanced { item: String, seq: i64, problem: String },
+    #[error("a newer release of Shipru wrote about {0} what this one can't read")]
+    Newer(String),
     #[error("the ledger file is damaged: {0}")]
     Damaged(String),
     #[error("the ledger could not be read or written: {0}")]
@@ -74,8 +77,10 @@ pub struct Used {
     pub tokens: u64,
 }
 
-/// A ledger opened for reading. Any number may be open while Shipru runs.
-pub struct Reader(Connection);
+/// A ledger opened for reading. Any number may be open while Shipru runs. The second part names the items about which a
+/// newer release wrote what this one can't read. They are left alone, so that a step back to an older release can work on
+/// the others.
+pub struct Reader(Connection, BTreeSet<String>);
 
 /// The only ledger that can be written. It holds the lock until it is dropped or its process dies.
 pub struct Ledger {
@@ -90,9 +95,20 @@ impl Reader {
         }
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
         match format(&db)? {
-            FORMAT => Ok(Self(db)),
+            FORMAT => Self::over(db),
             found => Err(Error::OtherFormat { found }),
         }
+    }
+
+    fn over(db: Connection) -> Result<Self, Error> {
+        let mut newer = items(&db)?;
+        newer.retain(|id| matches!(replay(&db, id, |_| ()), Err(Error::Newer(_))));
+        Ok(Self(db, newer.into_iter().collect()))
+    }
+
+    /// The items that only a newer release can work on.
+    pub fn newer(&self) -> &BTreeSet<String> {
+        &self.1
     }
 
     /// How long ago the program that works on this ledger last saw its issues. `None` if none works on it.
@@ -130,6 +146,9 @@ impl Reader {
         let mut waiting = vec![];
         while let Some(row) = rows.next()? {
             let (item, stage, labels): (String, String, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
+            if self.1.contains(&item) {
+                continue;
+            }
             let stage = Stage::ALL.into_iter().find(|known| known.name() == stage);
             if let (Ok(id), Some(stage)) = (item.parse(), stage.filter(|stage| stage.unfinished())) {
                 let labels = serde_json::from_str(&labels)?;
@@ -161,6 +180,7 @@ impl Reader {
         Ok(rows
             .collect::<Result<Vec<_>, _>>()?
             .iter()
+            .filter(|id| !self.1.contains(*id))
             .filter_map(|id| id.parse().ok())
             .collect())
     }
@@ -207,6 +227,9 @@ impl Reader {
         let mut found = vec![];
         while let Some(row) = rows.next()? {
             let (item, commit, at): (String, String, i64) = (row.get(0)?, row.get(1)?, row.get(2)?);
+            if self.1.contains(&item) {
+                continue;
+            }
             if let Ok(id) = item.parse() {
                 found.push((id, commit, at.unsigned_abs()));
             }
@@ -271,10 +294,8 @@ impl Reader {
     fn each(&self, mut show: impl FnMut(Entry)) -> Result<Vec<Item>, Error> {
         // One view of the file, even while Shipru writes to it.
         let view = self.0.unchecked_transaction()?;
-        let ids: Vec<String> = view
-            .prepare("SELECT item FROM entry GROUP BY item ORDER BY min(id)")?
-            .query_map([], |row| row.get(0))?
-            .collect::<Result<_, _>>()?;
+        let mut ids = items(&view)?;
+        ids.retain(|id| !self.1.contains(id));
         let items = ids.iter().map(|id| replay(&view, id, &mut show));
         items
             .filter_map(|item| Some(item.transpose()?.map(|(item, _)| item)))
@@ -322,7 +343,7 @@ impl Ledger {
         setup.commit()?;
 
         let ledger = Self {
-            reader: Reader(db),
+            reader: Reader::over(db)?,
             lock,
         };
         ledger.verify()?;
@@ -361,6 +382,13 @@ fn lock_path(ledger: &Path) -> PathBuf {
     let mut path = ledger.as_os_str().to_owned();
     path.push(".lock");
     path.into()
+}
+
+/// Every item ever seen, the first one first.
+fn items(db: &Connection) -> rusqlite::Result<Vec<String>> {
+    db.prepare("SELECT item FROM entry GROUP BY item ORDER BY min(id)")?
+        .query_map([], |row| row.get(0))?
+        .collect()
 }
 
 fn format(db: &Connection) -> rusqlite::Result<i64> {
@@ -414,7 +442,10 @@ fn replay(db: &Connection, id: &str, mut show: impl FnMut(Entry)) -> Result<Opti
         if from.as_deref() != before.as_ref().map(|item: &Item| item.stage.name()) {
             return Err(wrong("it does not start where the last one ended".into()));
         }
-        let event: Event = serde_json::from_str(&event).map_err(|error| wrong(error.to_string()))?;
+        let event: Event = serde_json::from_str(&event).map_err(|error| match error.classify() {
+            Category::Data => Error::Newer(id.to_owned()),
+            _ => wrong(error.to_string()),
+        })?;
         let item = Item::after(before.as_ref(), &event).map_err(|error| wrong(error.to_string()))?;
         if item.stage.name() != to {
             return Err(wrong(format!(
