@@ -1120,9 +1120,8 @@ fn task(issue: &Issue) -> String {
     if !issue.given_up.is_empty() {
         let _ = write!(
             task,
-            "\n# What was wrong with an earlier version\n\nReviews turned that version down again and again, so it was \
-             given up, and the change began anew from the code without it. Its faults may not come back. The way to that is \
-             a simpler design in which they can't happen, not a patch for each.\n\n{}\n",
+            "\n# What was wrong with an earlier version\n\nReviews turned that version down. Its faults may not come \
+             back. The way to that is a simpler design in which they can't happen, not a patch for each.\n\n{}\n",
             issue.given_up.join("\n")
         );
     }

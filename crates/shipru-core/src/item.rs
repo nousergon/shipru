@@ -179,7 +179,7 @@ pub struct Item {
     pub findings: Option<String>,
     /// The reviews in a row that turned this version down.
     pub turned_down: Vec<TurnedDown>,
-    /// What was wrong with the version before it, if this one began anew.
+    /// What reviews found when the issue was last worked on. The next writer hears it, however that round ended.
     pub given_up: Vec<String>,
     /// Reviewers that gave no usable verdict on `head`.
     pub no_verdict: Vec<String>,
@@ -490,6 +490,10 @@ impl Item {
             {
                 Ok(Self {
                     pending: item.pending,
+                    given_up: match item.turned_down.as_slice() {
+                        [] => item.given_up.clone(),
+                        all => all.iter().map(|one| one.findings.clone()).collect(),
+                    },
                     ..new(Stage::Ready, label)
                 })
             }
@@ -558,6 +562,23 @@ mod tests {
             detail: "line 3 is wrong".into(),
             agent: Some("two".into()),
         }
+    }
+
+    /// Its label came off and on again before Shipru could record that it stopped.
+    #[test]
+    fn a_new_round_hears_nothing_of_what_was_wrong() {
+        let withdrawn = Event::Withdrawn {
+            why: Cancelled::Unlabelled,
+        };
+        let relabelled = |label: &str| Event::Relabelled {
+            label: label.into(),
+            labels: vec![],
+        };
+        let turned_down = [until_reviewing(), vec![failed(Fault::Draft(Draft::ReviewFindings))]].concat();
+        let again = [turned_down, vec![withdrawn.clone(), relabelled("2")]].concat();
+        assert_eq!(after(&again).unwrap().given_up, ["line 3 is wrong"]);
+        let once_more = [again, vec![withdrawn, relabelled("3")]].concat();
+        assert_eq!(after(&once_more).unwrap().given_up, ["line 3 is wrong"]);
     }
 
     fn until_reviewing() -> Vec<Event> {

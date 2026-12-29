@@ -622,6 +622,8 @@ fn a_change_that_begins_anew_keeps_the_last_draft_or_its_writer() {
     let mut setup = Setup::new("echo mine > kept.txt; echo new > new.txt", "Done");
     let given_up = setup.written().head;
     assert!(setup.shop.start_again(&setup.id).unwrap());
+    // Asked once more after a crash, it adds nothing to the history.
+    assert!(setup.shop.start_again(&setup.id).unwrap());
     assert!(setup.shop.writers(&setup.id).unwrap().is_empty());
 
     let issue = Issue {
