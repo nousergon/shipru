@@ -923,6 +923,9 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         }
         let turn = item.failed_drafts as usize % writers.len();
         writers.rotate_left(turn);
+        // Each family that writes in a version is one less to review it, so a repair stays with those that already did.
+        let wrote_before = |writer: &&Agent| before.as_ref().is_some_and(|before| before.contains(&writer.family));
+        writers.sort_by_key(|writer| !wrote_before(writer));
         let allowed = writers
             .into_iter()
             .find_map(|agent| Some((agent, self.allow(agent, id.repo())?)));
