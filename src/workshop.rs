@@ -1346,8 +1346,7 @@ fn reviewing(issue: &Issue, diff: &str, rules: Option<&str>, since: Option<&str>
     let rules = rules.map_or_else(String::new, |rules| {
         format!(
             "# The rules for every change\n\nThey say when a change is turned down. Where they differ from what stands above, \
-             they count. The numbered lines only say where to look: don't judge them one by one. See that what the \
-             author says to them is true. That its author wrote nothing about a line is no defect.\n\n{rules}\n\n"
+             they count. See that what the author says to them is true. That its author wrote nothing about a line is no defect.\n\n{rules}\n\n"
         )
     });
     let answers = match issue.answers.as_str() {
