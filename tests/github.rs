@@ -944,6 +944,9 @@ fn a_review_by_the_family_that_wrote_it_or_for_a_stranger() {
         );
         (&setup.github).offer(&"o/r#9".parse().unwrap()).unwrap()
     };
+    let taken = from("shipru/codex/other/7", "Co-Authored-By: Claude", "main", "owner").unwrap();
+    assert_eq!(taken.origin, Some("codex/other#7:o/r".parse().unwrap()));
+    assert_eq!(taken.families, ["anthropic"]);
     let both = from("codex/9", "Mend\n\nco-authored-by: claude <a@b>", "main", "owner").unwrap();
     assert_eq!(both.families, ["anthropic", "openai"]);
     assert_eq!(both.files, ["src/lib.rs", "tests/a file.rs"]);
@@ -964,7 +967,7 @@ fn a_review_by_the_family_that_wrote_it_or_for_a_stranger() {
     assert_eq!(retargeted.issue.label, both.issue.label);
     assert!(!both.off_default);
     assert_eq!(both.base_change, None);
-    assert!(from("shipru/7", "Mend", "main", "owner").is_none(), "it had its review");
+    assert_eq!(both.origin, None);
     for (branch, follow) in [("fix", true), ("draft", false), ("fork", false)] {
         assert_eq!(
             from(branch, "Mend", "main", "owner").unwrap().follow,

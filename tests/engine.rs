@@ -596,6 +596,7 @@ fn a_crash_does_something_twice_or_never() {
 
 fn offer(head: &str, label: &str) -> Offer {
     Offer {
+        origin: None,
         issue: Issue {
             label: Some(label.into()),
             // It excuses an issue's change, not a review that somebody asked for.
@@ -1241,6 +1242,69 @@ fn offer_files(setup: &Setup, number: u64, head: &str, files: &[&str], families:
         },
     );
     id
+}
+
+fn taken_over(setup: &Setup) -> ItemId {
+    let pull = offer_files(setup, 9, "p1", &[], &["red"]);
+    setup.world.state().offer.as_mut().unwrap().origin = Some(id());
+    pull
+}
+
+#[test]
+fn a_taken_over_pull_request_waits_forever_or_gets_two_answers() {
+    for stage in [Stage::Stopped, Stage::Withdrawn] {
+        let mut setup = Setup::new();
+        setup.engine().admit().unwrap();
+        if stage == Stage::Stopped {
+            setup.settings.reviewers.clear();
+        } else {
+            setup.world.state().issues.get_mut(&id()).unwrap().open = false;
+        }
+        setup.drive();
+        assert_eq!(setup.item().stage, stage);
+        setup.settings.reviewers = settings().reviewers;
+        let pull = taken_over(&setup);
+        setup.drive_item(&pull);
+        setup.drive_item(&pull);
+        assert_eq!(setup.item().stage, stage);
+        assert_eq!(setup.item_at(&pull).stage, Stage::Reviewed);
+        let state = setup.world.state();
+        assert_eq!(state.asked, ["two reviews p1"]);
+        assert_eq!(
+            state.comments.iter().filter(|c| c.contains("PASS at head p1")).count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn an_unfinished_item_is_mistaken_for_a_taken_over_pull_request() {
+    let setup = Setup::new();
+    let pull = taken_over(&setup);
+    setup.drive_item(&pull);
+    setup.drive();
+    setup.drive_item(&pull);
+    assert_eq!(setup.item().stage, Stage::Landed);
+    assert_eq!(setup.world.state().asked[1..], ["two reviews c1"]);
+    let ledger = Ledger::open(&setup.dir.path().join("shipru.db")).unwrap();
+    assert!(ledger.item(&pull).unwrap().is_none());
+}
+
+#[test]
+fn a_taken_over_offer_overwrites_the_issue_when_it_reopens() {
+    let setup = Setup::new();
+    setup.engine().admit().unwrap();
+    setup.world.state().issues.get_mut(&id()).unwrap().open = false;
+    setup.drive();
+    let pull = taken_over(&setup);
+    setup.engine().admit().unwrap();
+    assert_eq!(setup.item_at(&pull).stage, Stage::Reviewing);
+    assert_eq!(setup.item().stage, Stage::Withdrawn);
+
+    setup.world.state().issues.get_mut(&id()).unwrap().open = true;
+    setup.drive_item(&pull);
+    assert_eq!(setup.item().stage, Stage::Ready);
+    assert!(setup.world.state().asked.is_empty());
 }
 
 fn two_rejected_offers() -> Setup {

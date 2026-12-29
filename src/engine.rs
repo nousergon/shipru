@@ -92,9 +92,11 @@ pub struct Issue {
     pub heard: Vec<TurnedDown>,
 }
 
-/// Somebody else's pull request that waits for a review.
+/// A pull request that waits for a review.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Offer {
+    /// The item Shipru named the branch for, distinct from the pull request.
+    pub origin: Option<ItemId>,
     /// What it says it does, and the issues it closes.
     pub issue: Issue,
     pub head: String,
@@ -522,6 +524,9 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             self.record(&id, &event)?;
         }
         for (id, offer) in offers {
+            if !self.available(&offer)? {
+                continue;
+            }
             let label = offer.issue.label.as_deref();
             let new = match self.item(&id)? {
                 None => label.is_some(),
@@ -661,13 +666,26 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         Ok(self.item(id)?.is_some_and(|item| item.stage == Stage::Landing))
     }
 
-    /// Reviews somebody else's pull request, and says what came out of it.
+    fn available(&self, offer: &Offer) -> Result<bool, ledger::Error> {
+        let Some(origin) = &offer.origin else {
+            return Ok(true);
+        };
+        Ok(self
+            .item(origin)?
+            .is_some_and(|item| item.offered.is_none() && matches!(item.stage, Stage::Stopped | Stage::Withdrawn)))
+    }
+
+    /// Reviews an offered pull request, and says what came out of it.
     fn answer(&self, id: &ItemId, item: &Item) -> Result<Next, Interrupted> {
         let Some(offer) = self.hub.offer(id)? else {
             let why = Cancelled::Unlabelled;
             self.record(id, &Event::Withdrawn { why })?;
             return Ok(Next::Finished);
         };
+        // The issue may have been relabelled since admission.
+        if !self.available(&offer)? {
+            return Ok(Next::Later);
+        }
         let head = item.head.as_deref().unwrap_or_default();
         // A review of another commit, author or base does not answer the current request.
         let changed = if offer.off_default {
