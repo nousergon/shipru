@@ -1197,18 +1197,12 @@ fn offer_files(setup: &Setup, number: u64, head: &str, files: &[&str], families:
     id
 }
 
-fn two_rejected_offers() -> Setup {
+fn two_rejected_offers(files: [&[&str]; 2]) -> Setup {
     let setup = Setup::new();
     setup.world.state().issues.clear();
-    for (number, head) in [(100, "a"), (101, "b")] {
+    for ((number, head), files) in [(100, "a"), (101, "b")].into_iter().zip(files) {
         for round in 1..=2 {
-            let id = offer_files(
-                &setup,
-                number,
-                &format!("{head}{round}"),
-                &["src/a.rs", "src/b.rs"],
-                &["red"],
-            );
+            let id = offer_files(&setup, number, &format!("{head}{round}"), files, &["red"]);
             setup.world.state().reviews = vec![fail("wrong")];
             setup.drive_item(&id);
             assert_eq!(setup.item_at(&id).turned_down.len(), round);
@@ -1219,7 +1213,7 @@ fn two_rejected_offers() -> Setup {
 
 #[test]
 fn the_same_files_without_a_closing_issue_get_fresh_rounds_in_every_pull_request() {
-    let setup = two_rejected_offers();
+    let setup = two_rejected_offers([&["src/a.rs", "src/b.rs"]; 2]);
     let asked = setup.world.state().asked.len();
     assert_eq!(asked, 4);
     let id = offer_files(&setup, 102, "c1", &["src/a.rs", "src/b.rs"], &["green"]);
@@ -1242,23 +1236,32 @@ fn the_same_files_without_a_closing_issue_get_fresh_rounds_in_every_pull_request
 }
 
 #[test]
-fn a_part_of_a_rejected_offer_is_refused_as_another_version_of_it() {
-    for (files, stage) in [
-        (&["src/a.rs", "src/b.rs", "src/c.rs"][..], Stage::Stopped),
-        (&["src/a.rs", "src/c.rs"][..], Stage::Reviewed),
-        (&["src/a.rs"][..], Stage::Reviewed),
+fn new_work_beside_rejected_offers_is_refused_as_another_version_of_them() {
+    let whole: &[&str] = &["Cargo.toml", "src/a.rs", "src/b.rs"];
+    let stack: [&[&str]; 2] = [&["Cargo.toml", "src/a.rs"], &["Cargo.toml", "src/b.rs"]];
+    for (rejected, files, stage) in [
+        // A part of them, and the next layer on them.
+        ([whole; 2], &["Cargo.toml", "src/a.rs"][..], Stage::Reviewed),
+        (stack, &["Cargo.toml", "src/c.rs"][..], Stage::Reviewed),
+        // The same again with a file more, and both parts in one.
+        (
+            [whole; 2],
+            &["Cargo.toml", "src/a.rs", "src/b.rs", "src/c.rs"][..],
+            Stage::Stopped,
+        ),
+        (stack, whole, Stage::Stopped),
     ] {
-        let setup = two_rejected_offers();
+        let setup = two_rejected_offers(rejected);
         let id = offer_files(&setup, 102, "c1", files, &["green"]);
         setup.drive_item(&id);
-        assert_eq!(setup.item_at(&id).stage, stage);
+        assert_eq!(setup.item_at(&id).stage, stage, "{files:?}");
     }
 }
 
 #[test]
 fn a_merged_or_old_offer_uses_up_a_version() {
     for merged in [true, false] {
-        let setup = two_rejected_offers();
+        let setup = two_rejected_offers([&["src/a.rs", "src/b.rs"]; 2]);
         let rival = "acme/app#100".parse::<ItemId>().unwrap();
         if merged {
             let mut state = setup.world.state();
@@ -1285,7 +1288,7 @@ fn a_merged_or_old_offer_uses_up_a_version() {
 
 #[test]
 fn an_unknown_rival_merge_state_still_allows_a_review() {
-    let setup = two_rejected_offers();
+    let setup = two_rejected_offers([&["src/a.rs", "src/b.rs"]; 2]);
     let id = offer_files(&setup, 102, "c1", &["src/a.rs", "src/b.rs"], &["green"]);
     let asked = {
         let mut state = setup.world.state();

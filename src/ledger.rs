@@ -176,8 +176,8 @@ impl Reader {
         Ok(waiting)
     }
 
-    /// Other offers that close the same issue, followed by recent offers in the same repository that share more than half
-    /// of the longer list of files. So a part of a larger offer is new work, and not another version of it.
+    /// Other offers that close the same issue, followed by recent offers in the same repository whose files are all in this
+    /// one too. A part of a larger offer lacks some of them, and so does the next part of a stack: both are new work.
     /// The caller checks whether GitHub merged the file-only matches.
     pub fn rivals(&self, id: &ItemId) -> Result<Vec<Rival>, Error> {
         const RECENT: Duration = Duration::from_secs(14 * 24 * 60 * 60);
@@ -202,9 +202,11 @@ impl Reader {
                      AND substr(e.item, 1, instr(e.item, '#') - 1) = ?2
                      AND e.seq = (SELECT max(seq) FROM entry WHERE item = e.item AND kind = 'offered')
                      AND NOT EXISTS (SELECT 1 FROM entry WHERE item = e.item AND kind = 'merged')
-                     AND 2 * (SELECT count(*) FROM own_files WHERE value IN (
-                         SELECT value FROM json_each(e.event, '$.files')
-                     )) > max((SELECT count(*) FROM own_files), json_array_length(e.event, '$.files'))
+                     AND json_array_length(e.event, '$.files') > 0
+                     AND NOT EXISTS (
+                         SELECT 1 FROM json_each(e.event, '$.files') AS file
+                         WHERE file.value NOT IN (SELECT value FROM own_files)
+                     )
              )
              SELECT item, max(same_issue) FROM matches GROUP BY item ORDER BY max(same_issue) DESC, item",
         )?;
