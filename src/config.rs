@@ -231,6 +231,9 @@ struct Roles {
     review_by: ReviewBy,
     #[serde(default)]
     unreviewed_labels: Vec<String>,
+    /// A file with the project's own rules for a change. Every writer and every reviewer goes by them. In a repository only a
+    /// person may merge a change to it.
+    rules_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -287,6 +290,15 @@ impl AgentSettings {
 /// What `models_file` may hold, besides tables for other programs, whose names begin with `x-`.
 const MODELS: [&str; 3] = ["router", "agents", "roles"];
 
+/// The name of a file that decides for Shipru. It becomes a pattern for git, and what it names is what a person has to merge.
+/// `None` if it would fit something else, or if the file is a link to one that nobody watches.
+fn plain(file: &Path) -> Option<&str> {
+    let name = file.file_name()?.to_str()?;
+    let fits = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+    let good = name.starts_with(|c: char| c.is_ascii_alphanumeric()) && name.chars().all(fits);
+    (good && !file.is_symlink()).then_some(name)
+}
+
 impl Config {
     /// The settings in this file, and in the one that it names.
     pub fn open(path: &Path) -> Result<Self, Error> {
@@ -303,10 +315,8 @@ impl Config {
         else {
             return Self::read(&text);
         };
-        // The name becomes a pattern for git, and what it names is what a person has to merge.
-        let plain = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
         let beside = path.with_file_name(&file);
-        if !file.starts_with(|c: char| c.is_ascii_alphanumeric()) || !file.chars().all(plain) || beside.is_symlink() {
+        if plain(&beside) != Some(&file) {
             return Err(wrong(format!(
                 "models_file = {file:?} has to be the plain name of a file beside the settings, and no link"
             )));
@@ -563,6 +573,15 @@ impl Config {
         for name in agents {
             programs.insert(name.clone(), self.program(name, &variable)?);
         }
+        let rules = self.roles.rules_file.as_ref().map(|file| {
+            let bad = |why: &str| wrong(format!("rules_file {} {why}", file.display()));
+            // A link on the way there could be turned to other rules without a change to a file of this name.
+            let straight = plain(file).filter(|_| !file.ancestors().any(Path::is_symlink));
+            let name = straight.ok_or_else(|| bad("has to have a plain name, with no link on the way there"))?;
+            let text = fs::read_to_string(file).map_err(|error| bad(&format!("can't be read: {error}")))?;
+            Ok::<_, Error>((name, text))
+        });
+        let (rules_name, rules) = rules.transpose()?.unzip();
         let path = variable("PATH").unwrap_or_default();
         let project = |repo: &Repository| -> Result<_, Error> {
             let install_command = repo.install.iter().map(|install| install.command.as_str());
@@ -584,7 +603,13 @@ impl Config {
                 always_held: ALWAYS_HELD
                     .iter()
                     .map(ToString::to_string)
-                    .chain(self.models_file.iter().map(|file| format!(":(icase,glob)**/{file}")))
+                    .chain(
+                        self.models_file
+                            .as_deref()
+                            .into_iter()
+                            .chain(rules_name)
+                            .map(|file| format!(":(icase,glob)**/{file}")),
+                    )
                     .collect(),
                 hold: repo.hold.clone(),
                 hold_command: repo.hold_command.clone(),
@@ -604,6 +629,7 @@ impl Config {
         };
         let minutes = |minutes: u64| Duration::from_secs(minutes * 60);
         Ok(Shop {
+            rules,
             dir: self.folder.clone(),
             installed: self.folder.join("installed"),
             source,

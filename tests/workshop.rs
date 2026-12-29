@@ -84,6 +84,7 @@ impl Setup {
             programs: HashMap::from([("fake".into(), program)]),
             projects: HashMap::from([("o/r".into(), project)]),
             tools: vec![tools()],
+            rules: None,
             helper: None,
             limits: Limits {
                 start: minute,
@@ -368,6 +369,15 @@ fn the_issue_overrules_what_a_person_asked_for_since() {
         let session = setup.shop.write(&setup.id, &issue, "fake", None, None);
         assert_eq!(fault(session).0, Fault::Draft(Draft::CheckFailed), "{say}");
     }
+}
+
+#[test]
+fn a_writer_or_reviewer_does_not_hear_the_rules() {
+    let mut setup = Setup::new(r#"grep -q "Do little" "$HOME/prompt" && echo b > b.txt"#, "Done");
+    setup.shop.rules = Some("- **1a Small.** Do little.\n".into());
+    let head = setup.written().head;
+    setup.act(r#"grep -q "Do little" "$HOME/prompt" && SAY='{\"verdict\":\"pass\"}'"#);
+    assert_eq!(setup.review(&head).result.unwrap(), Verdict::Pass);
 }
 
 #[test]
@@ -1049,6 +1059,7 @@ fn a_model_that_is_graded_by_its_own_tests_or_finds_the_answer() {
         programs,
         projects: setup.shop.projects.clone(),
         tools: setup.shop.tools.clone(),
+        rules: None,
         helper: None,
         limits: setup.shop.limits,
         stop: Arc::default(),
