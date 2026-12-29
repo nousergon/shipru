@@ -83,6 +83,8 @@ pub struct Issue {
     pub wishes: Vec<String>,
     /// What reviews found in an earlier version, which was given up.
     pub given_up: Vec<String>,
+    /// What the writer of the change says about it.
+    pub answers: String,
 }
 
 /// Somebody else's pull request that waits for a review.
@@ -195,6 +197,7 @@ pub struct Change {
     pub files: u32,
     pub added: u32,
     pub removed: u32,
+    pub answers: String,
 }
 
 /// The agents, the sandbox and the local copies of the code.
@@ -731,6 +734,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         }
 
         issue.given_up.clone_from(&item.given_up);
+        issue.answers.clone_from(&item.answers);
         let head = item.head.as_deref().unwrap_or_default();
         match item.stage {
             Stage::Ready if issue.blocked => Ok(Next::Later),
@@ -945,6 +949,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             files,
             added,
             removed,
+            answers,
         } = change?;
         self.record(
             id,
@@ -953,6 +958,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 files,
                 added,
                 removed,
+                answers,
             },
         )?;
         Ok(Next::Again)

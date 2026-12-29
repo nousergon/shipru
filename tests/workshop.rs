@@ -152,6 +152,7 @@ fn issue() -> Issue {
         offered: false,
         wishes: vec![],
         given_up: vec![],
+        answers: String::new(),
     }
 }
 
@@ -372,19 +373,50 @@ fn the_issue_overrules_what_a_person_asked_for_since() {
 }
 
 #[test]
-fn a_writer_or_reviewer_does_not_hear_the_rules() {
-    let mut setup = Setup::new(r#"grep -q "Do little" "$HOME/prompt" && echo b > b.txt"#, "Done");
+fn a_writer_or_reviewer_does_not_hear_the_rules_or_an_answer_is_missing() {
+    let mut setup = Setup::new("", "");
+    setup.shop.rules = Some("- **1a Small.** Do little.\n  - **1b:** Break nothing.\n".into());
+    // It leaves one answer out, and is asked for that one again.
+    setup.act(
+        r#"case $(cat "$HOME/prompt") in
+        *"reviewer: 1a, 1b."*) echo late > b.txt; SAY='- **1a**: one line' ;;
+        *"reviewer: 1b."*) SAY='1b: nothing else reads it' ;;
+        *"Do little"*) echo b > b.txt; SAY='Done' ;;
+        esac"#,
+    );
+    let session = setup.write();
+    assert_eq!(session.work.unwrap().tokens.unwrap().output, 30);
+    let change = session.result.unwrap();
+    // What it did to its work while it was asked counts no more.
+    assert_eq!(setup.show(&format!("{}:b.txt", change.head)), "b\n");
+    assert_eq!(change.answers, "- **1a**: one line\n1b: nothing else reads it");
+
+    let issue = Issue {
+        answers: change.answers,
+        ..issue()
+    };
+    setup.act(
+        r#"grep -q "Do little" "$HOME/prompt" && grep -q "nothing else reads" "$HOME/prompt" && SAY='{\"verdict\":\"pass\"}'"#,
+    );
+    let session = setup.shop.review(&setup.id, &issue, &change.head, "fake", None);
+    assert_eq!(session.result.unwrap(), Verdict::Pass);
+
+    // It runs out of time over an answer. The work was done by then.
+    setup.act(r#"grep -q reviewer: "$HOME/prompt" && sleep 20; echo d > d.txt; SAY='1a: d'"#);
+    setup.shop.limits.write = Duration::from_secs(3);
+    assert_eq!(setup.written().answers, "");
+
+    // It repeats a setting that may be a key. The reviewer hears nothing of that.
+    let mut setup = Setup::new("echo c > c.txt", "1a: the agent has this in a setting");
     setup.shop.rules = Some("- **1a Small.** Do little.\n".into());
-    let head = setup.written().head;
-    setup.act(r#"grep -q "Do little" "$HOME/prompt" && SAY='{\"verdict\":\"pass\"}'"#);
-    assert_eq!(setup.review(&head).result.unwrap(), Verdict::Pass);
+    assert_eq!(setup.written().answers, "");
 }
 
 #[test]
 fn a_claim_that_nothing_has_to_change_is_lost_or_covers_up_a_draft() {
     let mut setup = Setup::new("", "It is there. \\n\\n**ALREADY DONE**");
     let change = setup.written();
-    assert_eq!(change.files, 0);
+    assert_eq!((change.files, change.answers.as_str()), (0, ""));
     assert_eq!(setup.show(&format!("{}:kept.txt", change.head)), "one\ntwo\n");
     // The reviewer has no change to look at, so it must hear what to look for instead.
     setup.act(r#"grep -q "nothing has to change" "$HOME/prompt" && SAY='{\"verdict\":\"pass\"}'"#);

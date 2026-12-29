@@ -663,6 +663,7 @@ mod tests {
             files: 1,
             added: 2,
             removed: 3,
+            answers: String::new(),
         }
     }
 

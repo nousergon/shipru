@@ -334,6 +334,7 @@ impl Workshop for &World {
                     files: u32::from(!s.already_done),
                     added: 1,
                     removed: 0,
+                    answers: String::new(),
                 }),
             }
         })
@@ -450,6 +451,7 @@ impl Setup {
             offered: false,
             wishes: vec![],
             given_up: vec![],
+            answers: String::new(),
         };
         world.state().issues.insert(id(), issue);
         Self {

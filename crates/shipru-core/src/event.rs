@@ -34,6 +34,9 @@ pub enum Event {
         files: u32,
         added: u32,
         removed: u32,
+        /// What its writer says about it, for whoever reviews it.
+        #[serde(default)]
+        answers: String,
     },
     /// The project's check passed on this commit.
     CheckPassed { head: String },
