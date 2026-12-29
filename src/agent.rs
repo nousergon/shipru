@@ -40,14 +40,16 @@ const FURTHER: Duration = Duration::from_secs(5 * 60);
 /// The protocol's own code for it.
 const QUOTA_EXCEEDED: i32 = -32003;
 
+/// What to ask in the same session once the work is done, by what the agent said to each question before. `None` ends it.
+pub type Further<'a> = dyn Fn(&[String]) -> Option<String> + 'a;
+
 /// How to start an agent and what to ask of it.
 pub struct Ask<'a> {
     pub command: &'a [String],
     /// The agent's own name for how freely it may act, if it has one.
     pub mode: Option<&'a str>,
     pub prompt: String,
-    /// What to ask in the same session once the work is done, by its last message and the answers so far. `None` ends it.
-    pub further: &'a (dyn Fn(&str, &[String]) -> Option<String> + Sync),
+    pub further: &'a Further<'a>,
     pub limit: Duration,
     /// How long it may take to answer at all.
     pub start: Duration,
@@ -68,6 +70,8 @@ pub struct Heard {
     pub text: String,
     /// What it said to each further question.
     pub answers: Vec<String>,
+    /// The work is done. Whatever ends the session after that takes nothing away from it.
+    done: bool,
     pub tokens: Option<Tokens>,
     /// In millionths of a US dollar.
     pub cost: Option<u64>,
@@ -81,6 +85,7 @@ pub fn ask(sandbox: &Sandbox<'_>, ask: &Ask<'_>) -> (Heard, Result<(), Failure>)
         .map_err(|error| stopped(format!("no runtime: {error}")))
         .and_then(|runtime| runtime.block_on(watch(sandbox, ask, &heard)));
     let heard = std::mem::take(&mut *lock(&heard));
+    let result = if heard.done { Ok(()) } else { result };
     (heard, result)
 }
 
@@ -192,27 +197,30 @@ async fn talk(sandbox: &Sandbox<'_>, ask: &Ask<'_>, heard: &Arc<Mutex<Heard>>) -
                     let prompt = PromptRequest::new(session.clone(), vec![ContentBlock::from(prompt)]);
                     let sent = agent.send_request(UntypedMessage::new("session/prompt", prompt)?);
                     let turn = serde_json::from_value::<Turn>(sent.block_task().await?);
-                    turn.map_err(|_| Error::new(ErrorCode::INTERNAL_ERROR, "it ended without saying how"))
+                    let turn =
+                        turn.map_err(|_| Error::new(ErrorCode::INTERNAL_ERROR, "it ended without saying how"))?;
+                    let mut heard = lock(heard);
+                    if let Some(used) = &turn.usage {
+                        heard.tokens = Some(used.after(heard.tokens.unwrap_or_default()));
+                    }
+                    heard.done |= turn.stop_reason == StopReason::EndTurn;
+                    Ok::<_, Error>(turn.stop_reason)
                 };
-                let mut turns = vec![turn(ask.prompt.clone()).await?];
-                let text = std::mem::take(&mut lock(heard).text);
-                let mut answers = vec![];
-                while turns.iter().all(|turn| turn.stop_reason == StopReason::EndTurn)
-                    && let Some(question) = (ask.further)(&text, &answers)
-                {
-                    let Ok(Ok(answer)) = tokio::time::timeout(FURTHER, turn(question)).await else {
+                let ended = turn(ask.prompt.clone()).await?;
+                while lock(heard).done {
+                    let Some(question) = (ask.further)(&lock(heard).answers) else {
+                        break;
+                    };
+                    lock(heard).answers.push(String::new());
+                    if !matches!(tokio::time::timeout(FURTHER, turn(question)).await, Ok(Ok(_))) {
                         warn!(
                             agent = lock(heard).program,
                             "the agent gave no answer to a further question"
                         );
                         break;
-                    };
-                    turns.push(answer);
-                    answers.push(std::mem::take(&mut lock(heard).text));
+                    }
                 }
-                let mut heard = lock(heard);
-                (heard.text, heard.answers) = (text, answers);
-                Ok(turns)
+                Ok(ended)
             },
         );
 
@@ -227,11 +235,11 @@ async fn talk(sandbox: &Sandbox<'_>, ask: &Ask<'_>, heard: &Arc<Mutex<Heard>>) -
         }
         std::future::pending::<()>().await;
     };
-    let turns = tokio::select! {
-        turns = session => turns,
+    let ended = tokio::select! {
+        ended = session => ended,
         () = listen => return Err(stopped("the agent could not be reached".into())),
     };
-    let turns = turns.map_err(|error| {
+    let ended = ended.map_err(|error| {
         let what = match error.code {
             ErrorCode::AUTH_REQUIRED => Ours::Credential,
             // A plan whose hours or week are used up starts again by itself.
@@ -260,14 +268,6 @@ async fn talk(sandbox: &Sandbox<'_>, ask: &Ask<'_>, heard: &Arc<Mutex<Heard>>) -
         }
     })?;
 
-    let used = turns.iter().filter_map(|turn| turn.usage.as_ref()).map(Usage::tokens);
-    lock(heard).tokens = used.reduce(|all, turn| Tokens {
-        input: all.input + turn.input,
-        output: all.output + turn.output,
-        cached: all.cached + turn.cached,
-    });
-    // How the work ended. The questions after it change nothing about that.
-    let ended = turns.first().map_or(StopReason::EndTurn, |turn| turn.stop_reason);
     match ended {
         StopReason::EndTurn => Ok(()),
         reason => {
@@ -285,15 +285,20 @@ async fn talk(sandbox: &Sandbox<'_>, ask: &Ask<'_>, heard: &Arc<Mutex<Heard>>) -
 }
 
 impl Heard {
+    /// The one that it is saying now.
+    fn message(&mut self) -> &mut String {
+        self.answers.last_mut().unwrap_or(&mut self.text)
+    }
+
     fn note(&mut self, update: SessionUpdate) {
         match update {
             SessionUpdate::AgentMessageChunk(chunk) => {
                 if let ContentBlock::Text(text) = chunk.content {
-                    self.text.push_str(&text.text);
+                    self.message().push_str(&text.text);
                 }
             }
             // What comes after a tool call is a new message.
-            SessionUpdate::ToolCall(_) => self.text.clear(),
+            SessionUpdate::ToolCall(_) => self.message().clear(),
             SessionUpdate::UsageUpdate(usage) => {
                 let dollars = usage.cost.filter(|cost| cost.currency == "USD").map(|cost| cost.amount);
                 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "checked to fit")]
@@ -323,11 +328,11 @@ struct Usage {
 
 impl Usage {
     /// Agents differ on whether input includes what came from the cache. The total always does.
-    fn tokens(&self) -> Tokens {
+    fn after(&self, before: Tokens) -> Tokens {
         Tokens {
-            input: self.total_tokens.saturating_sub(self.output_tokens),
-            output: self.output_tokens,
-            cached: self.cached_read_tokens.unwrap_or(0),
+            input: before.input + self.total_tokens.saturating_sub(self.output_tokens),
+            output: before.output + self.output_tokens,
+            cached: before.cached + self.cached_read_tokens.unwrap_or(0),
         }
     }
 }

@@ -2,6 +2,7 @@
 //! and an agent or the project's own check inside.
 
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt::Write as _,
     fs,
@@ -25,7 +26,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::{
-    agent::{self, Ask, Heard},
+    agent::{self, Ask, Further, Heard},
     alone,
     engine::{Change, Failure, Issue, Session, Trouble, Workshop},
     git::{Extra, Remote, Repo, WORKFLOWS},
@@ -231,21 +232,34 @@ impl<S: Source> Workshop for Shop<S> {
             Ok(change) => change.files > 0,
             Err(trouble) => return Session::failed(trouble.into()),
         };
-        let prompt = writing(issue, findings, drafted, self.rules.as_deref());
+        let rules = self.rules.as_deref();
+        let prompt = writing(issue, findings, drafted, rules);
         // A sign-in may be renewed meanwhile, and the old one may still work.
         let mut secrets = self.secrets(id, writer, &room);
-        let (work, answer) = self.ask(id, Role::Writer, writer, &room, prompt, budget);
+        let (title, name) = (&issue.title, id.issue());
+        let message = format!("{title}\n\nFor {name}\n\nWritten-by: {writer}");
+        let take = || {
+            let head = repo.commit(&id.key(), &base, &room.code, &installed, &message)?;
+            // An earlier draft may be in the folder, so what counts is the difference from the default branch.
+            let change = repo.change(&default, head.clone().unwrap_or_else(|| base.clone()))?;
+            Ok::<_, Trouble>((head, change))
+        };
+        // Taken before the writer is asked about it, so nothing that it does meanwhile touches its work.
+        let taken = OnceCell::new();
+        let further = |answers: &[String]| {
+            let rules = rules?;
+            let (_, change) = taken.get_or_init(take).as_ref().ok()?;
+            (change.files > 0).then(|| further(rules, answers)).flatten()
+        };
+        let (work, answer) = self.ask(id, writer, &room, prompt, Some(&further), budget);
         secrets.extend(self.secrets(id, writer, &room));
         let result = answer.and_then(|(text, answers)| {
             let answered = |change| Change {
                 answers: Self::answers(&answers, &secrets),
                 ..change
             };
-            let (title, name) = (&issue.title, id.issue());
-            let message = format!("{title}\n\nFor {name}\n\nWritten-by: {writer}");
-            let head = repo.commit(&id.key(), &base, &room.code, &installed, &message)?;
-            // An earlier draft may be in the folder, so what counts is the difference from the default branch.
-            let change = repo.change(&default, head.clone().unwrap_or_else(|| base.clone()))?;
+            let (head, change) = taken.into_inner().unwrap_or_else(take)?;
+            let says_done = text.lines().rev().find(|line| !line.trim().is_empty());
             // The last draft may have lacked only the reason why a listed file stays as it is, or only the newest code.
             // To anything else that was wrong with it, the same draft is no answer.
             let lacked = || findings.is_none_or(|findings| findings.contains(LEFT_ALONE));
@@ -255,10 +269,12 @@ impl<S: Source> Workshop for Shop<S> {
                 && unfinished(&repo, issue, &default, &base, &text)?.is_none();
             match head {
                 _ if ready => Ok(answered(change)),
-                _ if change.files == 0 && says_done(&text) => Ok(Change {
-                    head: default,
-                    ..change
-                }),
+                _ if change.files == 0 && says_done.is_some_and(|line| line.trim_matches([' ', '*', '.']) == DONE) => {
+                    Ok(Change {
+                        head: default.clone(),
+                        ..change
+                    })
+                }
                 Some(head) if change.files > 0 => {
                     if let Some(problem) = Self::forbidden(&repo, &secrets, &base, &head, self.project(id)?.workflows)?
                     {
@@ -371,7 +387,7 @@ impl<S: Source> Workshop for Shop<S> {
         };
 
         let mut secrets = self.secrets(id, reviewer, &room);
-        let (mut work, answer) = self.ask(id, Role::Reviewer, reviewer, &room, prompt, budget);
+        let (mut work, answer) = self.ask(id, reviewer, &room, prompt, None, budget);
         secrets.extend(self.secrets(id, reviewer, &room));
         let safe = |text: &String| !secrets.iter().any(|secret| text.contains(secret));
         // What it found may be shown on GitHub. An answer with a secret in it counts as none.
@@ -818,13 +834,14 @@ impl<S: Source> Shop<S> {
         Err(last)
     }
 
+    /// `further` is a writer's. A reviewer has none, and may change nothing.
     fn ask(
         &self,
         id: &ItemId,
-        role: Role,
         name: &str,
         room: &Room,
         prompt: String,
+        further: Option<&Further>,
         budget: Option<u64>,
     ) -> (Option<Work>, Result<Said, Failure>) {
         let Some(program) = self.programs.get(name) else {
@@ -843,7 +860,7 @@ impl<S: Source> Shop<S> {
             Ok(signed_in) => signed_in,
             Err(error) => return (None, Err(error.into())),
         };
-        let writes = role == Role::Writer;
+        let writes = further.is_some();
         let tools = [self.tools(id), program.places.clone()].concat();
         let sandbox = Sandbox {
             code: &room.code,
@@ -864,10 +881,9 @@ impl<S: Source> Shop<S> {
         } else {
             (&program.review_mode, self.limits.review)
         };
-        let rules = self.rules.as_deref().filter(|_| writes);
         let ask = Ask {
             command: &program.command,
-            further: &|said, answers| further(rules?, said, answers),
+            further: further.unwrap_or(&|_| None),
             mode: mode.as_deref(),
             prompt,
             start: self.limits.start,
@@ -887,9 +903,10 @@ impl<S: Source> Shop<S> {
             answers,
             tokens,
             cost,
+            ..
         } = heard;
         let work = Work {
-            role,
+            role: if writes { Role::Writer } else { Role::Reviewer },
             agent: shipru_core::Agent {
                 name: name.to_owned(),
                 program: told.unwrap_or_else(|| program.command.first().cloned().unwrap_or_default()),
@@ -1139,16 +1156,10 @@ fn writing(issue: &Issue, findings: Option<&str>, drafted: bool, rules: Option<&
 /// The last message of a session's work, and what it said to each further question.
 type Said = (String, Vec<String>);
 
-/// Whether a writer found that nothing has to change.
-fn says_done(text: &str) -> bool {
-    let last = text.lines().rev().find(|line| !line.trim().is_empty());
-    last.is_some_and(|line| line.trim_matches([' ', '*', '.']) == DONE)
-}
-
 /// Asks a writer that is done with its change for its answer to every rule that it has not answered yet.
-fn further(rules: &str, said: &str, answers: &[String]) -> Option<String> {
+fn further(rules: &str, answers: &[String]) -> Option<String> {
     let left = spec::unanswered(rules, &answers.join("\n"));
-    if left.is_empty() || says_done(said) || answers.len() == ASKED {
+    if left.is_empty() || answers.len() == ASKED {
         return None;
     }
     Some(format!(
