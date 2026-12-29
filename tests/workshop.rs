@@ -427,7 +427,9 @@ fn an_answer_with_a_secret_is_counted_as_given() {
     );
     setup.agent().env.push(("KEY".into(), "only-for-this-test".into()));
     setup.shop.rules = Some("- **1a Small.** Do little.\n".into());
-    assert_eq!(setup.written().answers, "1a: safe");
+    let session = setup.write();
+    assert_eq!(session.work.unwrap().tokens.unwrap().output, 30);
+    assert_eq!(session.result.unwrap().answers, "1a: safe");
 }
 
 #[test]
@@ -451,6 +453,23 @@ fn a_claim_that_nothing_has_to_change_is_lost_or_covers_up_a_draft() {
 
     let silent = Setup::new("", "Done");
     assert_eq!(fault(silent.write()).0, Fault::Draft(Draft::Empty));
+}
+
+#[test]
+fn a_reverted_draft_returns_in_the_next_attempt() {
+    for say in ["Done", "ALREADY DONE"] {
+        let mut setup = Setup::new("echo first > draft.txt", say);
+        setup.written();
+        setup.act("rm draft.txt");
+        let reverted = setup.write();
+        if say == "ALREADY DONE" {
+            assert_eq!(reverted.result.unwrap().files, 0);
+        } else {
+            assert_eq!(fault(reverted).0, Fault::Draft(Draft::Empty));
+        }
+        setup.act("echo next > next.txt");
+        assert_eq!(setup.written().files, 1, "{say}: the reverted file returned");
+    }
 }
 
 #[test]
@@ -559,7 +578,7 @@ fn an_agent_that_reads_or_writes_outside_its_folder() {
 }
 
 #[test]
-fn a_crash_after_commit_leaves_an_unchecked_draft() {
+fn a_crash_after_commit_keeps_an_unchecked_draft() {
     let setup = Setup::new("", "");
     let repo = Repo::open(&setup.shop.dir, "o/r").unwrap();
     let base = repo.fetch(&setup.shop.source.remote("o/r").unwrap()).unwrap();
@@ -595,6 +614,21 @@ fn a_draft_that_can_not_be_pushed_or_must_not_be() {
         let history = git(&repo, &["log", "-p", "--format=%H", &head]);
         assert!(!history.contains(key) && !history.contains("a.yml"), "{act}");
     }
+}
+
+#[test]
+fn a_forbidden_reversion_replaces_the_draft() {
+    let mut setup = Setup::new(
+        "mkdir -p .github/workflows; echo x > .github/workflows/a.yml",
+        "ALREADY DONE",
+    );
+    setup.shop.projects.get_mut("o/r").unwrap().workflows = true;
+    let first = setup.written().head;
+    setup.shop.projects.get_mut("o/r").unwrap().workflows = false;
+    setup.act("rm -r .github");
+    assert_eq!(fault(setup.write()).0, Fault::Draft(Draft::Forbidden));
+    let repo = Repo::open(&setup.shop.dir, "o/r").unwrap();
+    assert_eq!(repo.last(&setup.id.key()).unwrap(), Some(first));
 }
 
 #[test]

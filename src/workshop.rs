@@ -276,6 +276,16 @@ impl<S: Source> Workshop for Shop<S> {
             let head = repo.commit(&id.key(), &base, &room.code, &installed, &message)?;
             // An earlier draft may be in the folder, so what counts is the difference from the default branch.
             let change = repo.change(&default, head.clone().unwrap_or_else(|| base.clone()))?;
+            // A commit that undoes the whole draft still changes where the next attempt starts.
+            if let Some(head) = &head {
+                if let Some(problem) = Self::forbidden(&repo, &secrets, &base, head, self.project(id)?.workflows)? {
+                    return Err(Failure {
+                        fault: Fault::Draft(Draft::Forbidden),
+                        detail: problem,
+                    });
+                }
+                repo.keep(&id.key(), head)?;
+            }
             // The last draft may have lacked only the reason why a listed file stays as it is, or only the newest code.
             // To anything else that was wrong with it, the same draft is no answer.
             let lacked = || findings.is_none_or(|findings| findings.contains(LEFT_ALONE));
@@ -290,14 +300,6 @@ impl<S: Source> Workshop for Shop<S> {
                     ..change
                 }),
                 Some(head) if change.files > 0 => {
-                    if let Some(problem) = Self::forbidden(&repo, &secrets, &base, &head, self.project(id)?.workflows)?
-                    {
-                        return Err(Failure {
-                            fault: Fault::Draft(Draft::Forbidden),
-                            detail: problem,
-                        });
-                    }
-                    repo.keep(&id.key(), &head)?;
                     if let Some(problem) = unfinished(&repo, issue, &default, &head, &text)? {
                         return Err(Failure {
                             fault: Fault::Draft(Draft::CheckFailed),

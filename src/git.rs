@@ -273,7 +273,7 @@ impl Repo {
     }
 
     /// Commits what a folder holds now, on top of `parent`, without the files of `extra` that are still the same.
-    /// `None` if nothing changed.
+    /// `None` if nothing changed. Does not move the draft ref; call `keep` after checking the commit.
     pub fn commit(
         &self,
         key: &str,
