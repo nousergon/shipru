@@ -46,7 +46,7 @@ Your issues can be in Linear too: see `[linear]` in [shipru.example.toml](shipru
 | `shipru app` | Make the GitHub App that Shipru works as, with one click in your browser |
 | `shipru scan`   | List the labelled issues, and what is wrong with those that can't be worked on  |
 | `shipru run`    | Work on labelled issues until stopped                                           |
-| `shipru status` | Say whether it is running and what it is doing. It fails if it is stuck, so a monitor can use it |
+| `shipru status` | Say what Shipru is doing. It fails if Shipru is down or stuck, and only warns of an agent that keeps failing |
 | `shipru log` | Show everything that happened to one issue |
 | `shipru pause` | Begin no new issue, but finish those that were begun. `shipru resume` ends it |
 | `shipru metrics` | Show what was done, how well and at what cost. `--json` is for other programs, and `--prometheus` for Prometheus and Grafana |

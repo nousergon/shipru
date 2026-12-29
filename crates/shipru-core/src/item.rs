@@ -183,6 +183,8 @@ pub struct Item {
     pub given_up: Vec<String>,
     /// Reviewers that gave no usable verdict on `head`.
     pub no_verdict: Vec<String>,
+    /// The last draft, or a review on this head, was refused by a model's provider.
+    pub content_refused: bool,
     /// Who reviewed `head`, or why nobody did. It passed, unless an offered one has `findings`.
     pub review: Option<Review>,
     /// Someone asked to review this draft and any repairs to it, despite the issue's label.
@@ -279,6 +281,7 @@ impl Item {
             turned_down: vec![],
             given_up: vec![],
             no_verdict: vec![],
+            content_refused: false,
             review: None,
             review_requested: false,
             asked: false,
@@ -335,6 +338,7 @@ impl Item {
             (Stage::Ready | Stage::Drafting, Event::Started { writer, anew: true, .. }) => Ok(Self {
                 writer: Some(writer.clone()),
                 findings: None,
+                content_refused: false,
                 failed_drafts: 0,
                 turned_down: vec![],
                 given_up: item.turned_down.iter().map(|one| one.findings.clone()).collect(),
@@ -354,6 +358,7 @@ impl Item {
                 head: Some(head.clone()),
                 no_change: *files == 0,
                 no_verdict: vec![],
+                content_refused: false,
                 review: None,
                 asked: false,
                 told: None,
@@ -362,6 +367,7 @@ impl Item {
             (Stage::Checking | Stage::Landing, Event::CaughtUp { head }) => Ok(Self {
                 head: Some(head.clone()),
                 no_verdict: vec![],
+                content_refused: false,
                 review: None,
                 asked: false,
                 told: None,
@@ -454,32 +460,46 @@ impl Item {
                 })
             }
             (stage, Event::Failed { fault, detail, agent }) if stage.unfinished() => Ok(match (stage, fault) {
-                (_, Fault::Ours(Ours::NoVerdict)) | (Stage::Reviewing, Fault::Ours(Ours::OutOfTime)) => {
+                (_, Fault::Ours(Ours::NoVerdict))
+                | (Stage::Reviewing, Fault::Ours(Ours::OutOfTime | Ours::ContentRefused)) => {
                     let mut no_verdict = item.no_verdict.clone();
                     no_verdict.extend(agent.clone());
                     Self {
                         no_verdict,
+                        content_refused: item.content_refused || *fault == Fault::Ours(Ours::ContentRefused),
                         ..item.clone()
                     }
                 }
-                (_, Fault::Ours(_)) => item.clone(),
                 (Stage::Ready, Fault::Draft(_)) => return Err(illegal()),
-                (_, Fault::Draft(what)) => {
-                    let excused = matches!(what, Draft::Conflict | Draft::ChangesAsked) && !item.excused.contains(what);
+                (Stage::Drafting, Fault::Ours(Ours::ContentRefused)) | (_, Fault::Draft(_)) => {
+                    let what = match fault {
+                        Fault::Draft(what) => Some(*what),
+                        _ => None,
+                    };
+                    let excused = what.filter(|what| {
+                        matches!(what, Draft::Conflict | Draft::ChangesAsked) && !item.excused.contains(what)
+                    });
                     Self {
-                        failed_drafts: item.failed_drafts + u32::from(!excused),
-                        excused: item.excused.iter().copied().chain(excused.then_some(*what)).collect(),
+                        failed_drafts: item.failed_drafts + u32::from(excused.is_none()),
+                        excused: item.excused.iter().copied().chain(excused).collect(),
                         writer: None,
                         head: None,
                         turned_down: match what {
-                            Draft::ReviewFindings => turned_down(detail, agent),
+                            Some(Draft::ReviewFindings) => turned_down(detail, agent),
                             _ => item.turned_down.clone(),
                         },
-                        // The person may take it back, so each writer hears it from where it was said.
-                        findings: (*what != Draft::ChangesAsked).then(|| detail.clone()),
+                        findings: match what {
+                            // The person may take it back, so each writer hears it from where it was said.
+                            Some(Draft::ChangesAsked) => None,
+                            Some(_) => Some(detail.clone()),
+                            // The provider may have repeated job content. Keep only earlier findings here.
+                            None => item.findings.clone(),
+                        },
+                        content_refused: what.is_none(),
                         ..to(Stage::Ready)
                     }
                 }
+                (_, Fault::Ours(_)) => item.clone(),
                 (_, Fault::Issue(_)) => to(Stage::Stopped),
             }),
             (stage, Event::Stopped { .. }) if stage.unfinished() => Ok(to(Stage::Stopped)),

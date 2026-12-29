@@ -13,6 +13,7 @@ use std::{
 use serde::Deserialize;
 use shipru_core::ItemId;
 use thiserror::Error;
+use url::Url;
 
 use crate::{
     alert::Alerts,
@@ -210,7 +211,7 @@ struct AgentSettings {
     /// Variables it needs, by name. Their values come from Shipru's own environment.
     #[serde(default)]
     env: Vec<String>,
-    /// More hosts it may reach, such as `example.com:443`.
+    /// More hosts it may reach, such as `example.com` or `example.com:8443`. `router` is the one in `[router]`.
     #[serde(default)]
     hosts: Vec<String>,
 }
@@ -612,7 +613,7 @@ impl Config {
                 .chain(repo.hold_command.first().map(String::as_str));
             let programs = words.filter(|word| !word.contains('/'));
             let install = repo.install.as_ref().map(|install| -> Result<_, Error> {
-                let hosts = install.hosts.iter().map(|host| address(&format!("https://{host}")));
+                let hosts = install.hosts.iter().map(|name| host(name));
                 Ok(Install {
                     command: install.command.clone(),
                     lists: install.lists.clone(),
@@ -674,6 +675,17 @@ impl Config {
     fn agent(&self, name: &str) -> Result<&AgentSettings, Error> {
         let agent = self.agents.get(name);
         agent.ok_or_else(|| wrong(format!("roles names {name}, but there is no [agents.{name}]")))
+    }
+
+    fn router_host(&self) -> Result<Host, Error> {
+        let router = self.router.as_ref().ok_or_else(|| wrong("there is no [router]"))?;
+        // Told without the address, because it may hold a secret.
+        let unread = || wrong("the url of [router] can't be read");
+        let url = Url::parse(&router.url).map_err(|_| unread())?;
+        Ok(Host {
+            name: url.host_str().ok_or_else(unread)?.to_lowercase(),
+            port: url.port_or_known_default().ok_or_else(unread)?,
+        })
     }
 
     fn program(&self, name: &str, variable: &impl Fn(&str) -> Option<String>) -> Result<Program, Error> {
@@ -739,7 +751,7 @@ impl Config {
                 program.command = vec!["pi-acp".into()];
                 from = Some("pi-acp @earendil-works/pi-coding-agent");
                 also = Some("pi".to_owned());
-                program.hosts = vec![address(&router.url)?];
+                program.hosts = vec![self.router_host()?];
                 program.knows_cost = agent.price.is_some();
                 program.files = pi::files(&router.url, router.key_env.as_deref(), model, agent.price)
                     .map(|(path, text)| (path.into(), text))
@@ -775,8 +787,11 @@ impl Config {
             })?;
             program.places.extend(places);
         }
-        for host in &agent.hosts {
-            program.hosts.push(address(&format!("tcp://{host}"))?);
+        for name in &agent.hosts {
+            program.hosts.push(match name.as_str() {
+                "router" => self.router_host()?,
+                _ => host(name)?,
+            });
         }
         for wanted in variables {
             let value = variable(&wanted).ok_or_else(|| wrong(format!("{name} needs the variable {wanted}")))?;
@@ -787,26 +802,20 @@ impl Config {
 }
 
 fn hosts(names: &[&str]) -> Result<Vec<Host>, Error> {
-    names.iter().map(|name| address(&format!("tcp://{name}"))).collect()
+    names.iter().map(|name| host(name)).collect()
 }
 
-/// The host and port of an address.
-fn address(url: &str) -> Result<Host, Error> {
-    let bad = || wrong(format!("{url:?} is not an address"));
-    let (scheme, rest) = url.split_once("://").ok_or_else(bad)?;
-    let host = rest.split('/').next().unwrap_or_default();
-    let (name, port) = match host.rsplit_once(':') {
-        Some((name, port)) => (name, port.parse().map_err(|_| bad())?),
-        None if scheme == "https" => (host, 443),
-        None if scheme == "http" => (host, 80),
-        None => return Err(bad()),
-    };
-    if name.is_empty() {
-        return Err(bad());
-    }
+/// One of a list of hosts, such as `example.com` or `example.com:8443`.
+fn host(text: &str) -> Result<Host, Error> {
+    let (name, port) = text.split_once(':').unwrap_or((text, "443"));
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-._".contains(c);
+    let port = port
+        .parse()
+        .ok()
+        .filter(|_| !name.is_empty() && name.chars().all(plain));
     Ok(Host {
         name: name.to_lowercase(),
-        port,
+        port: port.ok_or_else(|| wrong("a list of hosts has one that isn't like example.com or example.com:8443"))?,
     })
 }
 

@@ -2,7 +2,7 @@
 //! own: it is always computed from the events.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{File, OpenOptions, TryLockError},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -10,7 +10,7 @@ use std::{
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::Value;
-use shipru_core::{Event, Illegal, Item, ItemId, Stage};
+use shipru_core::{Event, Fault, Illegal, Item, ItemId, Ours, Stage};
 
 /// One row, with the item as it was after it.
 #[derive(Debug, Clone)]
@@ -277,14 +277,65 @@ impl Reader {
         Ok(found)
     }
 
-    /// What went wrong last, in words. They can hold what an outside program said, so they never go into the log.
+    /// What went wrong last, for `shipru try`. A provider's refusal can repeat the job, so only the ledger keeps it.
     pub fn last_failure(&self, id: &ItemId) -> Result<Option<String>, Error> {
         let failure = self.0.query_row(
-            "SELECT event ->> 'detail' FROM entry WHERE item = ?1 AND kind = 'failed' ORDER BY seq DESC LIMIT 1",
+            "SELECT event FROM entry WHERE item = ?1 AND kind = 'failed' ORDER BY seq DESC LIMIT 1",
             [id.to_string()],
-            |row| row.get(0),
+            |row| row.get::<_, String>(0),
         );
-        Ok(failure.optional()?)
+        let Some(failure) = failure.optional()? else {
+            return Ok(None);
+        };
+        match serde_json::from_str::<Event>(&failure) {
+            Ok(Event::Failed { fault, detail, .. }) => Ok(Some(match fault {
+                Fault::Ours(Ours::ContentRefused) => Ours::ContentRefused.words().into(),
+                _ => detail,
+            })),
+            _ => Err(Error::Damaged("a failed entry could not be read".into())),
+        }
+    }
+
+    /// Agents with repeated session failures, the count in each one's latest qualifying window, and its last fault.
+    pub fn failing_agents(&self, now: Duration) -> Result<Vec<(String, usize, Ours)>, Error> {
+        // Three failures in four hours are enough to flag an agent even when another takes over its work.
+        const FAILURES: usize = 3;
+        const WINDOW_MS: i64 = 4 * 60 * 60 * 1000;
+
+        let now = i64::try_from(now.as_millis()).unwrap_or(i64::MAX);
+        let active = now.saturating_sub(WINDOW_MS);
+        // A report can still be active when the start of its qualifying window is nearly eight hours old.
+        let mut query = self.0.prepare_cached(
+            "SELECT at, event FROM entry WHERE kind = 'failed' AND at BETWEEN ?1 AND ?2 ORDER BY at, id",
+        )?;
+        let mut rows = query.query((active.saturating_sub(WINDOW_MS), now))?;
+        let mut agents = BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            let (at, event): (i64, String) = (row.get(0)?, row.get(1)?);
+            let Event::Failed {
+                fault: Fault::Ours(what @ (Ours::Unreachable | Ours::Credential | Ours::AgentStopped)),
+                agent: Some(agent),
+                ..
+            } = serde_json::from_str(&event)?
+            else {
+                continue;
+            };
+            let (window, report) = agents.entry(agent).or_insert_with(|| (VecDeque::new(), None));
+            while window
+                .front()
+                .is_some_and(|first| *first < at.saturating_sub(WINDOW_MS))
+            {
+                window.pop_front();
+            }
+            window.push_back(at);
+            if at >= active && window.len() >= FAILURES {
+                *report = Some((window.len(), what));
+            }
+        }
+        Ok(agents
+            .into_iter()
+            .filter_map(|(agent, (_, report))| report.map(|(count, what)| (agent, count, what)))
+            .collect())
     }
 
     /// What an agent used lately. It counts only what the agent reported.

@@ -7,7 +7,7 @@ use crate::spec::section;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "whose", content = "what", rename_all = "snake_case")]
 pub enum Fault {
-    /// Wait and try the same stage again. The item loses nothing.
+    /// Usually wait and try the same stage again. Some session failures use up an attempt.
     Ours(Ours),
     /// Back to the start with the findings. Counts as an attempt.
     Draft(Draft),
@@ -28,6 +28,8 @@ pub enum Ours {
     AgentStopped,
     /// The agent was still working at the end of its time.
     OutOfTime,
+    /// The model's provider refused what the job sent, not the agent itself.
+    ContentRefused,
     /// The model's provider wants money first, or the plan is used up. It goes on by itself once that changes.
     Unpaid,
     /// The agent has used what it may spend in a day. The operator set that, so nothing is wrong.
@@ -54,6 +56,7 @@ impl Ours {
             Self::Refused => "GitHub refused a request",
             Self::AgentStopped => "the agent ends without finishing",
             Self::OutOfTime => "the agent takes too long",
+            Self::ContentRefused => "the model's provider refused the content of the job",
             Self::Unpaid => "its account is out of money, or its plan is used up",
             Self::Spent => "it has used its money for the day",
             Self::Sandbox => "the sandbox can't start",
@@ -120,6 +123,18 @@ impl Issue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_old_agent_stopped_entry_is_read_as_a_refusal() {
+        let old = r#"{"kind":"failed","fault":{"whose":"ours","what":"agent_stopped"},"detail":"400","agent":"one"}"#;
+        assert!(matches!(
+            serde_json::from_str::<crate::Event>(old).unwrap(),
+            crate::Event::Failed {
+                fault: Fault::Ours(Ours::AgentStopped),
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn an_issue_that_never_says_when_it_is_done() {

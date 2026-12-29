@@ -817,6 +817,35 @@ fn an_empty_account_looks_like_a_broken_agent() {
 }
 
 #[test]
+fn a_provider_refusal_looks_like_a_broken_agent_or_leaks_its_text() {
+    for (error, what) in [
+        (
+            r#"{"code":-32603,"message":"Internal error: 400: conversation too long"}"#,
+            Ours::ContentRefused,
+        ),
+        (
+            r#"{"code":-32603,"message":"Internal error","data":{"response":{"httpStatusCode":400,"message":"refused_content"}}}"#,
+            Ours::ContentRefused,
+        ),
+        (
+            r#"{"code":-32603,"message":"Internal error: request took 1400 ms"}"#,
+            Ours::AgentStopped,
+        ),
+    ] {
+        let mut setup = Setup::new("echo new > new.txt", "Done");
+        setup.agent().env.push(("UNPAID".into(), error.into()));
+        let log = setup.dir.path().join("session.log");
+        let result = tracing::subscriber::with_default(shipru::log::json(fs::File::create(&log).unwrap()), || {
+            fault(setup.write())
+        });
+        assert_eq!(result.0, Fault::Ours(what), "{error}");
+        let log = fs::read_to_string(log).unwrap();
+        assert!(log.contains("the agent failed"));
+        assert!(!log.contains("conversation too long") && !log.contains("refused_content"));
+    }
+}
+
+#[test]
 fn a_plan_that_starts_again_by_itself_asks_a_person_for_money() {
     let mut setup = Setup::new("echo new > new.txt", "Done");
     let error = r#"{"code":-32003,"message":"You've hit your session limit","data":{"errorKind":"rate_limit"}}"#;
@@ -1173,6 +1202,72 @@ fn a_model_that_is_graded_by_its_own_tests_or_finds_the_answer() {
     // What was paid for once is not done again, except for whoever could not work.
     let again = run().len() - records.len();
     assert!(again <= 1, "{again} more");
+}
+
+#[test]
+fn a_refused_comparison_task_keeps_the_model_from_the_next_task() {
+    let act = r#"if grep -q 'Refuse this task' "$HOME/prompt"; then
+        reply '"error":{"code":-32603,"message":"400: conversation too long"}' >&3
+        continue
+    fi
+    echo yes > answer.txt"#;
+    let mut setup = Setup::new(act, "Done");
+    let origin = setup.dir.path().join("origin");
+    fs::create_dir(origin.join("tests")).unwrap();
+    fs::write(origin.join("answer.txt"), "yes\n").unwrap();
+    setup.publish("tests/answer.sh", "grep -qx yes answer.txt");
+    let commit = git(&origin, &["rev-parse", "HEAD"]);
+    let project = setup.shop.projects.get_mut("o/r").unwrap();
+    project.tests = vec!["tests".into()];
+    project.check =
+        r#"sh tests/answer.sh && echo '<testsuite><testcase name="answer"/></testsuite>' > "$REPORT""#.into();
+    let folder = setup.shop.dir;
+    let model = setup.shop.programs["fake"].model.clone();
+    let shop = Shop {
+        dir: folder.clone(),
+        source: Past(folder.clone()),
+        installed: setup.shop.installed,
+        programs: setup.shop.programs,
+        projects: setup.shop.projects,
+        rules: None,
+        tools: setup.shop.tools,
+        helper: None,
+        limits: setup.shop.limits,
+        stop: Arc::default(),
+        sound: HashMap::new().into(),
+        one_check: None,
+    };
+    let agents = [Agent {
+        name: "fake".into(),
+        family: "x".into(),
+        daily_cost: None,
+        daily_tokens: None,
+        not_for: vec![],
+    }];
+    let tasks: Vec<_> = serde_json::from_value(serde_json::json!([
+        {"issue": "o/r#1", "commit": commit.trim()},
+        {"issue": "o/r#2", "commit": commit.trim()},
+    ]))
+    .unwrap();
+    let read = |id: &ItemId| {
+        let mut issue = issue();
+        if id.number() == 1 {
+            issue.title = "Refuse this task".into();
+        }
+        Ok(issue)
+    };
+    let mut book = Book::open(&folder).unwrap();
+    compare::run(&setup.shop.source, read, &shop, &agents, &tasks, 2, &mut book).unwrap();
+    assert_eq!(book.records.len(), 3, "one refusal and two graded sittings");
+    let refusal = serde_json::to_value(&book.records[0]).unwrap();
+    assert!(refusal["solved"].is_null());
+    assert_eq!(
+        refusal["fault"],
+        serde_json::to_value(Fault::Ours(Ours::ContentRefused)).unwrap()
+    );
+    let comparison = Comparison::of(&book.records, &BTreeMap::from([("fake".into(), model)]));
+    assert_eq!(comparison.tasks, 1);
+    assert_eq!((comparison.models[0].solved, comparison.models[0].tried), (2, 2));
 }
 
 #[test]

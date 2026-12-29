@@ -78,7 +78,7 @@ enum Command {
         #[arg(long, default_value = ".")]
         code: PathBuf,
     },
-    /// Say whether Shipru is running, and what it is doing. It fails if it is not running or stuck
+    /// Say what Shipru is doing. It fails if Shipru is down or stuck, and only warns of an agent that keeps failing
     Status,
     /// Begin no new issue, but finish those that were begun. It works at once, also on a Shipru that is running
     Pause,
@@ -265,6 +265,16 @@ fn status(ledger: &Path, pause_file: &Path) -> Result<(), Box<dyn Error>> {
     }
     if pause_file.exists() {
         println!("Paused. No new issue is begun until `shipru resume`.");
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    let agents = reader
+        .failing_agents(now)
+        .map_err(|_| "ledger::Error in Reader::failing_agents")?;
+    // Not a failure of Shipru, whose other agents work on. A deploy that asks for one would undo the very release
+    // that repairs the agent.
+    for (agent, count, what) in agents {
+        let error = format!("Agent {agent:?} failed in {count} sessions (last failure: {what:?})");
+        warn!(error, "an agent keeps failing");
     }
     match Reader::seen(ledger)? {
         None => Err("Shipru is not running".into()),

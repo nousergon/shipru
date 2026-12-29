@@ -1347,6 +1347,31 @@ fn the_only_reviewer_is_asked_for_ever_when_it_runs_out_of_time() {
 }
 
 #[test]
+fn a_refused_review_is_repeated_forever_or_its_reason_is_not_safe_to_tell() {
+    let setup = Setup::new();
+    let mut failure = ours(Ours::ContentRefused);
+    failure.detail = "private refusal text".into();
+    setup.world.state().reviews = vec![Err(failure); 3];
+    setup.drive();
+    assert_eq!(setup.world.state().asked[1..], ["two reviews c1", "three reviews c1"]);
+    assert_eq!(setup.item().stage, Stage::Stopped);
+    setup.drive();
+    let state = setup.world.state();
+    assert_eq!(state.comments.len(), 1);
+    assert!(state.comments[0].contains(Ours::ContentRefused.words()));
+    assert!(!state.comments[0].contains("private refusal text"));
+    let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+    assert_eq!(
+        reader.last_failure(&id()).unwrap().as_deref(),
+        Some(Ours::ContentRefused.words())
+    );
+    assert!(reader.entries().unwrap().iter().any(|entry| matches!(
+        &entry.event,
+        Event::Failed { fault: Fault::Ours(Ours::ContentRefused), detail, .. } if detail == "private refusal text"
+    )));
+}
+
+#[test]
 fn a_reviewer_timeout_leaves_the_next_reviewer_waiting() {
     let setup = Setup::new();
     setup.world.state().reviews = vec![Ok(Verdict::Pass), Err(ours(Ours::OutOfTime))];
@@ -1371,6 +1396,25 @@ fn a_model_that_is_down_is_blamed_on_the_item() {
     setup.world.state().writes = vec![ours(Ours::Credential), ours(Ours::Credential)];
     setup.drive();
     assert_eq!((setup.item().stage, setup.item().failed_drafts), (Stage::Drafting, 0));
+}
+
+#[test]
+fn a_refused_draft_is_repeated_past_the_attempt_limit() {
+    let setup = Setup::new();
+    let mut failure = ours(Ours::ContentRefused);
+    failure.detail = "private refusal text".into();
+    setup.world.state().writes = vec![failure; setup.settings.attempts as usize + 1];
+    setup.drive();
+    let item = setup.item();
+    assert_eq!(
+        (item.stage, item.failed_drafts),
+        (Stage::Stopped, setup.settings.attempts)
+    );
+    let state = setup.world.state();
+    assert_eq!(state.writes.len(), 1);
+    assert!(state.asked.iter().all(|asked| !asked.contains("private refusal text")));
+    assert!(state.comments[0].contains(Ours::ContentRefused.words()));
+    assert!(!state.comments[0].contains("private refusal text"));
 }
 
 #[test]
@@ -2252,6 +2296,28 @@ fn an_agent_that_can_not_start_in_one_repository_rests_for_all() {
     assert_eq!(next(Ours::AgentStopped), ["one", "two", "one"]);
     // A refused sign-in is refused everywhere.
     assert_eq!(next(Ours::Credential), ["one", "two", "two"]);
+}
+
+#[test]
+fn a_refused_request_rests_the_agent_for_other_items() {
+    let mut setup = Setup::new();
+    setup.settings.repos.push("acme/lib".into());
+    let same_repo = "acme/app#2".parse::<ItemId>().unwrap();
+    let other_repo = "acme/lib#1".parse::<ItemId>().unwrap();
+    {
+        let mut state = setup.world.state();
+        let issue = state.issues[&id()].clone();
+        state.issues.insert(same_repo.clone(), issue.clone());
+        state.issues.insert(other_repo.clone(), issue);
+        state.writes = vec![ours(Ours::ContentRefused)];
+    }
+    let engine = setup.engine();
+    engine.admit().unwrap();
+    for item in [id(), same_repo, other_repo] {
+        assert_eq!(engine.step(&item).unwrap(), Next::Again);
+        setup.world.state().wrote.clear();
+    }
+    assert_eq!(setup.world.state().asked, ["one writes, told None"; 3]);
 }
 
 #[test]
