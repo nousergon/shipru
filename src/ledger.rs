@@ -10,7 +10,7 @@ use std::{
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::Value;
-use shipru_core::{Event, Illegal, Item, ItemId, Stage};
+use shipru_core::{Event, Fault, Illegal, Item, ItemId, Ours, Stage};
 
 /// One row, with the item as it was after it.
 #[derive(Debug, Clone)]
@@ -277,14 +277,23 @@ impl Reader {
         Ok(found)
     }
 
-    /// What went wrong last, in words. They can hold what an outside program said, so they never go into the log.
+    /// What went wrong last, for `shipru try`. A provider's refusal can repeat the job, so only the ledger keeps it.
     pub fn last_failure(&self, id: &ItemId) -> Result<Option<String>, Error> {
         let failure = self.0.query_row(
-            "SELECT event ->> 'detail' FROM entry WHERE item = ?1 AND kind = 'failed' ORDER BY seq DESC LIMIT 1",
+            "SELECT event FROM entry WHERE item = ?1 AND kind = 'failed' ORDER BY seq DESC LIMIT 1",
             [id.to_string()],
-            |row| row.get(0),
+            |row| row.get::<_, String>(0),
         );
-        Ok(failure.optional()?)
+        let Some(failure) = failure.optional()? else {
+            return Ok(None);
+        };
+        match serde_json::from_str::<Event>(&failure) {
+            Ok(Event::Failed { fault, detail, .. }) => Ok(Some(match fault {
+                Fault::Ours(Ours::ContentRefused) => Ours::ContentRefused.words().into(),
+                _ => detail,
+            })),
+            _ => Err(Error::Damaged("a failed entry could not be read".into())),
+        }
     }
 
     /// What an agent used lately. It counts only what the agent reported.
