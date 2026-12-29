@@ -1063,6 +1063,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             return Ok(Next::Later);
         };
 
+        info!(item = %id, agent = reviewer.name, "a review begins");
         let session = self.workshop.review(id, issue, head, &reviewer.name, allowance.budget);
         let verdict = self.finish(id, &reviewer.name, session);
         drop(allowance);
