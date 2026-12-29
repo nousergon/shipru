@@ -91,6 +91,8 @@ family = "openai"
 # If it uses the router too, by settings of its own, it has to be allowed to reach it. Another host can
 # stand here too, such as "example.com" or "example.com:8443".
 # hosts = ["router"]
+# Variables for the agent alone. {router} stands for the scheme, host and port of the router above, {router_key} for its key.
+# set = { OPENAI_BASE_URL = "{router}/v1", OPENAI_API_KEY = "{router_key}" }
 
 # While this program fails, the agent begins nothing new. For a plan with a limit of its own, it can look at how much of
 # that is used.
