@@ -1,5 +1,6 @@
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
+use serde_json::Value;
 use shipru::{
     config::{Config, Error},
     sandbox::Host,
@@ -24,6 +25,7 @@ fn shop_of(config: &Config, has: impl Fn(&str) -> bool) -> Result<Shop<()>, Erro
     }
     let variable = |name: &str| match name {
         "PATH" => Some(bin.path().display().to_string()),
+        "EMPTY" => Some(String::new()),
         _ if !has(name) => None,
         _ => Some(format!("the {name}")),
     };
@@ -101,18 +103,41 @@ fn a_model_that_can_reach_more_than_its_router() {
     assert!(shop.projects.contains_key("owner/name"));
 }
 
+/// The settings with Codex sent through the router.
+fn through(more: &str) -> String {
+    WHOLE
+        .replace(
+            "[agents.codex]",
+            &format!("[agents.codex]\nrouter_path = \"/codex\"\n{more}"),
+        )
+        .replace("[router]", "[router]\nkey_header = \"x-key\"")
+}
+
 #[test]
-fn an_agent_that_uses_the_router_too_can_not_reach_it_or_every_agent_can() {
-    let hosts = |text: &str| shop(text).unwrap().programs["codex"].hosts.clone();
-    let named = WHOLE.replace("[agents.codex]", "[agents.codex]\nhosts = [\"router\"]");
-    let router = |url| named.replace("http://localhost:4000/v1", url);
-    assert!(!hosts(WHOLE).iter().any(|host| host.port == 4000));
-    assert!(hosts(&named).iter().any(|host| host.port == 4000));
+fn an_agent_sent_through_the_router_asks_elsewhere_or_can_not_reach_it() {
+    let codex = |text: &str| {
+        let program = shop(text).unwrap().programs["codex"].clone();
+        (program.hosts, HashMap::<_, _>::from_iter(program.env))
+    };
+    let address = |env: &HashMap<String, String>| {
+        let settings: Value = serde_json::from_str(&env["CODEX_CONFIG"]).unwrap();
+        let provider = &settings["model_providers"]["router"];
+        assert_eq!(provider["env_http_headers"]["x-key"], "ROUTER_KEY");
+        provider["base_url"].as_str().unwrap().to_owned()
+    };
+    assert!(!codex(WHOLE).0.iter().any(|host| host.port == 4000));
+    let (hosts, env) = codex(&through(""));
+    assert!(hosts.iter().any(|host| host.port == 4000));
+    assert_eq!(address(&env), "http://localhost:4000/codex");
+    assert_eq!(env["ROUTER_KEY"], "the ROUTER_KEY");
+    let router = |url| through("").replace("http://localhost:4000/v1", url);
     let example = Host {
         name: "example.com".into(),
         port: 443,
     };
-    assert!(hosts(&router("https://me:secret@Example.com?key=secret")).contains(&example));
+    let (hosts, env) = codex(&router("https://me:secret@Example.com?key=secret"));
+    assert!(hosts.contains(&example));
+    assert_eq!(address(&env), "https://example.com:443/codex");
     for wrong in [
         "example.com?key=secret",
         "://me:secret@example.com:443",
@@ -121,6 +146,41 @@ fn an_agent_that_uses_the_router_too_can_not_reach_it_or_every_agent_can() {
     ] {
         let said = refusal(&router(wrong));
         assert!(said.contains("url of [router]") && !said.contains("secret"), "{said}");
+    }
+}
+
+#[test]
+fn claude_sent_through_the_router_without_its_key() {
+    let claude = "runs = \"claude\"\ncommand = [\"pi\"]";
+    let env = shop(&through(claude)).unwrap().programs["codex"].env.clone();
+    for (name, value) in [
+        ("ANTHROPIC_BASE_URL", "http://localhost:4000/codex"),
+        ("ANTHROPIC_CUSTOM_HEADERS", "x-key: the ROUTER_KEY"),
+        ("ROUTER_KEY", "the ROUTER_KEY"),
+    ] {
+        assert!(env.contains(&(name.into(), value.into())), "{env:?}");
+    }
+}
+
+#[test]
+fn a_router_path_that_can_not_work_is_found_only_by_the_agent() {
+    let whole = through("");
+    for (text, says) in [
+        (whole.replace("\"/codex\"", "\"codex\""), "begin with a slash"),
+        (whole.replace("key_header = \"x-key\"", ""), "needs a key_header"),
+        (whole.replace("x-key", "x-key: a"), "isn't the name of a header"),
+        (
+            whole.replace("key_env = \"ROUTER_KEY\"", "key_env = \"EMPTY\""),
+            "the variable EMPTY",
+        ),
+        (
+            through("env = [\"CODEX_CONFIG\"]"),
+            "gets CODEX_CONFIG from its router_path",
+        ),
+        (through("runs = \"mine\"\ncommand = [\"pi\"]"), "only claude and codex"),
+    ] {
+        let said = refusal(&text);
+        assert!(said.contains(says), "{said}");
     }
 }
 

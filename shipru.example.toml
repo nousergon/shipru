@@ -84,13 +84,17 @@ tools = ["/home/me/.cargo", "/home/me/.rustup"]
 [router]
 url = "http://localhost:4000/v1"
 key_env = "ROUTER_KEY"
+# Only for an agent with a `router_path`, below: the header in which it shows the key.
+# key_header = "x-litellm-api-key"
 
 # Uses your own Codex sign-in.
 [agents.codex]
 family = "openai"
-# If it uses the router too, by settings of its own, it has to be allowed to reach it. Another host can
-# stand here too, such as "example.com" or "example.com:8443".
-# hosts = ["router"]
+# If the router serves Codex's own protocol, or Claude Code's, this is the path. The agent then asks its models there, and
+# still needs its own sign-in.
+# router_path = "/backend-api/codex"
+# More hosts that it may reach, such as "example.com" or "example.com:8443".
+# hosts = ["example.com"]
 
 # While this program fails, the agent begins nothing new. For a plan with a limit of its own, it can look at how much of
 # that is used.
