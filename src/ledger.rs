@@ -148,23 +148,6 @@ impl Reader {
         Ok(waiting)
     }
 
-    /// The other pull requests offered for review that close one of the issues that this one closes.
-    pub fn rivals(&self, id: &ItemId) -> Result<Vec<ItemId>, Error> {
-        let mut others = self.0.prepare_cached(
-            "SELECT DISTINCT e.item FROM entry AS e, json_each(e.event, '$.closes') AS issue
-             WHERE e.kind = 'offered' AND e.item != ?1 AND issue.value IN (
-                 SELECT own.value FROM entry, json_each(entry.event, '$.closes') AS own
-                 WHERE entry.item = ?1 AND entry.kind = 'offered'
-             )",
-        )?;
-        let rows = others.query_map([id.to_string()], |row| row.get::<_, String>(0))?;
-        Ok(rows
-            .collect::<Result<Vec<_>, _>>()?
-            .iter()
-            .filter_map(|id| id.parse().ok())
-            .collect())
-    }
-
     /// Whether this commit was once the newest of an item.
     pub fn has_head(&self, id: &ItemId, head: &str) -> Result<bool, Error> {
         Ok(self.0.query_row(

@@ -837,7 +837,7 @@ fn a_review_by_the_family_that_wrote_it_or_for_a_stranger() {
                     "userContentEdits": edits,
                     "commits": { "nodes": [{ "commit": { "message": message } }] },
                     "closingIssuesReferences": { "nodes": [{
-                        "url": "https://github.com/o/r/issues/7", "title": "It is broken", "body": "Badly", "userContentEdits": closed,
+                        "title": "It is broken", "body": "Badly", "userContentEdits": closed,
                         "timelineItems": { "nodes": [] },
                     }] },
                 });

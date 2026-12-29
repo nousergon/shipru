@@ -558,7 +558,6 @@ fn offer(head: &str, label: &str) -> Offer {
         head: head.into(),
         follow: false,
         families: vec!["red".into(), "blue".into()],
-        closes: vec!["issue 7".into()],
     }
 }
 
@@ -716,7 +715,6 @@ fn a_verdict_that_the_operators_program_never_gets_or_that_names_the_wrong_revie
         head: "p1".into(),
         follow: false,
         families: vec!["red".into(), "blue".into()],
-        closes: vec![],
     });
     setup.world.state().reviews = vec![Ok(Verdict::Fail {
         findings: vec![Finding {
@@ -908,60 +906,6 @@ fn a_pull_request_that_was_turned_down_twice_is_reviewed_for_ever_or_a_wrong_fin
         setup.drive();
         assert_eq!(setup.world.state().asked.last().unwrap(), asked);
     }
-}
-
-#[test]
-fn an_issue_whose_versions_all_fail_gets_one_new_pull_request_after_the_other() {
-    let inbox = tiny_http::Server::http("127.0.0.1:0").unwrap();
-    let mut setup = Setup::new();
-    setup.world.state().issues.clear();
-    let give_up = |number: u32| {
-        let mut ledger = Ledger::open(&setup.dir.path().join("shipru.db")).unwrap();
-        for _ in 0..2 {
-            let offered = Event::Offered {
-                label: "1".into(),
-                labels: vec![],
-                head: "o1".into(),
-                families: vec![],
-                closes: vec!["issue 7".into()],
-            };
-            let failed = Event::Failed {
-                fault: Fault::Draft(Draft::ReviewFindings),
-                detail: "wrong".into(),
-                agent: Some("two".into()),
-            };
-            let answered = Event::Answered {
-                head: "o1".into(),
-                label: None,
-            };
-            for event in [offered, failed, answered] {
-                ledger
-                    .record(&format!("acme/app#{number}").parse().unwrap(), &event)
-                    .unwrap();
-            }
-        }
-    };
-    give_up(100);
-    for (head, words) in [("p1", "a:3: b"), ("p2", "write that as a new issue")] {
-        let mut offer = offer(head, head);
-        offer.families = vec!["red".into()];
-        setup.world.state().offer = Some(offer);
-        setup.world.state().reviews = vec![fail("b")];
-        setup.drive();
-        assert!(setup.world.state().comments.last().unwrap().contains(words));
-    }
-
-    // The third one isn't even read, and a person hears of it.
-    let asked = setup.world.state().asked.len();
-    give_up(101);
-    setup.world.state().offer = Some(offer("p3", "p3"));
-    setup.alerts = Some(format!("http://{}", inbox.server_addr()));
-    let told = heard(&inbox, || {
-        setup.drive();
-    });
-    assert!(told.concat().contains("stopped_turned_down"), "{told:?}");
-    let state = setup.world.state();
-    assert_eq!((setup.item().stage, state.asked.len()), (Stage::Stopped, asked));
 }
 
 #[test]
@@ -1453,7 +1397,6 @@ fn a_review_that_others_asked_for_waits_until_a_draft_ends() {
             head: "p1".into(),
             follow: false,
             families: vec!["red".into()],
-            closes: vec![],
         });
         engine.admit().unwrap();
         let answered = (0..500).any(|_| {

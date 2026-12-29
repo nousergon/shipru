@@ -97,8 +97,6 @@ pub struct Offer {
     pub follow: bool,
     /// Whose models wrote it, as far as its own words tell.
     pub families: Vec<String>,
-    /// The addresses of the issues it closes.
-    pub closes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -641,9 +639,6 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             return Ok(Next::Again);
         }
         if item.stage == Stage::Reviewing {
-            if self.rivals_turned_down(id)? >= VERSIONS {
-                return self.stop(id, item, StopReason::TurnedDown);
-            }
             // Asked again about the same commit, another reviewer judges whether the findings are right.
             if self.is_turned_down(item) && item.turned_down.iter().all(|one| one.head != head) {
                 return self.stop(id, item, StopReason::TurnedDown);
@@ -652,9 +647,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         }
         let mark = format!("review-{}-{head}", item.label);
         let (word, text) = match &item.findings {
-            Some(findings) if self.is_turned_down(item) => {
-                ("FAIL", format!("{findings}\n\n{}", self.instead(id, item)?))
-            }
+            Some(findings) if self.is_turned_down(item) => ("FAIL", format!("{findings}\n\n{ANEW}")),
             Some(findings) => ("FAIL", findings.clone()),
             None => ("PASS", self.reviewed(item, &[])),
         };
@@ -1055,22 +1048,6 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         item.turned_down.len() >= self.settings.review_rounds
     }
 
-    /// How many other pull requests for the same issue have had all their reviews.
-    fn rivals_turned_down(&self, id: &ItemId) -> Result<usize, Interrupted> {
-        let rivals = self.ledger().rivals(id)?;
-        let mut count = 0;
-        for rival in rivals {
-            count += usize::from(self.item(&rival)?.is_some_and(|rival| self.is_turned_down(&rival)));
-        }
-        Ok(count)
-    }
-
-    /// What the author of a pull request is to do instead of another repair.
-    fn instead(&self, id: &ItemId, item: &Item) -> Result<&'static str, Interrupted> {
-        let versions = self.rivals_turned_down(id)? + usize::from(self.is_turned_down(item));
-        Ok(if versions < VERSIONS { ANEW } else { RETHINK })
-    }
-
     fn changes_workflows(&self, id: &ItemId, head: &str) -> Result<bool, Interrupted> {
         let known = self.workshop.changes_workflows(id, head);
         known.map_err(|failure| Interrupted::Failed(failure, None))
@@ -1291,7 +1268,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         let mark = format!("stopped-{}", item.label);
         let findings = if why == StopReason::TurnedDown {
             let all = item.turned_down.iter().map(|one| one.findings.as_str());
-            Some(all.collect::<Vec<_>>().join("\n")).filter(|text| !text.is_empty())
+            Some(all.collect::<Vec<_>>().join("\n"))
         } else {
             item.findings.clone()
         };
@@ -1304,8 +1281,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             None => String::new(),
         };
         let text = if item.offered.is_some() && why == StopReason::TurnedDown {
-            let instead = self.instead(id, item)?;
-            format!("This version gets no further review.{last}\n\n{instead}")
+            format!("This version gets no further review.{last}\n\n{ANEW}")
         } else {
             explain(why, &last)
         };
@@ -1315,11 +1291,9 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             || self.hub.has_comment(id, &mark),
             || self.hub.comment(id, &mark, &text).map(|()| true),
         )?;
-        // The author of a version that was turned down starts again. Once the issue has had its versions, a person has
-        // to act.
-        let theirs = item.offered.is_some() && why == StopReason::TurnedDown && self.rivals_turned_down(id)? < VERSIONS;
         self.record(id, &Event::Stopped { why })?;
-        if !theirs {
+        // Its author is told on the pull request, and nobody else has to act.
+        if item.offered.is_none() || why != StopReason::TurnedDown {
             self.alerts.stopped(&id.to_string(), why);
         }
         Ok(Next::Finished)
@@ -1413,7 +1387,6 @@ fn offered(offer: Offer) -> Event {
         labels: offer.issue.labels,
         head: offer.head,
         families: offer.families,
-        closes: offer.closes,
     }
 }
 
@@ -1424,12 +1397,6 @@ fn introduce(id: &ItemId) -> String {
         id.issue()
     )
 }
-
-/// How many versions of a change may be turned down before the issue itself is the problem.
-const VERSIONS: usize = 2;
-
-const RETHINK: &str = "Reviews turned down more than one version of what this issue asks for, so no other version is \
-                       reviewed. Think the issue through again or split it, and write that as a new issue.";
 
 /// What the author of a pull request reads once its reviews are used up.
 const ANEW: &str = "Reviews turned this version down as often as they may, so another repair is not reviewed. Start again from \
