@@ -49,7 +49,7 @@ Your issues can be in Linear too: see `[linear]` in [shipru.example.toml](shipru
 | `shipru status` | Say what Shipru is doing. It fails if Shipru is down or stuck, or an agent keeps failing sessions |
 | `shipru log` | Show everything that happened to one issue |
 | `shipru pause` | Begin no new issue, but finish those that were begun. `shipru resume` ends it |
-| `shipru metrics` | Show what was done, how well and at what cost. `--json` is for other programs, and `--prometheus` for Prometheus and Grafana |
+| `shipru metrics` | Show what was done, how well and at what cost, plus how many issues are ready to start or resume and how many drafts await review. `--json` is for other programs, and `--prometheus` for Prometheus and Grafana |
 | `shipru dashboard` | All of that on a page in your browser. Only who has the address it prints can open it |
 | `shipru compare` | Let your models solve tasks you solved before, and grade them with your own tests |
 | `shipru verify` | Prove that no item was lost, and count the items in each stage                  |

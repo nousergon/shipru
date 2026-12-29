@@ -33,7 +33,7 @@ pub struct Round {
     pub ended: Option<u64>,
     /// It is somebody else's pull request, and only its review was asked for.
     pub offered: bool,
-    pub stage: &'static str,
+    pub stage: Stage,
     pub why: Option<StopReason>,
     /// What keeps it from going on, and how often in a row it did. It is our fault, not the item's.
     pub trouble: Option<Ours>,
@@ -122,6 +122,8 @@ pub struct Total {
     pub stopped: u32,
     pub withdrawn: u32,
     pub unfinished: u32,
+    /// Issues ready to begin or go back to work now.
+    pub ready: u32,
     /// Our drafts that are in the review stage now.
     pub awaiting_review: u32,
     /// Seconds in the review stage for the longest current wait, if any.
@@ -265,7 +267,7 @@ impl Round {
             taken: entry.at,
             ended: None,
             offered: entry.after.offered.is_some(),
-            stage: entry.after.stage.name(),
+            stage: entry.after.stage,
             why: None,
             trouble: None,
             tries: 0,
@@ -294,7 +296,7 @@ impl Round {
 
     fn note(&mut self, entry: &Entry, until: u64) {
         let stage = entry.after.stage;
-        let before = std::mem::replace(&mut self.stage, stage.name());
+        let before = std::mem::replace(&mut self.stage, stage);
         if stage == Stage::Reviewing {
             self.reviewing_since.get_or_insert(entry.at);
         } else {
@@ -350,7 +352,7 @@ impl Round {
                 self.faults.add(*fault);
                 self.failures.push(Failed {
                     at: entry.at,
-                    stage: before,
+                    stage: before.name(),
                     fault: *fault,
                     agent: agent.clone(),
                 });
@@ -388,12 +390,15 @@ impl fmt::Display for Metrics {
             stopped,
             withdrawn,
             unfinished,
+            ready,
+            awaiting_review,
             ..
         } = self.total;
         writeln!(
             out,
             "{taken} taken: {landed} landed ({unaided} unaided), {already_done} already done, {stopped} stopped, {withdrawn} withdrawn, {unfinished} unfinished. {redone} begun anew"
         )?;
+        writeln!(out, "{ready} ready, {awaiting_review} awaiting review")?;
         let Faults { ours, draft, issue } = self.total.faults;
         writeln!(out, "Failures: {ours} ours, {draft} the draft's, {issue} the issue's")?;
         if let Some(seconds) = self.total.median_seconds_to_land {
@@ -572,23 +577,29 @@ fn total(rounds: &[Round], now: u64) -> Total {
         round.sessions.iter().for_each(|work| total.used.add(work));
         total.faults.ours += round.faults.ours;
         if round.offered {
-            total.reviewed += u32::from(round.stage == Stage::Reviewed.name());
+            total.reviewed += u32::from(round.stage == Stage::Reviewed);
             continue;
         }
-        if let Some(since) = round.reviewing_since {
-            total.awaiting_review += 1;
-            let seconds = now.saturating_sub(since) / 1000;
-            total.longest_review_wait_seconds = total.longest_review_wait_seconds.max(Some(seconds));
+        match round.stage {
+            Stage::Ready => total.ready += 1,
+            Stage::Reviewing => {
+                total.awaiting_review += 1;
+                if let Some(since) = round.reviewing_since {
+                    let seconds = now.saturating_sub(since) / 1000;
+                    total.longest_review_wait_seconds = total.longest_review_wait_seconds.max(Some(seconds));
+                }
+            }
+            _ => {}
         }
         total.taken += 1;
         total.unaided += u32::from(round.unaided);
         total.redone += u32::from(round.redone);
-        let landed = round.stage == Stage::Landed.name();
+        let landed = round.stage == Stage::Landed;
         *(match round.stage {
-            _ if landed => &mut total.landed,
-            stage if stage == Stage::AlreadyDone.name() => &mut total.already_done,
-            stage if stage == Stage::Stopped.name() => &mut total.stopped,
-            stage if stage == Stage::Withdrawn.name() => &mut total.withdrawn,
+            Stage::Landed => &mut total.landed,
+            Stage::AlreadyDone => &mut total.already_done,
+            Stage::Stopped => &mut total.stopped,
+            Stage::Withdrawn => &mut total.withdrawn,
             _ => &mut total.unfinished,
         }) += 1;
         let stands = round.aged.and_then(Aged::stands);
@@ -629,10 +640,10 @@ fn models(rounds: &[Round]) -> Vec<Model> {
             .versions
             .last()
             // Nothing to change says nothing about how well a model writes.
-            .filter(|_| round.ended.is_some() && round.stage != Stage::AlreadyDone.name());
+            .filter(|_| round.ended.is_some() && round.stage != Stage::AlreadyDone);
         if let Some(known) = last.and_then(|last| models.get_mut(&(last.model.clone(), false))) {
             known.ended += 1;
-            known.landed += u32::from(round.stage == Stage::Landed.name());
+            known.landed += u32::from(round.stage == Stage::Landed);
             let stands = round.aged.and_then(Aged::stands);
             known.aged += u32::from(stands.is_some());
             known.standing += u32::from(stands == Some(true));
@@ -689,6 +700,44 @@ mod tests {
             removed: 3,
             answers: String::new(),
         }
+    }
+
+    #[test]
+    fn drafts_sent_back_from_review_are_missing_from_the_ready_count() {
+        let admitted = Event::Admitted {
+            label: "1".into(),
+            labels: vec![],
+        };
+        let in_review = [
+            admitted.clone(),
+            Event::Started {
+                writer: "a".into(),
+                wishes: 0,
+                anew: false,
+            },
+            committed("a"),
+            Event::CheckPassed { head: "a".into() },
+        ];
+        let mut all = entries("o/r#1", &[admitted]);
+        all.extend(entries("o/r#2", &in_review));
+        let mut sent_back = in_review.to_vec();
+        sent_back.push(Event::Failed {
+            fault: Fault::Draft(Draft::ReviewFindings),
+            detail: String::new(),
+            agent: None,
+        });
+        all.extend(entries("o/r#3", &sent_back));
+
+        let metrics = Metrics::of(&all, 0, 9000);
+        let json = serde_json::to_value(&metrics).unwrap();
+        assert_eq!(json["total"]["ready"], 2);
+        assert_eq!(json["total"]["awaiting_review"], 1);
+        assert!(metrics.to_string().contains("2 ready, 1 awaiting review"));
+    }
+
+    #[test]
+    fn an_empty_ledger_counts_phantom_ready_work() {
+        assert_eq!(Metrics::of(&[], 0, 9000).total.ready, 0);
     }
 
     #[test]
