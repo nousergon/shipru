@@ -58,6 +58,8 @@ pub enum Event {
     Approved { head: String, by: String },
     /// The user's settings ask for no review of this commit.
     ReviewSkipped { head: String, why: Unreviewed },
+    /// The pull request's label asks to review a commit excused by the issue's label.
+    ReviewRequested { head: String },
     /// The newest code was merged into a reviewed change, because GitHub takes only changes that have it.
     /// It is a new commit, so it is checked and reviewed again.
     CaughtUp { head: String },
