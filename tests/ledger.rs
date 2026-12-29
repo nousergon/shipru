@@ -200,7 +200,10 @@ fn offers_from_before_base_branches_were_recorded_fail_to_reopen() {
         .unwrap();
     let ledger = Ledger::open(&path).unwrap();
     let offer = ledger.item(&item(1)).unwrap().unwrap();
-    assert_eq!((offer.stage, offer.base, offer.off_default), (Stage::Reviewing, None, false));
+    assert_eq!(
+        (offer.stage, offer.base, offer.off_default),
+        (Stage::Reviewing, None, false)
+    );
 }
 
 #[test]

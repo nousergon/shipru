@@ -415,7 +415,10 @@ impl Item {
             {
                 let mut refusals = item.refusals.clone();
                 refusals.push((head.clone(), *pull, reason.clone()));
-                Ok(Self { refusals, ..item.clone() })
+                Ok(Self {
+                    refusals,
+                    ..item.clone()
+                })
             }
             (Stage::Landing, Event::Told { head, pull }) if same_head(head) => Ok(Self {
                 told: Some(*pull),

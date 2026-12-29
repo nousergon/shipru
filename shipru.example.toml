@@ -15,10 +15,10 @@ folder = "shipru-data"
 # A program of yours that gets the verdict on each pull request, for rules that want it from an account of its own. For one
 # that Shipru didn't open it takes the place of the comment. A draft of Shipru's own that fails only goes back to its writer. It runs outside the sandbox, with these variables:
 # REPO, PULL, HEAD, VERDICT (PASS or FAIL), REVIEWER (a family), WRITERS (families, none for a person) and TEXT.
-# Exit 0 to accept, or 65 (BSD EX_DATAERR) to refuse permanently. On refusal, stdout is a public reason, up to 2,000
-# characters: do not put secrets there. Stderr is discarded. Shipru comments on the pull request or stops its own
-# draft and comments on the issue. Other failures are retried and block a merge. After a crash before the answer is
-# recorded, the program may get the same verdict again.
+# Exit 0 to accept, or 65 (BSD EX_DATAERR) to refuse permanently for this pull request and head. On refusal, the first
+# 2,000 characters of stdout are public. Keep secrets out of stdout. Shipru discards stderr.
+# Shipru comments on the pull request or stops its own draft and comments on the issue. Other failures are retried
+# and block a merge. After a crash before the answer is recorded, the program may get the same verdict again.
 # verdict_command = ["/usr/local/bin/pass-on-the-verdict"]
 # Tells you if fewer issues than this were finished in 24 hours while others waited all that time. It needs `alerts_env`,
 # the name of a variable that holds a web address, such as a Slack webhook.

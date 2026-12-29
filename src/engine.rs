@@ -698,7 +698,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             Some(Delivery::Refused(reason)) => {
                 let reason = refused(&reason);
                 let text = format!("{comment}\n\nThe verdict could not be passed on. {reason}");
-                self.comment_once(id, &format!("verdict-refused-{head}"), &text)?;
+                self.comment_once(id, &mark, &text)?;
             }
             None => self.comment_once(id, &mark, &comment)?,
         }

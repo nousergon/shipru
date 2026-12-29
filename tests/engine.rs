@@ -787,7 +787,9 @@ fn a_refused_draft_of_our_own_stops_with_the_reason() {
     let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
     assert!(matches!(
         reader.entries().unwrap().last().unwrap().event,
-        Event::Stopped { why: StopReason::VerdictRefused }
+        Event::Stopped {
+            why: StopReason::VerdictRefused
+        }
     ));
 }
 
@@ -817,6 +819,8 @@ fn a_corrected_base_branch_gets_its_review() {
     {
         let mut state = setup.world.state();
         state.pushed = Some(fixed);
+        state.tells = true;
+        state.refusal = Some("No such check".into());
         state.reviews = vec![Ok(Verdict::Fail {
             findings: vec![Finding {
                 file: "a".into(),
@@ -831,6 +835,17 @@ fn a_corrected_base_branch_gets_its_review() {
     assert_eq!(state.comments.len(), 2);
     assert!(state.comments[1].contains("PASS at head p1"));
     assert_eq!(setup.item().base_change.as_deref(), Some("B3"));
+    drop(state);
+
+    // A new review gets its own comment, even though the program still refuses this head.
+    let mut again = offer("p1", "1");
+    again.base_change = Some("B5".into());
+    setup.world.state().offer = Some(again);
+    setup.drive();
+    let state = setup.world.state();
+    assert_eq!(state.told.len(), 1);
+    assert_eq!(state.comments.len(), 3);
+    assert!(state.comments[2].contains("No such check"));
 }
 
 #[test]
