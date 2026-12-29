@@ -18,7 +18,7 @@ use shipru_core::{
     Action, Cancelled, Draft, Event, Fault, Item, ItemId, LINEAR, MergedBy, Ours, Review, Stage, StopReason,
     Unreviewed, Verdict, Work,
 };
-use tracing::{field::debug, info, warn};
+use tracing::{error, field::debug, info, warn};
 
 use crate::{
     alert::Alerts,
@@ -366,6 +366,11 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
 
     /// Works until `stop` is set. A ledger that can't be trusted ends it at once.
     pub fn run(&self, stop: &AtomicBool) -> Result<(), ledger::Error> {
+        let newer = self.ledger().newer().clone();
+        if !newer.is_empty() {
+            let newer: Vec<_> = newer.iter().map(ToString::to_string).collect();
+            error!(items = ?newer, "a newer release wrote about them what this one can't read, so they are left alone");
+        }
         let queue = Queue::default();
         std::thread::scope(|scope| {
             let workers: Vec<_> = (0..self.settings.reviews + self.settings.parallel.max(1))
@@ -479,7 +484,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         Ok(())
     }
 
-    fn take_in(&self, ready: Vec<(ItemId, Issue)>, offers: Vec<(ItemId, Offer)>) -> Result<(), ledger::Error> {
+    fn take_in(&self, mut ready: Vec<(ItemId, Issue)>, mut offers: Vec<(ItemId, Offer)>) -> Result<(), ledger::Error> {
+        let newer = self.ledger().newer().clone();
+        ready.retain(|(id, _)| !newer.contains(id));
+        offers.retain(|(id, _)| !newer.contains(id));
         for (id, issue) in ready {
             if issue.blocked {
                 continue;
@@ -1064,7 +1072,11 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         let rivals = self.ledger().rivals(id)?;
         let mut count = 0;
         for rival in rivals {
-            count += usize::from(self.item(&rival)?.is_some_and(|rival| self.is_turned_down(&rival)));
+            count += usize::from(match self.item(&rival) {
+                // Nobody here can tell, and one review too many is paid for.
+                Err(ledger::Error::Newer(_)) => true,
+                rival => rival?.is_some_and(|rival| self.is_turned_down(&rival)),
+            });
         }
         Ok(count)
     }

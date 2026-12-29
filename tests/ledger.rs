@@ -116,12 +116,56 @@ fn a_damaged_ledger_is_used() {
     let not_ours = r#"INSERT INTO entry (item, seq, at, from_stage, to_stage, event)
         VALUES ('acme/app#1', 3, 0, 'drafting', 'landed', '{"kind":"started","writer":"one"}')"#;
     let gone = "DROP TRIGGER entry_is_never_deleted; DELETE FROM entry WHERE seq = 1";
-    for sql in [not_ours, gone] {
+    let unknown = r#"INSERT INTO entry (item, seq, at, from_stage, to_stage, event)
+        VALUES ('acme/app#1', 3, 0, 'drafting', 'ready', '{"kind":"a new event","release":"0.0.9"}')"#;
+    let after_newer = r#"INSERT INTO entry (item, seq, at, from_stage, to_stage, event) VALUES
+        ('acme/app#1', 3, 0, 'drafting', 'ready', '{"kind":"a new event","release":"99.0.0"}'),
+        ('acme/app#1', 4, 0, 'ready', 'drafting', '{"kind":"started","writer":"one"}')"#;
+    let gap = r#"DROP TRIGGER entry_follows_the_last_one;
+        INSERT INTO entry (item, seq, at, from_stage, to_stage, event) VALUES
+        ('acme/app#1', 3, 0, 'drafting', 'ready', '{"kind":"a new event","release":"99.0.0"}'),
+        ('acme/app#1', 5, 0, 'ready', 'ready', '{"kind":"a new event","release":"99.0.0"}')"#;
+    for sql in [not_ours, gone, unknown, after_newer, gap] {
         let (_dir, path) = file();
         drafting(&path);
         Connection::open(&path).unwrap().execute_batch(sql).unwrap();
         assert!(matches!(Ledger::open(&path), Err(Error::Unbalanced { .. })), "{sql}");
     }
+}
+
+#[test]
+fn an_older_release_can_not_start_after_a_step_back() {
+    let (_dir, path) = file();
+    drafting(&path);
+    let mut ledger = Ledger::open(&path).unwrap();
+    for number in [2, 3] {
+        ledger.record(&item(number), &admitted()).unwrap();
+    }
+    let merged = Event::Merged {
+        head: "a".into(),
+        commit: "b".into(),
+        by: shipru_core::MergedBy::Person,
+    };
+    ledger.record(&item(2), &merged).unwrap();
+    drop(ledger);
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            r#"INSERT INTO entry (item, seq, at, from_stage, to_stage, event) VALUES
+                ('acme/app#1', 3, 0, 'drafting', 'stopped', '{"kind":"stopped","why":"a new reason","release":"99.0.0"}'),
+                ('acme/app#1', 4, 0, 'stopped', 'ready', '{"kind":"relabelled","label":"2","labels":[],"release":"99.0.0"}'),
+                ('acme/app#2', 3, 0, 'landed', 'landed', '{"kind":"a new event","release":"99.0.0"}');"#,
+        )
+        .unwrap();
+
+    let mut ledger = Ledger::open(&path).unwrap();
+    assert_eq!(Vec::from_iter(ledger.newer()), [&item(1), &item(2)]);
+    assert!(matches!(ledger.record(&item(1), &started()), Err(Error::Newer(_))));
+    assert!(ledger.unaged(u64::MAX).unwrap().is_empty());
+    ledger.record(&item(3), &started()).unwrap();
+    let waiting = Reader::open(&path).unwrap().unfinished().unwrap();
+    assert_eq!(waiting.iter().map(|one| &one.id).collect::<Vec<_>>(), [&item(3)]);
+    assert_eq!(ledger.verify().unwrap().values().sum::<u64>(), 1);
 }
 
 #[test]
