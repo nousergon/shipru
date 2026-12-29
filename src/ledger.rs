@@ -52,6 +52,8 @@ pub enum Error {
     Illegal { item: ItemId, source: Illegal },
     #[error("the ledger does not balance: {item} entry {seq}: {problem}")]
     Unbalanced { item: String, seq: i64, problem: String },
+    #[error("{0}: the ledger has an event this release cannot read")]
+    Newer(String),
     #[error("the ledger file is damaged: {0}")]
     Damaged(String),
     #[error("the ledger could not be read or written: {0}")]
@@ -84,15 +86,64 @@ pub struct Ledger {
 }
 
 impl Reader {
+    /// Opens a snapshot, so later writes cannot change which items are readable in this view.
     pub fn open(path: &Path) -> Result<Self, Error> {
         if !path.exists() {
             return Err(Error::Missing(path.to_owned()));
         }
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
         match format(&db)? {
-            FORMAT => Ok(Self(db)),
+            FORMAT => {
+                db.execute_batch("BEGIN")?;
+                Self::checked(db)
+            }
             found => Err(Error::OtherFormat { found }),
         }
+    }
+
+    fn checked(db: Connection) -> Result<Self, Error> {
+        let found: String = db.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+        if found != "ok" {
+            return Err(Error::Damaged(found));
+        }
+        // Keep the exclusion in this connection alone; neither the file nor its format changes.
+        db.execute_batch(
+            "CREATE TEMP TABLE newer (item TEXT PRIMARY KEY);
+             CREATE TEMP VIEW readable AS SELECT * FROM main.entry WHERE item NOT IN (SELECT item FROM newer);",
+        )?;
+        {
+            let mut ids = db.prepare("SELECT DISTINCT item FROM entry")?;
+            let mut rows = ids.query([])?;
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                match replay(&db, &id, |_| ()) {
+                    Err(Error::Newer(_)) => {
+                        db.execute("INSERT INTO newer VALUES (?1)", [id])?;
+                    }
+                    result => drop(result?),
+                }
+            }
+        }
+        Ok(Self(db))
+    }
+
+    /// Items set aside because this release cannot read their entire history.
+    pub fn newer(&self) -> Result<Vec<String>, Error> {
+        let mut items = self.0.prepare("SELECT item FROM newer ORDER BY item")?;
+        Ok(items.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?)
+    }
+
+    fn require_readable(&self, id: &ItemId) -> Result<(), Error> {
+        let id = id.to_string();
+        let newer: bool = self.0.query_row(
+            "SELECT EXISTS (SELECT 1 FROM newer WHERE item = ?1)",
+            [&id],
+            |row| row.get(0),
+        )?;
+        if newer {
+            return Err(Error::Newer(id));
+        }
+        Ok(())
     }
 
     /// How long ago the program that works on this ledger last saw its issues. `None` if none works on it.
@@ -107,7 +158,7 @@ impl Reader {
         }
     }
 
-    /// Where one item is now.
+    /// Where one item is now. An unreadable item is not a new one.
     pub fn item(&self, id: &ItemId) -> Result<Option<Item>, Error> {
         Ok(replay(&self.0, &id.to_string(), |_| ())?.map(|(item, _)| item))
     }
@@ -119,7 +170,7 @@ impl Reader {
             "SELECT e.item, e.to_stage, taken.event ->> 'labels', taken.at,
                  EXISTS (SELECT 1 FROM entry WHERE item = e.item AND kind IN ('started', 'worked') AND seq > taken.seq),
                  e.at, taken.kind = 'offered'
-             FROM entry AS e
+             FROM readable AS e
              JOIN entry AS taken ON taken.item = e.item AND taken.seq = (
                  SELECT max(seq) FROM entry WHERE item = e.item AND kind IN ('admitted', 'relabelled', 'offered')
              )
@@ -150,8 +201,9 @@ impl Reader {
 
     /// The other pull requests offered for review that close one of the issues that this one closes.
     pub fn rivals(&self, id: &ItemId) -> Result<Vec<ItemId>, Error> {
+        self.require_readable(id)?;
         let mut others = self.0.prepare_cached(
-            "SELECT DISTINCT e.item FROM entry AS e, json_each(e.event, '$.closes') AS issue
+            "SELECT DISTINCT e.item FROM readable AS e, json_each(e.event, '$.closes') AS issue
              WHERE e.kind = 'offered' AND e.item != ?1 AND issue.value IN (
                  SELECT own.value FROM entry, json_each(entry.event, '$.closes') AS own
                  WHERE entry.item = ?1 AND entry.kind = 'offered'
@@ -167,6 +219,7 @@ impl Reader {
 
     /// Whether this commit was once the newest of an item.
     pub fn has_head(&self, id: &ItemId, head: &str) -> Result<bool, Error> {
+        self.require_readable(id)?;
         Ok(self.0.query_row(
             "SELECT EXISTS (SELECT 1 FROM entry WHERE item = ?1 AND event ->> 'head' = ?2)",
             [&id.to_string(), head],
@@ -177,7 +230,7 @@ impl Reader {
     /// How many issues were finished at `since` or later: landed, or found done already.
     pub fn finished(&self, since: u64) -> Result<u32, Error> {
         Ok(self.0.query_row(
-            "SELECT count(DISTINCT item) FROM entry WHERE at >= ?1 AND kind IN ('merged', 'already_done')",
+            "SELECT count(DISTINCT item) FROM readable WHERE at >= ?1 AND kind IN ('merged', 'already_done')",
             [i64::try_from(since).unwrap_or(i64::MAX)],
             |row| row.get(0),
         )?)
@@ -185,6 +238,7 @@ impl Reader {
 
     /// What happened to one item, for a person: when, in UTC, the stage it was in after it, and the event as JSON.
     pub fn log(&self, id: &ItemId) -> Result<Vec<(String, String, String)>, Error> {
+        self.require_readable(id)?;
         let mut entries = self.0.prepare(
             "SELECT datetime(at / 1000, 'unixepoch'), to_stage, event FROM entry WHERE item = ?1 ORDER BY seq",
         )?;
@@ -196,7 +250,7 @@ impl Reader {
     /// One whose issue was labelled again is left out, because the work on it goes on.
     pub fn unaged(&self, until: u64) -> Result<Vec<(ItemId, String, u64)>, Error> {
         let mut landed = self.0.prepare_cached(
-            "SELECT item, event ->> 'commit', at FROM entry AS e
+            "SELECT item, event ->> 'commit', at FROM readable AS e
              WHERE kind = 'merged' AND at <= ?1 AND to_stage = (
                  SELECT to_stage FROM entry WHERE item = e.item ORDER BY seq DESC LIMIT 1
              ) AND NOT EXISTS (
@@ -216,6 +270,7 @@ impl Reader {
 
     /// What went wrong last, in words. They can hold what an outside program said, so they never go into the log.
     pub fn last_failure(&self, id: &ItemId) -> Result<Option<String>, Error> {
+        self.require_readable(id)?;
         let failure = self.0.query_row(
             "SELECT event ->> 'detail' FROM entry WHERE item = ?1 AND kind = 'failed' ORDER BY seq DESC LIMIT 1",
             [id.to_string()],
@@ -224,7 +279,8 @@ impl Reader {
         Ok(failure.optional()?)
     }
 
-    /// What an agent used lately. It counts only what the agent reported.
+    /// What an agent used lately. Charges already reported still count against its budget,
+    /// even when the item cannot be worked on by this release.
     pub fn used(&self, agent: &str, lately: Duration) -> Result<Used, Error> {
         let since = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -247,11 +303,14 @@ impl Reader {
         })?)
     }
 
-    /// Reads every entry again and proves that nothing was lost, changed or added by anyone else.
+    /// Counts the items by stage only if this release can verify every history.
     pub fn verify(&self) -> Result<Balance, Error> {
-        let found: String = self.0.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
-        if found != "ok" {
-            return Err(Error::Damaged(found));
+        if let Some(id) = self
+            .0
+            .query_row("SELECT item FROM newer LIMIT 1", [], |row| row.get(0))
+            .optional()?
+        {
+            return Err(Error::Newer(id));
         }
         let mut balance: Balance = Stage::ALL.map(|stage| (stage, 0)).into();
         for item in self.each(|_| ())? {
@@ -260,7 +319,7 @@ impl Reader {
         Ok(balance)
     }
 
-    /// Everything that ever happened, in order within each item.
+    /// The entire history of each readable item, in order within each item.
     pub fn entries(&self) -> Result<Vec<Entry>, Error> {
         let mut entries = vec![];
         self.each(|entry| entries.push(entry))?;
@@ -269,16 +328,16 @@ impl Reader {
 
     /// Computes every item again, and shows each entry on the way.
     fn each(&self, mut show: impl FnMut(Entry)) -> Result<Vec<Item>, Error> {
-        // One view of the file, even while Shipru writes to it.
-        let view = self.0.unchecked_transaction()?;
-        let ids: Vec<String> = view
-            .prepare("SELECT item FROM entry GROUP BY item ORDER BY min(id)")?
-            .query_map([], |row| row.get(0))?
-            .collect::<Result<_, _>>()?;
-        let items = ids.iter().map(|id| replay(&view, id, &mut show));
-        items
-            .filter_map(|item| Some(item.transpose()?.map(|(item, _)| item)))
-            .collect()
+        let mut ids = self.0.prepare("SELECT item FROM readable GROUP BY item ORDER BY min(id)")?;
+        let mut rows = ids.query([])?;
+        let mut items = vec![];
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            if let Some((item, _)) = replay(&self.0, &id, &mut show)? {
+                items.push(item);
+            }
+        }
+        Ok(items)
     }
 }
 
@@ -321,12 +380,10 @@ impl Ledger {
         }
         setup.commit()?;
 
-        let ledger = Self {
-            reader: Reader(db),
+        Ok(Self {
+            reader: Reader::checked(db)?,
             lock,
-        };
-        ledger.verify()?;
-        Ok(ledger)
+        })
     }
 
     /// Leaves a sign that the loop still turns and sees its issues, for `Reader::seen`.
@@ -397,7 +454,10 @@ fn replay(db: &Connection, id: &str, mut show: impl FnMut(Entry)) -> Result<Opti
     let mut entries =
         db.prepare_cached("SELECT seq, from_stage, to_stage, event, at FROM entry WHERE item = ?1 ORDER BY seq")?;
     let mut rows = entries.query([id])?;
-    let mut now: Option<(Item, i64)> = None;
+    let mut now = None;
+    let mut last = 0;
+    let mut stage = None;
+    let mut newer = false;
     while let Some(row) = rows.next()? {
         let seq: i64 = row.get(0)?;
         let wrong = |problem: String| Error::Unbalanced {
@@ -406,29 +466,43 @@ fn replay(db: &Connection, id: &str, mut show: impl FnMut(Entry)) -> Result<Opti
             problem,
         };
         let (from, to, event): (Option<String>, String, String) = (row.get(1)?, row.get(2)?, row.get(3)?);
-        let (before, last) = now.map_or((None, 0), |(item, last)| (Some(item), last));
-
         if seq != last + 1 {
             return Err(wrong(format!("the entry before it is {last}")));
         }
-        if from.as_deref() != before.as_ref().map(|item: &Item| item.stage.name()) {
+        if from != stage {
             return Err(wrong("it does not start where the last one ended".into()));
         }
-        let event: Event = serde_json::from_str(&event).map_err(|error| wrong(error.to_string()))?;
-        let item = Item::after(before.as_ref(), &event).map_err(|error| wrong(error.to_string()))?;
-        if item.stage.name() != to {
-            return Err(wrong(format!(
-                "it says {to}, but its events make it {}",
-                item.stage.name()
-            )));
+        last = seq;
+        let item_id: ItemId = id.parse().map_err(|_| wrong("its name is not an issue".into()))?;
+        let at = row.get::<_, i64>(4)?.unsigned_abs();
+        let event: Option<Event> = match serde_json::from_str(&event) {
+            Ok(event) => Some(event),
+            Err(error) if error.classify() == serde_json::error::Category::Data => {
+                // A typed decoder can stop at a data error before reaching broken JSON later in the row.
+                serde_json::from_str::<serde::de::IgnoredAny>(&event).map_err(|_| wrong("invalid event JSON".into()))?;
+                newer = true;
+                None
+            }
+            Err(_) => return Err(wrong("invalid event JSON".into())),
+        };
+        // After an unknown event, only the on-disk sequence and stage links can be checked.
+        if let Some(event) = event.filter(|_| !newer) {
+            let item = Item::after(now.as_ref(), &event).map_err(|_| wrong("illegal event for its stage".into()))?;
+            if item.stage.name() != to {
+                return Err(wrong("its end stage disagrees with its event".into()));
+            }
+            show(Entry {
+                id: item_id,
+                at,
+                event,
+                after: item.clone(),
+            });
+            now = Some(item);
         }
-        show(Entry {
-            id: id.parse().map_err(|_| wrong("its name is not an issue".into()))?,
-            at: row.get::<_, i64>(4)?.unsigned_abs(),
-            event,
-            after: item.clone(),
-        });
-        now = Some((item, seq));
+        stage = Some(to);
     }
-    Ok(now)
+    if newer {
+        return Err(Error::Newer(id.to_owned()));
+    }
+    Ok(now.map(|item| (item, last)))
 }

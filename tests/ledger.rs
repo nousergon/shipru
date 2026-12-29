@@ -116,12 +116,100 @@ fn a_damaged_ledger_is_used() {
     let not_ours = r#"INSERT INTO entry (item, seq, at, from_stage, to_stage, event)
         VALUES ('acme/app#1', 3, 0, 'drafting', 'landed', '{"kind":"started","writer":"one"}')"#;
     let gone = "DROP TRIGGER entry_is_never_deleted; DELETE FROM entry WHERE seq = 1";
-    for sql in [not_ours, gone] {
+    // The generated kind column normally rejects broken JSON before it reaches the ledger.
+    let broken = "ALTER TABLE entry DROP COLUMN kind;
+        PRAGMA ignore_check_constraints = ON;
+        INSERT INTO entry (item, seq, at, from_stage, to_stage, event)
+        VALUES ('acme/app#1', 3, 0, 'drafting', 'ready', '{')";
+    let after_newer = r#"INSERT INTO entry (item, seq, at, from_stage, to_stage, event)
+        VALUES ('acme/app#1', 3, 0, 'drafting', 'ready', '{"kind":"future_event"}');
+        DROP TRIGGER entry_follows_the_last_one;"#;
+    let wrong_link = r#"INSERT INTO entry (item, seq, at, from_stage, to_stage, event)
+        VALUES ('acme/app#1', 4, 0, 'drafting', 'ready', '{"kind":"future_event"}')"#;
+    let later_wrong_link = format!("{after_newer}{wrong_link}");
+    let later_gap = format!("{after_newer}{}", wrong_link.replace("4, 0, 'drafting'", "5, 0, 'ready'"));
+    for sql in [not_ours, gone, broken, &later_wrong_link, &later_gap] {
         let (_dir, path) = file();
         drafting(&path);
         Connection::open(&path).unwrap().execute_batch(sql).unwrap();
-        assert!(matches!(Ledger::open(&path), Err(Error::Unbalanced { .. })), "{sql}");
+        assert!(
+            matches!(Ledger::open(&path), Err(Error::Unbalanced { .. } | Error::Damaged(_))),
+            "{sql}"
+        );
     }
+}
+
+#[test]
+fn an_older_release_cannot_start_after_a_step_back() {
+    let (_dir, path) = file();
+    drafting(&path);
+    {
+        let mut ledger = Ledger::open(&path).unwrap();
+        ledger.record(&item(2), &admitted()).unwrap();
+        ledger
+            .record(
+                &item(2),
+                &Event::Merged {
+                    head: "a".into(),
+                    commit: "b".into(),
+                    by: shipru_core::MergedBy::Person,
+                },
+            )
+            .unwrap();
+        ledger.record(&item(3), &admitted()).unwrap();
+    }
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            r#"INSERT INTO entry (item, seq, at, from_stage, to_stage, event) VALUES
+                ('acme/app#1', 3, 0, 'drafting', 'stopped', '{"kind":"stopped","why":"future_reason"}'),
+                ('acme/app#2', 3, 0, 'landed', 'landed', '{"kind":"future_event"}'),
+                ('acme/app#1', 4, 0, 'stopped', 'ready', '{"kind":"relabelled","label":"2","labels":[]}');"#,
+        )
+        .unwrap();
+
+    let mut ledger = Ledger::open(&path).unwrap();
+    assert_eq!(ledger.newer().unwrap(), [item(1).to_string(), item(2).to_string()]);
+    for id in [item(1), item(2)] {
+        assert!(matches!(ledger.item(&id), Err(Error::Newer(_))));
+        assert!(matches!(ledger.record(&id, &started()), Err(Error::Newer(_))));
+        assert!(matches!(
+            ledger.record_both(&id, [&admitted(), &started()]),
+            Err(Error::Newer(_))
+        ));
+    }
+    assert_eq!(ledger.finished(0).unwrap(), 0);
+    assert!(ledger.unaged(u64::MAX).unwrap().is_empty());
+    ledger.record(&item(3), &started()).unwrap();
+    ledger.alive().unwrap();
+    let reader = Reader::open(&path).unwrap();
+    let waiting = reader.unfinished().unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].id, item(3));
+    assert!(matches!(reader.log(&item(1)), Err(Error::Newer(_))));
+    assert!(matches!(reader.verify(), Err(Error::Newer(_))));
+
+    std::fs::write(
+        path.with_file_name("shipru.toml"),
+        "folder = '.'\nrepo = []\n[agents.a]\nfamily = 'x'\ncommand = ['a']\n[roles]\nwrite = ['a']\nreview_by = 'off'",
+    )
+    .unwrap();
+    let command = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_shipru"))
+            .current_dir(path.parent().unwrap())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let status = command(&["status"]);
+    assert!(status.starts_with("acme/app#3  drafting"), "{status}");
+    assert!(!status.contains("acme/app#1") && !status.contains("acme/app#2"), "{status}");
+    let metrics: serde_json::Value = serde_json::from_str(&command(&["metrics", "--json"])).unwrap();
+    assert_eq!(metrics["rounds"].as_array().unwrap().len(), 1);
+    assert_eq!(metrics["rounds"][0]["item"], item(3).to_string());
+    assert_eq!(metrics["total"]["landed"], 0);
 }
 
 #[test]

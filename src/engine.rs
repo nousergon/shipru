@@ -18,7 +18,7 @@ use shipru_core::{
     Action, Cancelled, Draft, Event, Fault, Item, ItemId, LINEAR, MergedBy, Ours, Review, Stage, StopReason,
     Unreviewed, Verdict, Work,
 };
-use tracing::{field::debug, info, warn};
+use tracing::{error, field::debug, info, warn};
 
 use crate::{
     alert::Alerts,
@@ -366,6 +366,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
 
     /// Works until `stop` is set. A ledger that can't be trusted ends it at once.
     pub fn run(&self, stop: &AtomicBool) -> Result<(), ledger::Error> {
+        let newer = self.ledger().newer()?;
+        if !newer.is_empty() {
+            error!(items = ?newer, "leaving items alone because this release cannot read their ledger events");
+        }
         let queue = Queue::default();
         std::thread::scope(|scope| {
             let workers: Vec<_> = (0..self.settings.reviews + self.settings.parallel.max(1))
@@ -486,7 +490,11 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             }
             let Some(label) = issue.label else { continue };
             let (label, labels) = (label, issue.labels);
-            let event = match self.item(&id)? {
+            let item = match self.item(&id) {
+                Err(ledger::Error::Newer(_)) => continue,
+                result => result?,
+            };
+            let event = match item {
                 None => Event::Admitted { label, labels },
                 // One that was closed, or named another repository for a while, is wanted again as soon as it is listed.
                 Some(item) if item.stage == Stage::Withdrawn => Event::Relabelled { label, labels },
@@ -497,7 +505,11 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         }
         for (id, offer) in offers {
             let label = offer.issue.label.as_deref();
-            let new = match self.item(&id)? {
+            let item = match self.item(&id) {
+                Err(ledger::Error::Newer(_)) => continue,
+                result => result?,
+            };
+            let new = match item {
                 None => label.is_some(),
                 Some(item) => {
                     let pushed = offer.follow && !self.is_turned_down(&item) && item.head.as_ref() != Some(&offer.head);

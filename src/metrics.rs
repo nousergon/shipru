@@ -180,7 +180,9 @@ impl Faults {
 }
 
 impl Metrics {
-    /// `entries` are in order within each item. Only rounds taken at `since` or later count.
+    /// Pass complete item histories in order within each item, as returned by `Reader::entries`.
+    /// Items with unreadable events are omitted entirely, not counted from their readable prefix.
+    /// Only rounds taken at `since` or later count.
     pub fn of(entries: &[Entry], since: u64, now: u64) -> Self {
         let mut rounds: Vec<Round> = vec![];
         for (n, entry) in entries.iter().enumerate() {
