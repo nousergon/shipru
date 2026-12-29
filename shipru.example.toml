@@ -146,3 +146,6 @@ kinds = ["easy", "hard"]
 # in the second list don't count, nor does a file that only moved.
 # review_lines = 300
 # uncounted = ["*.lock", "*package-lock.json", "*pnpm-lock.yaml", "*go.sum"]
+# A pull request of somebody else gets a review only if its text answers each numbered rule of `rules_file`, in a line such as
+# `1a: why`. Shipru's own writers always have to.
+# rules_answered = false

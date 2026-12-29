@@ -253,6 +253,8 @@ struct LimitSettings {
     review_lines: Option<u32>,
     /// Files that don't count there, because nobody writes them by hand.
     uncounted: Vec<String>,
+    /// Whether somebody else's pull request has to answer the rules in `rules_file` before it is reviewed.
+    rules_answered: bool,
     write_minutes: u64,
     review_minutes: u64,
     check_minutes: u64,
@@ -271,6 +273,7 @@ impl Default for LimitSettings {
             uncounted: ["*.lock", "*package-lock.json", "*pnpm-lock.yaml", "*go.sum"]
                 .map(String::from)
                 .into(),
+            rules_answered: false,
             write_minutes: 60,
             review_minutes: 30,
             check_minutes: 30,
@@ -681,6 +684,7 @@ impl Config {
                 kept_free: u64::from(self.limits.free_gb) << 29,
                 review_lines: self.limits.review_lines,
                 uncounted: self.limits.uncounted.clone(),
+                rules_answered: self.limits.rules_answered,
             },
             stop,
             sound: HashMap::new().into(),
