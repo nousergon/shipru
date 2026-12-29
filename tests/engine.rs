@@ -53,6 +53,7 @@ struct State {
     /// The writer says that there is nothing to change.
     already_done: bool,
     held: Vec<String>,
+    unready: Option<String>,
     /// Whose lines are in the branch.
     wrote: Vec<String>,
     /// Agents whose plan is used up.
@@ -322,6 +323,9 @@ impl Workshop for &World {
     }
     fn held(&self, _: &ItemId, _: &str) -> Result<Vec<String>, Failure> {
         Ok(self.call(|s| s.held.clone()))
+    }
+    fn unready(&self, _: &ItemId, _: &Issue, _: &str) -> Result<Option<String>, Failure> {
+        Ok(self.call(|s| s.unready.clone()))
     }
     fn writers(&self, _: &ItemId) -> Result<Vec<String>, Trouble> {
         Ok(self.call(|s| s.wrote.clone()))
@@ -1049,6 +1053,26 @@ fn fail(problem: &str) -> Result<Verdict, Failure> {
 }
 
 #[test]
+fn a_change_that_can_not_pass_costs_a_review_or_nobody_hears_why() {
+    for offered in [false, true] {
+        let setup = Setup::new();
+        if offered {
+            setup.world.state().issues.clear();
+            setup.world.state().offer = Some(offer("p1", "1"));
+        }
+        setup.world.state().unready = Some("It adds 301 lines.".into());
+        setup.drive();
+        let state = setup.world.state();
+        assert!(
+            !state.asked.iter().any(|asked| asked.contains("reviews")),
+            "{:?}",
+            state.asked
+        );
+        assert!(state.comments[0].contains("It adds 301 lines."), "{:?}", state.comments);
+    }
+}
+
+#[test]
 fn a_draft_that_reviews_turned_down_twice_is_paid_for_again_before_anyone_thought_it_through() {
     for calls in 0.. {
         let mut setup = Setup::new();
@@ -1075,6 +1099,28 @@ fn a_draft_that_reviews_turned_down_twice_is_paid_for_again_before_anyone_though
         );
         break;
     }
+}
+
+#[test]
+fn a_new_round_builds_on_the_rejected_draft_because_its_author_was_faster_than_the_stop() {
+    let faster = (0..60).filter(|&calls| {
+        let mut setup = Setup::new();
+        setup.settings.attempts = 3;
+        setup.world.state().reviews = vec![fail("c"), fail("b")];
+        setup.world.state().fuse = Some((calls, true));
+        let crashed = catch_unwind(AssertUnwindSafe(|| setup.drive())).is_err();
+        setup.world.state().fuse = None;
+        // Both reviews were had, and it isn't stopped.
+        if !crashed || setup.world.state().asked.len() < 4 || setup.item().stage != Stage::Ready {
+            return false;
+        }
+        setup.world.state().issues.get_mut(&id()).unwrap().label = Some("2".into());
+        setup.drive();
+        assert_eq!(setup.item().stage, Stage::Landed);
+        assert_eq!(setup.world.state().wrote, ["one"], "crash at call {calls}");
+        true
+    });
+    assert!(faster.count() > 0);
 }
 
 #[test]

@@ -143,6 +143,8 @@ pub enum StopReason {
     TakenOver,
     /// The code moved on before every review ended.
     Outpaced,
+    /// Its review would be wasted, for a reason that needs no model to see.
+    Unready,
     /// The issue itself has to change.
     Issue(Issue),
 }
