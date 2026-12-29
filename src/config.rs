@@ -303,7 +303,12 @@ fn plain(file: &Path) -> Option<&str> {
 /// file. `None` if one of the names isn't plain. The file has to be there.
 fn on_the_way(file: &Path) -> Option<Vec<String>> {
     let (mut names, mut path) = (vec![], file.to_owned());
-    while let Some((link, target)) = path.ancestors().find_map(|at| Some((at, fs::read_link(at).ok()?))) {
+    // The first link from the root on, so that none before it is passed over.
+    while let Some((link, target)) = path
+        .ancestors()
+        .filter_map(|at| Some((at, fs::read_link(at).ok()?)))
+        .last()
+    {
         names.push(plain(link)?.to_owned());
         let rest = path.strip_prefix(link).ok()?;
         let next = link.with_file_name(target);
