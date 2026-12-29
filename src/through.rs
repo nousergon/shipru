@@ -22,8 +22,11 @@ pub fn variables(runs: &str, address: &str, key: Option<&Key>) -> Vec<(String, S
             let mut provider = json!({
                 "name": "router", "base_url": address, "wire_api": "responses", "requires_openai_auth": true,
             });
+            // Codex runs no command with a variable whose name says key, secret or token. Nor with this one.
+            let mut kept = json!({ "ignore_default_excludes": false });
             if let Some(key) = key {
                 provider["env_http_headers"] = json!({ key.header: key.variable });
+                kept["exclude"] = json!([key.variable]);
             }
             let settings = json!({
                 "model_provider": "router",
@@ -31,8 +34,7 @@ pub fn variables(runs: &str, address: &str, key: Option<&Key>) -> Vec<(String, S
                 // They ask other addresses than the router's.
                 "features": { "apps": false, "plugins": false },
                 "analytics": { "enabled": false },
-                // Keeps the key out of the commands that Codex runs.
-                "shell_environment_policy": { "ignore_default_excludes": false },
+                "shell_environment_policy": kept,
             });
             variables.push(("CODEX_CONFIG", settings.to_string()));
         }

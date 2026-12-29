@@ -123,6 +123,7 @@ fn an_agent_sent_through_the_router_asks_elsewhere_or_can_not_reach_it() {
         let settings: Value = serde_json::from_str(&env["CODEX_CONFIG"]).unwrap();
         let provider = &settings["model_providers"]["router"];
         assert_eq!(provider["env_http_headers"]["x-key"], "ROUTER_KEY");
+        assert_eq!(settings["shell_environment_policy"]["exclude"][0], "ROUTER_KEY");
         provider["base_url"].as_str().unwrap().to_owned()
     };
     assert!(!codex(WHOLE).0.iter().any(|host| host.port == 4000));
@@ -167,16 +168,22 @@ fn a_router_path_that_can_not_work_is_found_only_by_the_agent() {
     let whole = through("");
     for (text, says) in [
         (whole.replace("\"/codex\"", "\"codex\""), "begin with a slash"),
-        (whole.replace("key_header = \"x-key\"", ""), "needs a key_header"),
+        (
+            whole.replace("key_header = \"x-key\"", ""),
+            "both key_env and key_header",
+        ),
+        (
+            whole.replace("key_env = \"ROUTER_KEY\"", ""),
+            "both key_env and key_header",
+        ),
+        (whole.replace("ROUTER_KEY", "CODEX_CONFIG"), "sets CODEX_CONFIG already"),
+        (through("hosts = [\"router\"]"), "Give the agent a router_path"),
         (whole.replace("x-key", "x-key: a"), "isn't the name of a header"),
         (
             whole.replace("key_env = \"ROUTER_KEY\"", "key_env = \"EMPTY\""),
             "the variable EMPTY",
         ),
-        (
-            through("env = [\"CODEX_CONFIG\"]"),
-            "gets CODEX_CONFIG from its router_path",
-        ),
+        (through("env = [\"CODEX_CONFIG\"]"), "sets CODEX_CONFIG already"),
         (through("runs = \"mine\"\ncommand = [\"pi\"]"), "only claude and codex"),
     ] {
         let said = refusal(&text);

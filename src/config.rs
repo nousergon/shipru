@@ -2,7 +2,7 @@
 //! is an error, so a spelling mistake never passes for a setting.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -710,12 +710,12 @@ impl Config {
                     value: &value,
                 })
             }
-            (Some(_), None) => {
+            (None, None) => None,
+            _ => {
                 return Err(wrong(format!(
-                    "{name} has a router_path, so [router] needs a key_header"
+                    "{name} has a router_path, so [router] needs both key_env and key_header, or neither"
                 )));
             }
-            (None, _) => None,
         };
         let runs = self.agent(name)?.runs(name);
         let variables = through::variables(runs, &format!("{address}{path}"), key.as_ref());
@@ -841,14 +841,20 @@ impl Config {
             program.places.extend(places);
         }
         for name in &agent.hosts {
+            if name == "router" {
+                return Err(wrong("hosts can't say router any more. Give the agent a router_path"));
+            }
             program.hosts.push(host(name)?);
         }
         if let Some(path) = &agent.router_path {
             program.hosts.push(self.router_host()?.0);
             program.env = self.through(name, path, variable)?;
-            if let Some((twice, _)) = program.env.iter().find(|(given, _)| variables.contains(given)) {
+            // The last of two with one name would win.
+            let given = program.env.iter().map(|(given, _)| given).chain(&variables);
+            let mut seen = HashSet::new();
+            if let Some(twice) = given.into_iter().find(|given| !seen.insert(*given)) {
                 return Err(wrong(format!(
-                    "{name} gets {twice} from its router_path, so it can't be in env too"
+                    "{name} has a router_path, which sets {twice} already. Take it out of env, or give key_env another name"
                 )));
             }
         }

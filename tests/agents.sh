@@ -58,9 +58,9 @@ attempt() {
 }
 try claude '"fault":"Ours(Credential)"' ''
 try codex '"fault":"Ours(Credential)"' ''
-# With a sign-in of its own, which the stand-in takes for good.
+# With a sign-in of its own. The stand-in asks for it, and for the router's key in the header.
 mkdir -p "$work/home/.codex"
-echo '{"OPENAI_API_KEY": "made-up"}' > "$work/home/.codex/auth.json"
+echo '{"OPENAI_API_KEY": "its-own"}' > "$work/home/.codex/auth.json"
 router="[router]
 url = 'http://127.0.0.1:$port'
 key_env = 'ROUTER_KEY'
