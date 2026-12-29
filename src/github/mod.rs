@@ -108,6 +108,7 @@ query($owner: String!, $name: String!, $label: String!, $after: String) {
         ... on RenamedTitleEvent { createdAt actor { login __typename } }
       } }
       commits(last: 100) { nodes { commit { message } } }
+      files(first: 100) { nodes { path } }
       closingIssuesReferences(first: 5) { nodes { url
         title body
         userContentEdits(first: 50) { nodes { editedAt editor { login __typename } } }
@@ -464,7 +465,9 @@ impl Github {
         let (mut found, mut after) = (vec![], None);
         loop {
             let variables = json!({ "owner": owner, "name": name, "label": label, "after": after });
-            let at = self.ask(repo, OFFERS, &variables)?;
+            let at = self
+                .ask(repo, OFFERS, &variables)
+                .map_err(|error| trouble(error.what, "GitHub could not read the offer list".into()))?;
             let missing = |what: &str| trouble(Ours::Unreachable, format!("GitHub did not return {what} for offers"));
             let page = at.offers.ok_or_else(|| missing("the list"))?;
             if !page.nodes.is_empty() {
@@ -539,6 +542,7 @@ impl Github {
                     follow: !node.is_draft && !node.is_cross_repository,
                     families,
                     closes,
+                    files: node.files.nodes.into_iter().map(|file| file.path).collect(),
                 },
             ));
         }
@@ -606,6 +610,18 @@ impl Hub for &Github {
     fn offer(&self, id: &ItemId) -> Result<Option<Offer>, Trouble> {
         let mut offers = self.offers_in(id.repo())?.into_iter();
         Ok(offers.find(|(other, _)| other == id).map(|(_, offer)| offer))
+    }
+
+    fn offer_merged(&self, id: &ItemId) -> Result<bool, Trouble> {
+        // An offer isn't on a branch Shipru named, and a merged one won't be in the open offers.
+        let path = format!("/repos/{}/pulls/{}", id.repo(), id.number());
+        let pull = self
+            .token(id.repo(), Purpose::Read)
+            .and_then(|token| self.http.get(&token, &path))
+            .map_err(|error| trouble(error.what, "GitHub could not read the merge state of a rival offer".into()))?;
+        pull["merged"]
+            .as_bool()
+            .ok_or_else(|| trouble(Ours::Unreachable, "GitHub did not return the merge state of a rival offer".into()))
     }
 
     fn ready(&self, place: &str) -> Result<Vec<(ItemId, Issue)>, Trouble> {
@@ -1080,6 +1096,12 @@ struct OfferNode {
     commits: Nodes<Written>,
     #[serde(rename = "closingIssuesReferences")]
     closes: Nodes<Closes>,
+    files: Nodes<ChangedFile>,
+}
+
+#[derive(Deserialize)]
+struct ChangedFile {
+    path: String,
 }
 
 #[derive(Deserialize)]

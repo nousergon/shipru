@@ -32,6 +32,7 @@ struct World(Mutex<State>);
 struct State {
     issues: BTreeMap<ItemId, Issue>,
     offer: Option<Offer>,
+    offer_id: Option<ItemId>,
     /// What it is by the end of the next review.
     pushed: Option<Offer>,
     branch: BTreeMap<ItemId, String>,
@@ -157,11 +158,28 @@ impl Hub for &World {
     fn issue(&self, id: &ItemId) -> Result<Issue, Trouble> {
         Ok(self.call(|s| s.issues[id].clone()))
     }
-    fn offers(&self, _: &str) -> Result<Vec<(ItemId, Offer)>, Trouble> {
-        Ok(self.call(|s| s.offer.clone().into_iter().map(|offer| (id(), offer)).collect()))
+    fn offers(&self, place: &str) -> Result<Vec<(ItemId, Offer)>, Trouble> {
+        Ok(self.call(|s| {
+            let id = s.offer_id.clone().unwrap_or_else(id);
+            s.offer
+                .clone()
+                .filter(|_| id.repo() == place)
+                .into_iter()
+                .map(|offer| (id, offer))
+                .collect()
+        }))
     }
-    fn offer(&self, _: &ItemId) -> Result<Option<Offer>, Trouble> {
-        Ok(self.call(|s| s.offer.clone()))
+    fn offer(&self, offered: &ItemId) -> Result<Option<Offer>, Trouble> {
+        Ok(self.call(|s| {
+            if s.offer_id.as_ref().unwrap_or(&id()) == offered {
+                s.offer.clone()
+            } else {
+                None
+            }
+        }))
+    }
+    fn offer_merged(&self, id: &ItemId) -> Result<bool, Trouble> {
+        Ok(self.call(|s| s.pulls.get(id).is_some_and(|pull| matches!(pull.state, PullState::Merged { .. }))))
     }
     fn pushed(&self, id: &ItemId) -> Result<Option<String>, Trouble> {
         Ok(self.call(|s| s.branch.get(id).cloned()))
@@ -484,19 +502,23 @@ impl Setup {
 
     /// Runs until the item needs something from outside, and then lets GitHub merge what it was asked to.
     fn drive(&self) {
+        self.drive_item(&id());
+    }
+
+    fn drive_item(&self, id: &ItemId) {
         let engine = self.engine();
         engine.admit().unwrap();
         for _ in 0..50 {
-            match engine.step(&id()).unwrap() {
+            match engine.step(id).unwrap() {
                 Next::Again => {}
                 Next::Finished => return,
                 Next::Later => {
                     let mut state = self.world.state();
-                    let head = state.pulls.get(&id()).map(|pull| pull.head.clone());
+                    let head = state.pulls.get(id).map(|pull| pull.head.clone());
                     if !head.is_some_and(|head| state.merging.contains(&head)) {
                         return;
                     }
-                    state.pulls.get_mut(&id()).unwrap().state = PullState::Merged {
+                    state.pulls.get_mut(id).unwrap().state = PullState::Merged {
                         commit: "m".into(),
                         automatic: !state.clicked,
                     };
@@ -507,9 +529,13 @@ impl Setup {
     }
 
     fn item(&self) -> Item {
+        self.item_at(&id())
+    }
+
+    fn item_at(&self, id: &ItemId) -> Item {
         Ledger::open(&self.dir.path().join("shipru.db"))
             .unwrap()
-            .item(&id())
+            .item(id)
             .unwrap()
             .unwrap()
     }
@@ -571,6 +597,7 @@ fn offer(head: &str, label: &str) -> Offer {
         follow: false,
         families: vec!["red".into(), "blue".into()],
         closes: vec!["issue 7".into()],
+        files: vec![],
     }
 }
 
@@ -591,6 +618,7 @@ fn drafts_waiting_for_review_are_missing_or_mixed_with_offered_pull_requests() {
                 base_change: None,
                 off_default: false,
                 closes: vec![],
+                files: vec![],
             },
         )
         .unwrap();
@@ -1107,6 +1135,7 @@ fn an_issue_whose_versions_all_fail_gets_one_new_pull_request_after_the_other() 
                 base_change: None,
                 off_default: false,
                 closes: vec!["issue 7".into()],
+                files: vec![],
             };
             let failed = Event::Failed {
                 fault: Fault::Draft(Draft::ReviewFindings),
@@ -1125,7 +1154,7 @@ fn an_issue_whose_versions_all_fail_gets_one_new_pull_request_after_the_other() 
         }
     };
     give_up(100);
-    for (head, words) in [("p1", "a:3: b"), ("p2", "write that as a new issue")] {
+    for (head, words) in [("p1", "a:3: b"), ("p2", "Reviews turned down more than one version")] {
         let mut offer = offer(head, head);
         offer.families = vec!["red".into()];
         setup.world.state().offer = Some(offer);
@@ -1141,6 +1170,97 @@ fn an_issue_whose_versions_all_fail_gets_one_new_pull_request_after_the_other() 
     setup.drive();
     let state = setup.world.state();
     assert_eq!((setup.item().stage, state.asked.len()), (Stage::Stopped, asked));
+}
+
+fn offer_files(setup: &Setup, number: u64, head: &str, files: &[&str], families: &[&str]) -> ItemId {
+    let id = format!("acme/app#{number}").parse::<ItemId>().unwrap();
+    let mut offer = offer(head, head);
+    offer.closes.clear();
+    offer.files = files.iter().map(|file| (*file).into()).collect();
+    offer.families = families.iter().map(|family| (*family).into()).collect();
+    let mut state = setup.world.state();
+    state.offer_id = Some(id.clone());
+    state.offer = Some(offer);
+    id
+}
+
+fn two_rejected_offers() -> Setup {
+    let setup = Setup::new();
+    setup.world.state().issues.clear();
+    for (number, head) in [(100, "a"), (101, "b")] {
+        for round in 1..=2 {
+            let id = offer_files(&setup, number, &format!("{head}{round}"), &["src/a.rs", "src/b.rs"], &["red"]);
+            setup.world.state().reviews = vec![fail("wrong")];
+            setup.drive_item(&id);
+            assert_eq!(setup.item_at(&id).turned_down.len(), round);
+        }
+    }
+    setup
+}
+
+#[test]
+fn the_same_files_without_a_closing_issue_get_fresh_rounds_in_every_pull_request() {
+    let setup = two_rejected_offers();
+    let asked = setup.world.state().asked.len();
+    let id = offer_files(&setup, 102, "c1", &["src/a.rs", "src/b.rs"], &["green"]);
+    setup.drive_item(&id);
+    setup.world.state().offer.as_mut().unwrap().issue.label = Some("again".into());
+    setup.drive_item(&id);
+    setup.drive_item(&id);
+    assert_eq!(setup.item_at(&id).stage, Stage::Stopped);
+    let state = setup.world.state();
+    assert_eq!(state.asked.len(), asked);
+    for mark in ["stopped-c1", "stopped-again"] {
+        let mut comments = state.comments.iter().filter(|text| text.starts_with(mark));
+        let comment = comments.next().unwrap();
+        assert!(comments.next().is_none());
+        assert!(comment.contains("Reviews turned down more than one version"));
+        assert!(comment.contains("Adding the review label again won't help"));
+        assert!(comment.contains("smaller pull requests that change other files, or have a person merge it"));
+    }
+}
+
+#[test]
+fn sharing_fewer_than_half_of_its_files_stops_an_unrelated_offer() {
+    for (files, stage) in [
+        (&["src/a.rs", "src/c.rs"][..], Stage::Stopped),
+        (&["src/a.rs", "src/c.rs", "src/d.rs"][..], Stage::Reviewed),
+    ] {
+        let setup = two_rejected_offers();
+        let id = offer_files(&setup, 102, "c1", files, &["green"]);
+        setup.drive_item(&id);
+        assert_eq!(setup.item_at(&id).stage, stage);
+    }
+}
+
+#[test]
+fn a_merged_or_old_offer_uses_up_a_version() {
+    for merged in [true, false] {
+        let setup = two_rejected_offers();
+        let rival = "acme/app#100";
+        if merged {
+            setup.world.state().pulls.insert(
+                rival.parse().unwrap(),
+                Pull {
+                    number: 100,
+                    head: "a2".into(),
+                    state: PullState::Merged {
+                        commit: "merged".into(),
+                        automatic: false,
+                    },
+                },
+            );
+        } else {
+            let db = rusqlite::Connection::open(setup.dir.path().join("shipru.db")).unwrap();
+            db.execute_batch("DROP TRIGGER entry_is_never_changed").unwrap();
+            let age = Duration::from_secs(15 * 24 * 60 * 60).as_millis() as i64;
+            db.execute("UPDATE entry SET at = at - ?1 WHERE item = ?2", (age, rival))
+                .unwrap();
+        }
+        let id = offer_files(&setup, 102, "c1", &["src/a.rs", "src/b.rs"], &["green"]);
+        setup.drive_item(&id);
+        assert_eq!(setup.item_at(&id).stage, Stage::Reviewed, "merged={merged}");
+    }
 }
 
 #[test]

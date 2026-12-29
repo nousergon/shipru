@@ -28,6 +28,9 @@ pub enum Event {
         /// The issues it closes, as their addresses.
         #[serde(default)]
         closes: Vec<String>,
+        /// The paths it changes, up to the GitHub listing limit.
+        #[serde(default)]
+        files: Vec<String>,
     },
     /// A writer took the item, or took over from one that could not finish.
     Started {

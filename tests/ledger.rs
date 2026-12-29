@@ -231,7 +231,7 @@ fn a_kill_leaves_the_ledger_locked_or_broken() {
 }
 
 #[test]
-fn offers_from_before_base_branches_were_recorded_fail_to_reopen() {
+fn older_offers_without_a_base_or_files_fail_to_reopen() {
     let (_dir, path) = file();
     drop(Ledger::open(&path).unwrap());
     Connection::open(&path)
@@ -248,6 +248,7 @@ fn offers_from_before_base_branches_were_recorded_fail_to_reopen() {
         (offer.stage, offer.base, offer.off_default),
         (Stage::Reviewing, None, false)
     );
+    assert!(matches!(&ledger.entries().unwrap()[0].event, Event::Offered { files, .. } if files.is_empty()));
 }
 
 #[test]
@@ -263,6 +264,7 @@ fn whoever_asks_again_overtakes_those_who_wait() {
         base_change: None,
         off_default: false,
         closes: vec![],
+        files: vec![],
     };
     ledger.record(&item(1), &offered("a")).unwrap();
     ledger.record(&item(2), &offered("b")).unwrap();
@@ -286,6 +288,7 @@ fn a_pause_keeps_a_finished_review_from_its_author() {
         base_change: None,
         off_default: false,
         closes: vec![],
+        files: vec![],
     };
     ledger.record(&item(1), &offered).unwrap();
     assert!(!ledger.unfinished().unwrap()[0].begun);

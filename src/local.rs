@@ -72,6 +72,9 @@ impl Hub for &Local {
     fn offer(&self, _: &ItemId) -> Result<Option<Offer>, Trouble> {
         Ok(None)
     }
+    fn offer_merged(&self, _: &ItemId) -> Result<bool, Trouble> {
+        Ok(false)
+    }
     fn pushed(&self, _: &ItemId) -> Result<Option<String>, Trouble> {
         Ok(self.head())
     }

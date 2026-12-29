@@ -23,7 +23,7 @@ use tracing::{error, field::debug, info, warn};
 use crate::{
     alert::Alerts,
     compare::Choice,
-    ledger::{self, Ledger, Waiting},
+    ledger::{self, Ledger, Rival, Waiting},
     log,
 };
 
@@ -106,6 +106,8 @@ pub struct Offer {
     pub families: Vec<String>,
     /// The addresses of the issues it closes.
     pub closes: Vec<String>,
+    /// The paths it changes, as listed with the offer.
+    pub files: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,6 +164,8 @@ pub trait Hub: Sync {
     fn offers(&self, place: &str) -> Result<Vec<(ItemId, Offer)>, Trouble>;
     /// One of those, if it still is.
     fn offer(&self, id: &ItemId) -> Result<Option<Offer>, Trouble>;
+    /// Whether an offer was merged, even if it is no longer listed.
+    fn offer_merged(&self, id: &ItemId) -> Result<bool, Trouble>;
 
     fn pushed(&self, id: &ItemId) -> Result<Option<String>, Trouble>;
     /// `false` if someone else's commits are there. They are never overwritten. GitHub wants to know beforehand whether
@@ -681,7 +685,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         }
         if item.stage == Stage::Reviewing {
             if self.rivals_turned_down(id)? >= VERSIONS {
-                return self.stop(id, item, StopReason::TurnedDown);
+                return self.stop_with_advice(id, item, StopReason::TurnedDown, Some(RETHINK));
             }
             // Asked again about the same commit, another reviewer judges whether the findings are right.
             if self.is_turned_down(item) && item.turned_down.iter().all(|one| one.head != head) {
@@ -1120,16 +1124,26 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         item.turned_down.len() >= self.settings.review_rounds
     }
 
-    /// How many other pull requests for the same issue have had all their reviews.
+    /// How many other versions have had all their reviews, up to the limit.
     fn rivals_turned_down(&self, id: &ItemId) -> Result<usize, Interrupted> {
         let rivals = self.ledger().rivals(id)?;
         let mut count = 0;
         for rival in rivals {
-            count += usize::from(match self.item(&rival) {
+            let (id, files_only) = match rival {
+                Rival::SameIssue(id) => (id, false),
+                Rival::SameFiles(id) => (id, true),
+            };
+            let turned_down = match self.item(&id) {
                 // Nobody here can tell, and one review too many is paid for.
                 Err(ledger::Error::Newer(_)) => true,
                 rival => rival?.is_some_and(|rival| self.is_turned_down(&rival)),
-            });
+            };
+            if turned_down && (!files_only || !self.hub.offer_merged(&id)?) {
+                count += 1;
+                if count == VERSIONS {
+                    break;
+                }
+            }
         }
         Ok(count)
     }
@@ -1380,6 +1394,16 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
 
     /// Tells the issue's author why, then stops. In that order, so a crash can't leave them untold.
     fn stop(&self, id: &ItemId, item: &Item, why: StopReason) -> Result<Next, Interrupted> {
+        self.stop_with_advice(id, item, why, None)
+    }
+
+    fn stop_with_advice(
+        &self,
+        id: &ItemId,
+        item: &Item,
+        why: StopReason,
+        advice: Option<&str>,
+    ) -> Result<Next, Interrupted> {
         if !self.let_go(id, item)? {
             return Ok(Next::Again);
         }
@@ -1398,7 +1422,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             None => String::new(),
         };
         let text = if item.offered.is_some() && why == StopReason::TurnedDown {
-            let instead = self.instead(id, item)?;
+            let instead = match advice {
+                Some(advice) => advice,
+                None => self.instead(id, item)?,
+            };
             format!("This version gets no further review.{last}\n\n{instead}")
         } else {
             explain(why, &last)
@@ -1530,6 +1557,7 @@ fn offered(offer: Offer) -> Event {
         base_change: offer.base_change,
         off_default: offer.off_default,
         closes: offer.closes,
+        files: offer.files,
     }
 }
 
@@ -1544,8 +1572,9 @@ fn introduce(id: &ItemId) -> String {
 /// How many versions of a change may be turned down before the issue itself is the problem.
 const VERSIONS: usize = 2;
 
-const RETHINK: &str = "Reviews turned down more than one version of what this issue asks for, so no other version is \
-                       reviewed. Think the issue through again or split it, and write that as a new issue.";
+const RETHINK: &str = "Reviews turned down more than one version of this work, so no other version is reviewed. \
+                       Adding the review label again won't help. Split the work into smaller pull requests that change \
+                       other files, or have a person merge it.";
 
 /// What the author of a pull request reads once its reviews are used up.
 const ANEW: &str = "Reviews turned this version down as often as they may, so another repair is not reviewed. Start again from \
