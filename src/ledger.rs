@@ -192,6 +192,15 @@ impl Reader {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// The machine's calendar day for a ledger timestamp, as `YYYY-MM-DD`, when it falls on one.
+    pub(crate) fn local_date(&self, at: u64) -> Result<Option<String>, Error> {
+        let Ok(seconds) = i64::try_from(at / 1000) else {
+            return Ok(None);
+        };
+        let mut date = self.0.prepare_cached("SELECT date(?1, 'unixepoch', 'localtime')")?;
+        Ok(date.query_row([seconds], |row| row.get::<_, Option<String>>(0))?)
+    }
+
     /// Changes that landed before `until` and were never looked at again: the item, its commit and when it landed.
     /// One whose issue was labelled again is left out, because the work on it goes on.
     pub fn unaged(&self, until: u64) -> Result<Vec<(ItemId, String, u64)>, Error> {
