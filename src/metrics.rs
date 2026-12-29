@@ -627,33 +627,26 @@ fn total(rounds: &[Round], now: u64) -> Total {
 /// Whatever the time that is asked for: it is about now.
 fn failing(entries: &[Entry]) -> Vec<Failing> {
     let mut ends = vec![];
-    for pair in entries.windows(2).filter(|pair| pair[0].id == pair[1].id) {
-        let Event::Worked(work) = &pair[0].event else { continue };
-        let trouble = match &pair[1].event {
-            Event::Failed {
-                fault: Fault::Ours(what),
-                ..
-            } => Some(*what),
-            _ => None,
-        };
-        // These two say nothing about the agent: Shipru itself was stopped, or its disk is full.
-        if !matches!(trouble, Some(Ours::Interrupted | Ours::Disk)) {
-            ends.push((pair[1].at, &work.agent.name, trouble));
+    for entry in entries {
+        if let Event::Worked(work) = &entry.event {
+            ends.push((entry.at, work));
         }
     }
-    ends.sort_by_key(|(at, ..)| *at);
+    ends.sort_by_key(|(at, _)| *at);
     let mut failing = BTreeMap::new();
-    for (_, agent, trouble) in ends {
-        let tries = failing.get(agent).map_or(0, |last: &Failing| last.tries);
+    for (_, Work { agent, trouble, .. }) in ends {
         match trouble {
-            None => drop(failing.remove(agent)),
+            None => drop(failing.remove(&agent.name)),
+            // These two say nothing about the agent: Shipru itself was stopped, or its disk is full.
+            Some(Ours::Interrupted | Ours::Disk) => {}
             Some(trouble) => {
+                let tries = failing.get(&agent.name).map_or(0, |last: &Failing| last.tries) + 1;
                 let agent_now = Failing {
-                    agent: agent.clone(),
-                    trouble,
-                    tries: tries + 1,
+                    agent: agent.name.clone(),
+                    trouble: *trouble,
+                    tries,
                 };
-                failing.insert(agent, agent_now);
+                failing.insert(&agent.name, agent_now);
             }
         }
     }
@@ -713,6 +706,7 @@ mod tests {
             tokens: None,
             cost,
             findings: None,
+            trouble: None,
         })
     }
 
@@ -770,42 +764,38 @@ mod tests {
 
     #[test]
     fn an_agent_that_never_works_is_not_told_or_one_that_works_again_is() {
-        let admitted = Event::Admitted {
-            label: "1".into(),
-            labels: vec![],
+        let of = |troubles: &[Option<Ours>]| {
+            let started = [
+                Event::Admitted {
+                    label: "1".into(),
+                    labels: vec![],
+                },
+                Event::Started {
+                    writer: "a".into(),
+                    wishes: 0,
+                    anew: false,
+                },
+            ];
+            let session = |trouble: &Option<Ours>| {
+                let Event::Worked(mut work) = work(Role::Writer, "m", None) else {
+                    unreachable!()
+                };
+                work.trouble = *trouble;
+                Event::Worked(work)
+            };
+            let events: Vec<_> = started.into_iter().chain(troubles.iter().map(session)).collect();
+            Metrics::of(&entries("o/r#1", &events), 0, 9000).failing
         };
-        let started = Event::Started {
-            writer: "a".into(),
-            wishes: 0,
-            anew: false,
-        };
-        let failed = |what| Event::Failed {
-            fault: Fault::Ours(what),
-            detail: String::new(),
-            agent: Some("a".into()),
-        };
-        let worked = work(Role::Writer, "m", None);
-        let begun = [admitted, started, worked.clone(), committed("a")];
-        let fails = [
-            worked.clone(),
-            failed(Ours::Credential),
-            worked.clone(),
-            failed(Ours::Unreachable),
-            worked.clone(),
-            failed(Ours::Interrupted),
-            worked.clone(),
-            failed(Ours::Disk),
-        ];
-        let stuck = [&begun[..3], &fails].concat();
-        let of = |events: &[Event]| Metrics::of(&entries("o/r#1", events), 0, 9000).failing;
+        let (refused, silent) = (Some(Ours::Credential), Some(Ours::Unreachable));
+        let ours = [Some(Ours::Interrupted), Some(Ours::Disk)];
         let told = Failing {
             agent: "a".into(),
             trouble: Ours::Unreachable,
             tries: 2,
         };
-        assert_eq!(of(&stuck), [told]);
-        assert_eq!(of(&[&stuck[..], &[worked, committed("b")]].concat()), []);
-        assert_eq!(of(&begun), []);
+        assert_eq!(of(&[None, refused, silent, ours[0], ours[1]]), [told]);
+        assert_eq!(of(&[refused, silent, None]), []);
+        assert_eq!(of(&ours), []);
     }
 
     #[test]

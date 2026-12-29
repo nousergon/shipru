@@ -1184,7 +1184,14 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
     /// Records what a session used before looking at how it ended.
     fn finish<T>(&self, id: &ItemId, agent: &str, session: Session<T>) -> Result<T, Interrupted> {
         let ran = session.work.is_some();
-        if let Some(work) = session.work {
+        if let Some(mut work) = session.work {
+            work.trouble = match &session.result {
+                Err(Failure {
+                    fault: Fault::Ours(what),
+                    ..
+                }) => Some(*what),
+                _ => None,
+            };
             self.record(id, &Event::Worked(work))?;
         }
         if session.result.is_ok() {

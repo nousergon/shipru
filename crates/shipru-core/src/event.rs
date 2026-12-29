@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{Fault, Issue};
+use crate::{Fault, Issue, Ours};
 
 /// Something that happened to an item. The ledger is a list of these.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +186,9 @@ pub struct Work {
     pub cost: Option<u64>,
     /// Defects a reviewer named. `None` for a writer.
     pub findings: Option<u32>,
+    /// How it ended, if it failed through no fault of the item. Older entries don't say.
+    #[serde(default)]
+    pub trouble: Option<Ours>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

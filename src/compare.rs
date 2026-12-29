@@ -588,6 +588,7 @@ mod tests {
                     tokens: None,
                     cost,
                     findings: None,
+                    trouble: None,
                 },
                 solved: Some(n < solved),
                 fault: None,

@@ -924,6 +924,7 @@ impl<S: Source> Shop<S> {
             tokens: tokens.or_else(|| program.is_pi.then(|| pi::tokens(&room.home)).flatten()),
             cost: cost.filter(|_| program.knows_cost),
             findings: None,
+            trouble: None,
         };
         (Some(work), result.map(|()| (text, answers)))
     }

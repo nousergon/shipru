@@ -401,6 +401,7 @@ fn work(name: &str, role: Role) -> Work {
         tokens: None,
         cost: Some(2),
         findings: None,
+        trouble: None,
     }
 }
 
@@ -2226,6 +2227,13 @@ fn an_agent_that_can_not_start_in_one_repository_rests_for_all() {
         while setup.world.state().asked.is_empty() {
             engine.step(&id()).unwrap();
         }
+        let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+        let failing = shipru::metrics::Metrics::of(&reader.entries().unwrap(), 0, 0).failing;
+        assert_eq!(
+            (failing[0].agent.as_str(), failing[0].trouble),
+            ("one", what),
+            "nobody is told"
+        );
         for item in [id(), other] {
             // Nobody wrote anything in the other repository yet.
             setup.world.state().wrote.clear();
