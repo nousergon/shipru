@@ -92,7 +92,7 @@ fn a_try_that_waits_for_ever_for_a_broken_agent() {
 }
 
 #[test]
-fn status_looks_healthy_while_an_agent_keeps_failing() {
+fn status_hides_a_failing_agent_or_fails_a_deploy_for_it() {
     let dir = TempDir::new().unwrap();
     let settings = "folder = \"data\"\nrepo = []\n[agents.one]\nfamily = \"x\"\ncommand = [\"one\"]\n[roles]\nwrite = [\"one\"]\nreview_by = \"off\"";
     fs::write(dir.path().join("shipru.toml"), settings).unwrap();
@@ -142,10 +142,10 @@ fn status_looks_healthy_while_an_agent_keeps_failing() {
             .unwrap();
     }
     let bad = status(&ledger);
-    assert!(!bad.status.success());
     let logged = String::from_utf8_lossy(&bad.stderr);
+    assert!(bad.status.success(), "{logged}");
     assert!(
-        logged.contains(r#"Agent \"one\" failed in 3 sessions (last failure: Credential)"#),
+        logged.contains(r#""error":"Agent \"one\" failed in 3 sessions (last failure: Credential)"#),
         "{logged}"
     );
     assert!(!logged.contains("raw failure detail"), "{logged}");

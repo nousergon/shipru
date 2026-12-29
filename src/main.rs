@@ -78,7 +78,7 @@ enum Command {
         #[arg(long, default_value = ".")]
         code: PathBuf,
     },
-    /// Say what Shipru is doing. It fails if Shipru is down or stuck, or an agent keeps failing
+    /// Say what Shipru is doing. It fails if Shipru is down or stuck, and only warns of an agent that keeps failing
     Status,
     /// Begin no new issue, but finish those that were begun. It works at once, also on a Shipru that is running
     Pause,
@@ -270,24 +270,23 @@ fn status(ledger: &Path, pause_file: &Path) -> Result<(), Box<dyn Error>> {
     let agents = reader
         .failing_agents(now)
         .map_err(|_| "ledger::Error in Reader::failing_agents")?;
-    let mut problems = vec![];
+    // Not a failure of Shipru, whose other agents work on. A deploy that asks for one would undo the very release
+    // that repairs the agent.
+    for (agent, count, what) in agents {
+        let error = format!("Agent {agent:?} failed in {count} sessions (last failure: {what:?})");
+        warn!(error, "an agent keeps failing");
+    }
     match Reader::seen(ledger)? {
-        None => problems.push("Shipru is not running".into()),
-        Some(ago) if ago > STUCK => problems.push(format!(
+        None => Err("Shipru is not running".into()),
+        Some(ago) if ago > STUCK => Err(format!(
             "Shipru is stuck: it has not listed its issues in the last {} minutes. Its log says why",
             STUCK.as_secs() / 60
-        )),
-        Some(ago) => println!("Running. It last looked around {} seconds ago.", ago.as_secs()),
-    }
-    for (agent, count, what) in agents {
-        problems.push(format!(
-            "Agent {agent:?} failed in {count} sessions (last failure: {what:?})"
-        ));
-    }
-    if problems.is_empty() {
-        Ok(())
-    } else {
-        Err(problems.join("; ").into())
+        )
+        .into()),
+        Some(ago) => {
+            println!("Running. It last looked around {} seconds ago.", ago.as_secs());
+            Ok(())
+        }
     }
 }
 
