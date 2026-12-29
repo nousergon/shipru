@@ -53,6 +53,7 @@ struct State {
     /// The writer says that there is nothing to change.
     already_done: bool,
     held: Vec<String>,
+    unready: Option<String>,
     /// Whose lines are in the branch.
     wrote: Vec<String>,
     /// Agents whose plan is used up.
@@ -322,6 +323,9 @@ impl Workshop for &World {
     }
     fn held(&self, _: &ItemId, _: &str) -> Result<Vec<String>, Failure> {
         Ok(self.call(|s| s.held.clone()))
+    }
+    fn unready(&self, _: &ItemId, _: &Issue, _: &str) -> Result<Option<String>, Failure> {
+        Ok(self.call(|s| s.unready.clone()))
     }
     fn writers(&self, _: &ItemId) -> Result<Vec<String>, Trouble> {
         Ok(self.call(|s| s.wrote.clone()))
@@ -1050,36 +1054,74 @@ fn fail(problem: &str) -> Result<Verdict, Failure> {
 }
 
 #[test]
-fn a_draft_that_reviews_turned_down_twice_is_mended_for_ever() {
-    // The last answer comes first: a review that only the new version gets.
-    for (last, stage, asked) in [
-        (vec![], Stage::Landed, 6),
-        (vec![fail("e"), fail("d")], Stage::Stopped, 8),
-    ] {
-        for calls in 0.. {
-            let mut setup = Setup::new();
-            setup.settings.attempts = 2;
-            setup.world.state().reviews = [last.clone(), vec![fail("c"), fail("b")]].concat();
-            setup.world.state().fuse = Some((calls, true));
-            let crashed = catch_unwind(AssertUnwindSafe(|| setup.drive())).is_err();
-            setup.world.state().fuse = None;
-            setup.drive();
-            assert_eq!(setup.item().stage, stage, "crash at call {calls}");
-            let state = setup.world.state();
-            if crashed {
-                continue;
-            }
-            assert_eq!(state.asked.len(), asked);
-            // It hears of both, builds on nothing of theirs, and so everyone else may review it.
-            assert_eq!(
-                state.asked[4..6],
-                ["one writes, told None and a:3: b and a:3: c", "two reviews c3"]
-            );
-            let told = state.comments.iter().any(|text| text.contains("a:3: d\na:3: e"));
-            assert_eq!(told, stage == Stage::Stopped, "{:?}", state.comments);
-            break;
+fn a_change_that_can_not_pass_costs_a_review_or_nobody_hears_why() {
+    for offered in [false, true] {
+        let setup = Setup::new();
+        if offered {
+            setup.world.state().issues.clear();
+            setup.world.state().offer = Some(offer("p1", "1"));
         }
+        setup.world.state().unready = Some("It adds 301 lines.".into());
+        setup.drive();
+        let state = setup.world.state();
+        assert!(
+            !state.asked.iter().any(|asked| asked.contains("reviews")),
+            "{:?}",
+            state.asked
+        );
+        assert!(state.comments[0].contains("It adds 301 lines."), "{:?}", state.comments);
     }
+}
+
+#[test]
+fn a_draft_that_reviews_turned_down_twice_is_paid_for_again_before_anyone_thought_it_through() {
+    for calls in 0.. {
+        let mut setup = Setup::new();
+        setup.settings.attempts = 3;
+        setup.world.state().reviews = vec![fail("c"), fail("b")];
+        setup.world.state().fuse = Some((calls, true));
+        let crashed = catch_unwind(AssertUnwindSafe(|| setup.drive())).is_err();
+        setup.world.state().fuse = None;
+        setup.drive();
+        assert_eq!(setup.item().stage, Stage::Stopped, "crash at call {calls}");
+        if crashed {
+            continue;
+        }
+        assert_eq!(setup.world.state().asked.len(), 4);
+        assert!(setup.world.state().comments[0].contains("a:3: b\na:3: c"));
+
+        // The next version hears of both, builds on nothing of theirs, and so everyone else may review it.
+        setup.world.state().issues.get_mut(&id()).unwrap().label = Some("2".into());
+        setup.drive();
+        assert_eq!(setup.item().stage, Stage::Landed);
+        assert_eq!(
+            setup.world.state().asked[4..],
+            ["one writes, told None and a:3: b and a:3: c", "two reviews c3"]
+        );
+        break;
+    }
+}
+
+#[test]
+fn a_new_round_builds_on_the_rejected_draft_because_its_author_was_faster_than_the_stop() {
+    let faster = (0..60).filter(|&calls| {
+        let mut setup = Setup::new();
+        setup.settings.attempts = 3;
+        setup.world.state().reviews = vec![fail("c"), fail("b")];
+        setup.world.state().fuse = Some((calls, true));
+        let crashed = catch_unwind(AssertUnwindSafe(|| setup.drive())).is_err();
+        setup.world.state().fuse = None;
+        // Both reviews were had, and it isn't stopped.
+        if !crashed || setup.world.state().asked.len() < 4 || setup.item().stage != Stage::Ready {
+            return false;
+        }
+        setup.world.state().issues.get_mut(&id()).unwrap().label = Some("2".into());
+        setup.drive();
+        assert_eq!(setup.item().stage, Stage::Landed);
+        assert_eq!(setup.world.state().wrote, ["one"], "crash at call {calls}");
+        true
+    });
+    assert!(faster.count() > 0);
 }
 
 #[test]
@@ -1100,7 +1142,7 @@ fn a_pull_request_that_was_turned_down_twice_is_reviewed_for_ever_or_a_wrong_fin
     };
     ask("p1", "1", vec![fail("b")]);
     let (_, told) = ask("p2", "1", vec![fail("c")]);
-    assert!(told.contains("FAIL at head p2") && told.contains("Start again from the issue"));
+    assert!(told.contains("FAIL at head p2") && told.contains("First find what led to these faults"));
     // Another repair gets no answer, unless somebody asks for one.
     assert_eq!(ask("p3", "1", vec![]), (String::new(), String::new()));
     let (asked, told) = ask("p3", "2", vec![]);

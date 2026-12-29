@@ -93,6 +93,8 @@ impl Setup {
                 check: minute,
                 free: 0,
                 kept_free: 0,
+                review_lines: None,
+                uncounted: vec![],
             },
             stop: Arc::new(AtomicBool::new(false)),
             sound: HashMap::new().into(),
@@ -620,9 +622,28 @@ fn a_writer_is_forgotten_whose_lines_the_next_draft_keeps() {
 }
 
 #[test]
+fn a_change_counts_as_too_large_for_what_nobody_wrote_or_its_writer_never_hears_the_limit() {
+    let act = r#"grep -q "more than 2 lines" "$HOME/prompt" && git mv kept.txt moved.txt; seq 9 > sub.lock; seq "$SEQ" > new.txt"#;
+    for (lines, fits) in [(2, true), (3, false)] {
+        let mut setup = Setup::new(&act.replace("$SEQ", &lines.to_string()), "Done");
+        setup.shop.limits.review_lines = Some(2);
+        setup.shop.limits.uncounted = vec!["*.lock".into()];
+        let head = setup.written().head;
+        assert!(!setup.show(&format!("{head}:moved.txt")).is_empty());
+        let mut issue = issue();
+        let unready = setup.shop.unready(&setup.id, &issue, &head).unwrap();
+        assert_eq!(unready.is_none(), fits, "{unready:?}");
+        issue.body.push_str("\nSize: one list");
+        assert_eq!(setup.shop.unready(&setup.id, &issue, &head).unwrap(), None);
+    }
+}
+
+#[test]
 fn a_change_that_begins_anew_keeps_the_last_draft_or_its_writer() {
     let mut setup = Setup::new("echo mine > kept.txt; echo new > new.txt", "Done");
     let given_up = setup.written().head;
+    assert!(setup.shop.start_again(&setup.id).unwrap());
+    // Asked once more after a crash, it adds nothing to the history.
     assert!(setup.shop.start_again(&setup.id).unwrap());
     assert!(setup.shop.writers(&setup.id).unwrap().is_empty());
 
@@ -664,7 +685,7 @@ fn a_workflow_that_the_newest_code_replaced_is_pushed_unreviewed() {
 
 #[test]
 fn a_pull_request_from_a_fork_that_the_reviewer_never_sees() {
-    let setup = Setup::new(
+    let mut setup = Setup::new(
         r#"grep -q three kept.txt && grep -q "+three" "$HOME/prompt" && SAY='{\"verdict\":\"pass\"}'"#,
         "",
     );
@@ -679,6 +700,9 @@ fn a_pull_request_from_a_fork_that_the_reviewer_never_sees() {
         offered: true,
         ..issue()
     };
+    // Its size is asked for first, and only GitHub has it by then.
+    setup.shop.limits.review_lines = Some(1);
+    assert_eq!(setup.shop.unready(&setup.id, &offered, tree.trim()).unwrap(), None);
     let session = setup.shop.review(&setup.id, &offered, tree.trim(), "fake", None);
     assert_eq!(session.result.unwrap(), Verdict::Pass);
 }

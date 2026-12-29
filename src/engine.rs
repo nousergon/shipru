@@ -247,6 +247,8 @@ pub trait Workshop: Sync {
     /// Lets the next draft begin from the default branch, with nothing of the last one. `false` if that would drop what a
     /// person wrote.
     fn start_again(&self, id: &ItemId) -> Result<bool, Trouble>;
+    /// What a change lacks to be worth a review, if anything, and what to do about it.
+    fn unready(&self, id: &ItemId, issue: &Issue, head: &str) -> Result<Option<String>, Failure>;
     /// Whether it changes workflow files. GitHub runs those with the repository's secrets as soon as they are pushed, so
     /// nothing may leave this machine before a review has passed it.
     fn changes_workflows(&self, id: &ItemId, head: &str) -> Result<bool, Failure>;
@@ -766,6 +768,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             if !self.let_go(id, item)? {
                 return Ok(Next::Again);
             }
+            // Its author was faster than the stop that gives this version up.
+            if self.is_turned_down(item) {
+                self.workshop.start_again(id)?;
+            }
             let withdrawn = Event::Withdrawn { why };
             let Some(label) = issue.label.filter(|_| issue.open) else {
                 self.record(id, &withdrawn)?;
@@ -950,17 +956,18 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
     }
 
     fn draft(&self, id: &ItemId, item: &Item, issue: &Issue) -> Result<Next, Interrupted> {
-        // A version that needs a third repair has the wrong design, and each repair adds to it.
-        let anew = self.is_turned_down(item);
-        if anew && !item.given_up.is_empty() {
+        // A version that needs another repair has the wrong design, and an agent that begins anew from the same words mostly
+        // fails again. So whoever wrote the issue thinks it through first. The next round builds on this version only if a
+        // person wrote into it.
+        if self.is_turned_down(item) {
             self.workshop.start_again(id)?;
             return self.stop(id, item, StopReason::TurnedDown);
         }
-        if !anew && item.failed_drafts >= self.settings.attempts {
+        if item.failed_drafts >= self.settings.attempts {
             return self.stop(id, item, StopReason::OutOfAttempts);
         }
         // A draft that nobody may review can't land, so it isn't written. It builds on what others wrote before it.
-        let wrote = if anew { vec![] } else { self.workshop.writers(id)? };
+        let wrote = self.workshop.writers(id)?;
         let before = self.barred(&wrote);
         let usable = |writer: &&Agent| {
             !writer.not_for.iter().any(|label| issue.labels.contains(label))
@@ -991,24 +998,17 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             return Ok(Next::Later);
         };
 
-        if anew && !self.workshop.start_again(id)? {
-            return self.stop(id, item, StopReason::TurnedDown);
-        }
-        let item = self.record(
+        self.record(
             id,
             &Event::Started {
                 writer: writer.name.clone(),
                 wishes: issue.wishes.len(),
-                anew,
+                anew: false,
             },
         )?;
-        let issue = Issue {
-            given_up: item.given_up,
-            ..issue.clone()
-        };
         let mut session = self
             .workshop
-            .write(id, &issue, &writer.name, item.findings.as_deref(), allowance.budget);
+            .write(id, issue, &writer.name, item.findings.as_deref(), allowance.budget);
         // There was room when it began, and there is again now. Asked the same way, it would do the same for the same money.
         if let (Some(_), Err(failure)) = (&session.work, &mut session.result)
             && failure.fault == Fault::Ours(Ours::Disk)
@@ -1052,6 +1052,12 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 },
             )?;
             return Ok(Next::Again);
+        }
+        let unready = self.workshop.unready(id, issue, head);
+        if let Some(lacks) = unready.map_err(|failure| Interrupted::Failed(failure, None))? {
+            let why = StopReason::Unready;
+            let mark = format!("unready-{}-{head}", item.label);
+            return self.say_stop(id, item, why, &mark, &explain(why, &format!(" {lacks}")));
         }
         let families = match &item.offered {
             Some(families) => Some(families.clone()),
@@ -1454,7 +1460,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         self.comment_once(id, mark, text)?;
         self.record(id, &Event::Stopped { why })?;
         // Its author is told on the pull request, and nobody else has to act.
-        if item.offered.is_none() || why != StopReason::TurnedDown {
+        if item.offered.is_none() || !matches!(why, StopReason::TurnedDown | StopReason::Unready) {
             self.alerts.stopped(&id.to_string(), why);
         }
         Ok(Next::Finished)
@@ -1594,8 +1600,9 @@ const RETHINK: &str = "Reviews turned down more than one version of this work, s
                        other files, or have a person merge it.";
 
 /// What the author of a pull request reads once its reviews are used up.
-const ANEW: &str = "Reviews turned this version down as often as they may, so another repair is not reviewed. Start again from \
-                    the issue, in a new pull request and with a simpler design in which these faults can't happen. If you \
+const ANEW: &str = "Reviews turned this version down as often as they may, so another repair is not reviewed. First find what \
+                    led to these faults. Then split the work, or start again in a new pull request with a simpler design in \
+                    which they can't happen. If you \
                     think that a finding is wrong, push nothing, remove the label and add it again: then a reviewer who has \
                     not judged this commit does.";
 
@@ -1604,7 +1611,7 @@ fn explain(why: StopReason, last: &str) -> String {
         StopReason::OutOfAttempts => ("every draft failed", "Make the issue clearer or smaller"),
         StopReason::TurnedDown => (
             "reviews turned this change down as often as they may",
-            "Think the issue through again or split it",
+            "First find what in the issue led there, and write a simpler design into it or split it",
         ),
         StopReason::NoAgent => (
             "no agent in the settings may write it and have it reviewed",
@@ -1623,6 +1630,7 @@ fn explain(why: StopReason, last: &str) -> String {
             "the code changed again before each review of it ended",
             "Turn on GitHub's merge queue, which needs no such race",
         ),
+        StopReason::Unready => ("a review of this change would be wasted", "Correct that"),
         StopReason::Issue(why) => (why.words(), "Correct that"),
     };
     format!("Shipru stopped because {what}.{last}\n\n{next}, or remove the label and add it again to retry.")
