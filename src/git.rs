@@ -143,8 +143,13 @@ impl Repo {
         let Some(last) = self.last(key)? else {
             return Ok(true);
         };
-        if self.writers(key)?.iter().any(|writer| writer == UNKNOWN) {
+        let writers = self.writers(key)?;
+        if writers.iter().any(|writer| writer == UNKNOWN) {
             return Ok(false);
+        }
+        // It did already, and was asked again after a crash.
+        if writers.is_empty() {
+            return Ok(true);
         }
         self.forget(key, &self.over(&last, default)?)?;
         Ok(true)

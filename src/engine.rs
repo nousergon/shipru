@@ -951,7 +951,8 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
 
     fn draft(&self, id: &ItemId, item: &Item, issue: &Issue) -> Result<Next, Interrupted> {
         // A version that needs another repair has the wrong design, and an agent that begins anew from the same words mostly
-        // fails again. So whoever wrote the issue thinks it through first, and the next round begins without this version.
+        // fails again. So whoever wrote the issue thinks it through first. The next round builds on this version only if a
+        // person wrote into it.
         if self.is_turned_down(item) {
             self.workshop.start_again(id)?;
             return self.stop(id, item, StopReason::TurnedDown);
@@ -1598,8 +1599,7 @@ fn explain(why: StopReason, last: &str) -> String {
         StopReason::OutOfAttempts => ("every draft failed", "Make the issue clearer or smaller"),
         StopReason::TurnedDown => (
             "reviews turned this change down as often as they may",
-            "The next draft begins without this one and hears what was wrong with it. First find what in the issue led there, \
-             and write a simpler design into it or split it",
+            "First find what in the issue led there, and write a simpler design into it or split it",
         ),
         StopReason::NoAgent => (
             "no agent in the settings may write it and have it reviewed",
