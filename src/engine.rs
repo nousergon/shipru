@@ -923,6 +923,14 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         }
         let turn = item.failed_drafts as usize % writers.len();
         writers.rotate_left(turn);
+        // Keep the order within each group, but try the families already in this version first.
+        let families: Vec<_> = wrote
+            .iter()
+            .filter_map(|name| self.family(name).map(String::as_str))
+            .collect();
+        if !families.is_empty() {
+            writers.sort_by_key(|writer| !families.contains(&writer.family.as_str()));
+        }
         let allowed = writers
             .into_iter()
             .find_map(|agent| Some((agent, self.allow(agent, id.repo())?)));

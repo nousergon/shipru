@@ -115,6 +115,10 @@ pub struct Total {
     pub stopped: u32,
     pub withdrawn: u32,
     pub unfinished: u32,
+    /// Our drafts in the reviewing stage now, regardless of the reporting period.
+    pub awaiting_review: u32,
+    /// Seconds since the oldest of those drafts entered reviewing, or zero when none are waiting.
+    pub oldest_review_wait_seconds: u64,
     /// Landed rounds that were looked at again two weeks later, and those of which most was still there.
     pub aged: u32,
     pub standing: u32,
@@ -180,9 +184,11 @@ impl Faults {
 }
 
 impl Metrics {
-    /// `entries` are in order within each item. Only rounds taken at `since` or later count.
+    /// `entries` are grouped by item, in order within each. Only rounds taken at `since` or later count toward history.
     pub fn of(entries: &[Entry], since: u64, now: u64) -> Self {
         let mut rounds: Vec<Round> = vec![];
+        let mut reviewing_since = None;
+        let (mut awaiting_review, mut oldest_review_wait_seconds) = (0, 0);
         for (n, entry) in entries.iter().enumerate() {
             if let Event::Admitted { labels, .. } | Event::Relabelled { labels, .. } = &entry.event {
                 let mut round = Round::new(entry, labels);
@@ -201,15 +207,32 @@ impl Metrics {
             if let Event::Merged { head, .. } = &entry.event {
                 land_the_round_of(head, &mut rounds);
             }
+            let next = entries.get(n + 1).filter(|next| next.id == entry.id);
             if let Some(round) = rounds.last_mut() {
-                let next = entries.get(n + 1).filter(|next| next.id == entry.id);
                 round.note(entry, next.map_or(now, |next| next.at));
+            }
+            if entry.after.stage == Stage::Reviewing {
+                reviewing_since.get_or_insert(entry.at);
+            } else {
+                reviewing_since = None;
+            }
+            // Only the last state of each item counts, before filtering historical rounds by date.
+            if next.is_none()
+                && let Some(at) = reviewing_since.take()
+                && entry.after.offered.is_none()
+            {
+                awaiting_review += 1;
+                oldest_review_wait_seconds = oldest_review_wait_seconds.max(now.saturating_sub(at) / 1000);
             }
         }
         rounds.retain(|round| round.taken >= since);
         Self {
             format: FORMAT,
-            total: total(&rounds),
+            total: Total {
+                awaiting_review,
+                oldest_review_wait_seconds,
+                ..total(&rounds)
+            },
             models: models(&rounds),
             rounds,
         }
@@ -690,6 +713,70 @@ mod tests {
         ] {
             assert!(text.lines().any(|one| one == line), "{line} is not in\n{text}");
         }
+    }
+
+    #[test]
+    fn a_draft_waiting_for_review_is_hidden_or_an_offered_review_counts() {
+        let mut all = entries(
+            "o/r#1",
+            &[Event::Offered {
+                label: "1".into(),
+                labels: vec![],
+                head: "p".into(),
+                families: vec![],
+                closes: vec![],
+            }],
+        );
+        let json_total = |all: &[Entry]| {
+            let json = serde_json::to_value(Metrics::of(all, 10_000, 20_000)).unwrap();
+            let total = &json["total"];
+            (
+                total["awaiting_review"].as_u64().unwrap(),
+                total["oldest_review_wait_seconds"].as_u64().unwrap(),
+            )
+        };
+        assert_eq!(json_total(&all), (0, 0));
+
+        let draft = [
+            Event::Admitted {
+                label: "1".into(),
+                labels: vec![],
+            },
+            Event::Started {
+                writer: "a".into(),
+                wishes: 0,
+                anew: false,
+            },
+            committed("a"),
+            Event::CheckPassed { head: "a".into() },
+        ];
+        let mut retried = draft.to_vec();
+        retried.extend([
+            Event::Failed {
+                fault: Fault::Draft(Draft::ReviewFindings),
+                detail: String::new(),
+                agent: None,
+            },
+            draft[1].clone(),
+            committed("a"),
+            Event::CheckPassed { head: "a".into() },
+            Event::Failed {
+                fault: Fault::Ours(Ours::AgentStopped),
+                detail: String::new(),
+                agent: None,
+            },
+        ]);
+        all.extend(entries("o/r#2", &retried));
+        assert_eq!(json_total(&all), (1, 13));
+        all.extend(entries("o/r#3", &draft));
+        assert_eq!(json_total(&all), (2, 17));
+        let mut approved = draft.to_vec();
+        approved.push(Event::Approved {
+            head: "a".into(),
+            by: "x".into(),
+        });
+        all.extend(entries("o/r#4", &approved));
+        assert_eq!(json_total(&all), (2, 17));
     }
 
     #[test]

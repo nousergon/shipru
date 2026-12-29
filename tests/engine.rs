@@ -326,7 +326,9 @@ impl Workshop for &World {
                 };
             }
             s.drafts += 1;
-            s.wrote.push(writer.into());
+            if !s.already_done {
+                s.wrote.push(writer.into());
+            }
             Session {
                 work: Some(work(writer, Role::Writer)),
                 result: Ok(Change {
@@ -814,8 +816,8 @@ fn a_retry_opens_a_second_pull_request_or_forgets_the_findings() {
         [
             "one writes, told None",
             "two reviews c1",
-            r#"two writes, told Some("a.rs:3: off by one")"#,
-            "three reviews c2"
+            r#"one writes, told Some("a.rs:3: off by one")"#,
+            "two reviews c2"
         ]
     );
 }
@@ -831,15 +833,37 @@ fn fail(problem: &str) -> Result<Verdict, Failure> {
 }
 
 #[test]
+fn a_repair_adds_a_new_family_even_though_one_that_wrote_it_can_start() {
+    for (resting, writer) in [(vec![], "four"), (vec!["one".into(), "four".into()], "two")] {
+        let mut setup = Setup::new();
+        setup.settings.writers.push(agent("four", "red"));
+        setup.world.state().reviews = vec![fail("wrong")];
+        let engine = setup.engine();
+        engine.admit().unwrap();
+        for _ in 0..3 {
+            assert_eq!(engine.step(&id()).unwrap(), Next::Again);
+        }
+        assert_eq!(setup.world.state().asked, ["one writes, told None", "two reviews c1"]);
+        setup.world.state().resting = resting;
+        assert_eq!(engine.step(&id()).unwrap(), Next::Again);
+        assert_eq!(
+            setup.world.state().asked[2],
+            format!(r#"{writer} writes, told Some("a:3: wrong")"#)
+        );
+    }
+}
+
+#[test]
 fn a_draft_that_reviews_turned_down_twice_is_mended_for_ever() {
     // The last answer comes first: a review that only the new version gets.
+    // Two failed drafts rotate the new version to the third writer, who did not write the first version.
     for (last, stage, asked) in [
         (vec![], Stage::Landed, 6),
         (vec![fail("e"), fail("d")], Stage::Stopped, 8),
     ] {
         for calls in 0.. {
             let mut setup = Setup::new();
-            setup.settings.attempts = 2;
+            setup.settings.writers.push(agent("four", "blue"));
             setup.world.state().reviews = [last.clone(), vec![fail("c"), fail("b")]].concat();
             setup.world.state().fuse = Some((calls, true));
             let crashed = catch_unwind(AssertUnwindSafe(|| setup.drive())).is_err();
@@ -854,7 +878,7 @@ fn a_draft_that_reviews_turned_down_twice_is_mended_for_ever() {
             // It hears of both, builds on nothing of theirs, and so everyone else may review it.
             assert_eq!(
                 state.asked[4..6],
-                ["one writes, told None and a:3: b and a:3: c", "two reviews c3"]
+                ["four writes, told None and a:3: b and a:3: c", "one reviews c3"]
             );
             let told = state.comments.iter().any(|text| text.contains("a:3: d\na:3: e"));
             assert_eq!(told, stage == Stage::Stopped, "{:?}", state.comments);
@@ -1256,7 +1280,7 @@ fn a_change_that_can_never_merge_waits_forever() {
     setup.drive();
     let state = setup.world.state();
     assert!(
-        state.asked.contains(&r#"two writes, told Some("lint failed")"#.into()),
+        state.asked.contains(&r#"one writes, told Some("lint failed")"#.into()),
         "{:?}",
         state.asked
     );
