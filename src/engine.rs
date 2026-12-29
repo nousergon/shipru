@@ -1422,7 +1422,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             None => String::new(),
         };
         if item.content_refused
-            && matches!(why, StopReason::OutOfAttempts | StopReason::NoVerdict | StopReason::TurnedDown)
+            && matches!(
+                why,
+                StopReason::OutOfAttempts | StopReason::NoVerdict | StopReason::TurnedDown
+            )
         {
             last.push_str(&format!("\n\nReason: {}.", Ours::ContentRefused.words()));
         }
