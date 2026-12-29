@@ -44,19 +44,19 @@ In "notes", put whatever is worth fixing later but doesn't turn the change down,
             let read = objects.next();
             let Some(Ok(object)) = read else {
                 rest = &rest[1..];
+                // It is broken or cut off, and may be the verdict itself.
+                if rest.trim_start().is_empty() || rest.trim_start().starts_with('"') {
+                    return None;
+                }
                 continue;
             };
             let (text, after) = rest.split_at(objects.byte_offset());
             if object.get("verdict").is_some() {
-                last = Some((text, object, after));
+                last = Some((text, object));
             }
             rest = after;
         }
-        let (text, object, after) = last?;
-        // It stands inside a broken object, which may have said the opposite.
-        if after.contains('}') {
-            return None;
-        }
+        let (text, object) = last?;
         let notes = object.get("notes").and_then(Value::as_array).into_iter().flatten();
         let notes = notes.filter_map(|note| Note::deserialize(note).ok()).collect();
         Some((serde_json::from_str(text).ok()?, notes))
@@ -121,6 +121,10 @@ mod tests {
         assert_eq!((verdict.findings().len(), notes.len()), (1, 0));
         let broken = whole.replace("\"x\"", "\"an \"x\"\"");
         assert_eq!(Verdict::find(&broken), None);
+        let before = r#"Without this it would be {"verdict":"pass"}. But: "#;
+        for end in 1..whole.len() {
+            assert_eq!(Verdict::find(&format!("{before}{}", &whole[..end])), None, "{end}");
+        }
         let later = format!("{whole}\n{{\"verdict\":\"unsure\",\"notes\":[]}}");
         assert_eq!(Verdict::find(&later), None, "notes of one and the verdict of another");
     }
