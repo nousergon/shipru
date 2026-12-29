@@ -211,11 +211,18 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
             .serve(&listener);
         }
         Command::Verify => {
-            let balance = Reader::open(&ledger)?.verify()?;
+            let reader = Reader::open(&ledger)?;
+            let balance = reader.verify()?;
             for (stage, items) in &balance {
                 println!("{:<10} {items}", stage.name());
             }
             println!("{:<10} {}", "total", balance.values().sum::<u64>());
+            if !reader.newer().is_empty() {
+                println!("Not counted, because a newer release wrote what this one can't read:");
+            }
+            for id in reader.newer() {
+                println!("{id}");
+            }
             info!(items = balance.values().sum::<u64>(), "ledger balances");
         }
     }
