@@ -60,6 +60,9 @@ pub struct Round {
     /// Every version of its drafts, the one that counts last.
     #[serde(skip)]
     versions: Vec<Version>,
+    /// When the current stay in the review stage began, in milliseconds since 1970.
+    #[serde(skip)]
+    reviewing_since: Option<u64>,
     /// Somebody sent it back to work: an earlier round had stopped, or an agent had begun in it.
     #[serde(skip)]
     again: bool,
@@ -115,6 +118,10 @@ pub struct Total {
     pub stopped: u32,
     pub withdrawn: u32,
     pub unfinished: u32,
+    /// Our drafts that are in the review stage now.
+    pub awaiting_review: u32,
+    /// Seconds in the review stage for the longest current wait, if any.
+    pub longest_review_wait_seconds: Option<u64>,
     /// Landed rounds that were looked at again two weeks later, and those of which most was still there.
     pub aged: u32,
     pub standing: u32,
@@ -209,7 +216,7 @@ impl Metrics {
         rounds.retain(|round| round.taken >= since);
         Self {
             format: FORMAT,
-            total: total(&rounds),
+            total: total(&rounds, now),
             models: models(&rounds),
             rounds,
         }
@@ -271,6 +278,7 @@ impl Round {
             failures: vec![],
             sessions: vec![],
             versions: vec![],
+            reviewing_since: None,
             again: false,
         }
     }
@@ -283,6 +291,11 @@ impl Round {
     fn note(&mut self, entry: &Entry, until: u64) {
         let stage = entry.after.stage;
         let before = std::mem::replace(&mut self.stage, stage.name());
+        if stage == Stage::Reviewing {
+            self.reviewing_since.get_or_insert(entry.at);
+        } else {
+            self.reviewing_since = None;
+        }
         if stage.unfinished() {
             *self.seconds.entry(stage.name()).or_default() += until.saturating_sub(entry.at) / 1000;
         } else {
@@ -546,7 +559,7 @@ fn known(unknown: u32, sessions: u32, sum: String) -> String {
     }
 }
 
-fn total(rounds: &[Round]) -> Total {
+fn total(rounds: &[Round], now: u64) -> Total {
     let mut total = Total::default();
     let mut waits = vec![];
     for round in rounds {
@@ -555,6 +568,11 @@ fn total(rounds: &[Round]) -> Total {
         if round.offered {
             total.reviewed += u32::from(round.stage == Stage::Reviewed.name());
             continue;
+        }
+        if let Some(since) = round.reviewing_since {
+            total.awaiting_review += 1;
+            let seconds = now.saturating_sub(since) / 1000;
+            total.longest_review_wait_seconds = total.longest_review_wait_seconds.max(Some(seconds));
         }
         total.taken += 1;
         total.unaided += u32::from(round.unaided);
