@@ -194,11 +194,8 @@ impl Reader {
 
     /// The machine's calendar day for a ledger timestamp, as `YYYY-MM-DD`, when it falls on one.
     pub(crate) fn local_date(&self, at: u64) -> Result<Option<String>, Error> {
-        let Ok(seconds) = i64::try_from(at / 1000) else {
-            return Ok(None);
-        };
         let mut date = self.0.prepare_cached("SELECT date(?1, 'unixepoch', 'localtime')")?;
-        Ok(date.query_row([seconds], |row| row.get::<_, Option<String>>(0))?)
+        Ok(date.query_row([at / 1000], |row| row.get(0))?)
     }
 
     /// Changes that landed before `until` and were never looked at again: the item, its commit and when it landed.

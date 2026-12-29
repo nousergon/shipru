@@ -430,10 +430,9 @@ impl Round {
                 ..
             } => {
                 self.drafts += 1;
-                let mut writers = self.sessions.iter().rev().filter(|work| work.role == Role::Writer);
                 self.counts(Version {
                     head: head.clone(),
-                    model: writers.next().map(|work| work.agent.model.clone()).unwrap_or_default(),
+                    model: self.last_writer().unwrap_or_default().to_owned(),
                     files: *files,
                     added: *added,
                     removed: *removed,
@@ -483,10 +482,21 @@ struct Days<'a> {
 impl Days<'_> {
     fn ends(&mut self, rounds: &[Round]) -> Result<(), ledger::Error> {
         for round in rounds.iter().filter(|round| !round.offered) {
-            if let Some((at, model)) = &round.end {
-                if let Some(row) = self.row(*at, model.as_deref(), Role::Writer, &round.labels, &round.repository)? {
-                    row.ended(round, *at);
-                }
+            let Some((at, writer)) = &round.end else {
+                continue;
+            };
+            // The draft that counts may predate the last writer session.
+            let model = round
+                .versions
+                .last()
+                .map(|draft| draft.model.as_str())
+                .or(writer.as_deref());
+            let elapsed = self
+                .ledger
+                .local_date(round.taken)?
+                .and_then(|_| at.checked_sub(round.taken));
+            if let Some(row) = self.row(*at, model, Role::Writer, &round.labels, &round.repository)? {
+                row.ended(round, elapsed);
             }
         }
         Ok(())
@@ -559,7 +569,9 @@ impl Days<'_> {
                             row.verdicts_pass += 1;
                         } else {
                             row.verdicts_fail += 1;
-                            row.findings.add(work.and_then(|work| work.findings).map(u64::from));
+                            if work.is_none() {
+                                row.findings.add(None);
+                            }
                         }
                     }
                 }
@@ -570,16 +582,21 @@ impl Days<'_> {
 }
 
 impl DayCounts {
-    fn ended(&mut self, round: &Round, at: u64) {
+    fn ended(&mut self, round: &Round, elapsed: Option<u64>) {
         self.attempts += 1;
         self.redone += u64::from(round.drafts.saturating_sub(1));
         self.retries_ours += u64::from(round.faults.ours);
-        let elapsed = at.saturating_sub(round.taken);
-        self.seconds += elapsed / 1000;
-        self.seconds_count += 1;
+        let landed = round.stage == Stage::Landed.name();
+        if let Some(elapsed) = elapsed {
+            self.seconds += elapsed / 1000;
+            self.seconds_count += 1;
+            if landed {
+                self.landed_in(elapsed);
+            }
+        }
         self.withdrawn += u64::from(round.stage == Stage::Withdrawn.name());
         self.stopped += u64::from(round.stage == Stage::Stopped.name());
-        if round.stage != Stage::Landed.name() {
+        if !landed {
             return;
         }
         self.merged += 1;
@@ -588,17 +605,6 @@ impl DayCounts {
             .iter()
             .any(|failed| matches!(failed.fault, Fault::Draft(Draft::ReviewFindings | Draft::ChangesAsked)));
         self.first_review_passed += u64::from(!turned_down);
-        const HOUR: u64 = 3_600_000;
-        let bucket = if elapsed < HOUR {
-            &mut self.landed_under_1h
-        } else if elapsed < 4 * HOUR {
-            &mut self.landed_1_4h
-        } else if elapsed <= 24 * HOUR {
-            &mut self.landed_4_24h
-        } else {
-            &mut self.landed_over_24h
-        };
-        *bucket += 1;
         let written = (!round.edited).then_some((round.added, round.removed));
         // Aging measures the merge commit itself, even when its head was not one of our drafts.
         let added = round.aged.map(|aged| aged.added).or(written.map(|(added, _)| added));
@@ -611,8 +617,25 @@ impl DayCounts {
         }
     }
 
+    fn landed_in(&mut self, elapsed: u64) {
+        const HOUR: u64 = 3_600_000;
+        let bucket = if elapsed < HOUR {
+            &mut self.landed_under_1h
+        } else if elapsed < 4 * HOUR {
+            &mut self.landed_1_4h
+        } else if elapsed <= 24 * HOUR {
+            &mut self.landed_4_24h
+        } else {
+            &mut self.landed_over_24h
+        };
+        *bucket += 1;
+    }
+
     fn worked(&mut self, work: &Work) {
         self.sessions += 1;
+        if work.role == Role::Reviewer {
+            self.findings.add(work.findings.map(u64::from));
+        }
         self.unknown_cost_sessions += u64::from(work.cost.is_none());
         self.cost_microusd += work.cost.unwrap_or_default();
         self.tokens_in.add(work.tokens.map(|tokens| tokens.input));
@@ -842,7 +865,8 @@ fn total(rounds: &[Round]) -> Total {
             round
                 .ended
                 .filter(|_| landed)
-                .map(|ended| ended.saturating_sub(round.taken) / 1000),
+                .and_then(|ended| ended.checked_sub(round.taken))
+                .map(|elapsed| elapsed / 1000),
         );
         total.faults.draft += round.faults.draft;
         total.faults.issue += round.faults.issue;
@@ -1046,6 +1070,7 @@ mod tests {
             let good = metrics.models.iter().find(|one| one.model == "good").unwrap();
             assert_eq!((good.ended, good.landed), (1, 1));
             let landing = report.days.iter().find(|day| day.counts.merged == 1).unwrap();
+            assert_eq!(landing.key.model.as_deref(), Some("good"));
             assert_eq!(landing.key.complexity.as_deref(), Some(latest));
             assert_eq!(landing.key.kind.as_deref(), Some(latest));
         }
@@ -1414,8 +1439,43 @@ mod tests {
         let landing = &report.days[2];
         assert_eq!((landing.key.model.as_deref(), landing.key.role), (Some("writer"), "writer"));
         assert_eq!((landing.counts.attempts, landing.counts.merged), (1, 1));
-        assert_eq!(landing.counts.seconds, 7);
+        assert_eq!((landing.counts.seconds, landing.counts.seconds_count), (7, 1));
+        assert_eq!(landing.counts.landed_under_1h, 1);
         assert_eq!((landing.counts.aged_count, landing.counts.lines_added.0), (1, Some(3)));
+    }
+
+    #[test]
+    fn a_retry_erases_findings_recorded_before_the_verdict() {
+        let mut first = work(Role::Reviewer, "first", None);
+        if let Event::Worked(work) = &mut first {
+            work.findings = Some(3);
+        }
+        let all = entries(
+            "o/r#1",
+            &[
+                Event::Admitted {
+                    label: "1".into(),
+                    labels: vec![],
+                },
+                Event::Started {
+                    writer: "a".into(),
+                    wishes: 0,
+                    anew: false,
+                },
+                committed("a"),
+                Event::CheckPassed { head: "a".into() },
+                first,
+                work(Role::Reviewer, "next", None),
+            ],
+        );
+        let (_folder, reader) = ledger(&all);
+        let report = Metrics::with_days(&reader, 0, 6000).unwrap();
+        let first = report
+            .days
+            .iter()
+            .find(|day| day.key.model.as_deref() == Some("first"))
+            .unwrap();
+        assert_eq!((first.counts.findings.0, first.counts.verdicts_fail), (Some(3), 0));
     }
 
     #[test]
@@ -1561,7 +1621,7 @@ mod tests {
     }
 
     #[test]
-    fn a_timestamp_sqlite_cannot_date_is_dropped() {
+    fn an_invalid_timestamp_invents_a_day_or_a_zero_second_merge() {
         let mut all = entries(
             "o/r#1",
             &[
@@ -1581,5 +1641,16 @@ mod tests {
         let report = Metrics::with_days(&reader, 0, 0).unwrap();
         assert_eq!(report.metrics.total.landed, 1);
         assert!(report.days.is_empty());
+
+        all[1].at = 1000;
+        for start in [i64::MAX as u64, 2000] {
+            all[0].at = start;
+            let (_folder, reader) = ledger(&all);
+            let report = Metrics::with_days(&reader, 0, 0).unwrap();
+            let row = &report.days[0].counts;
+            assert_eq!((row.attempts, row.merged), (1, 1));
+            assert_eq!((row.seconds_count, row.landed_under_1h), (0, 0));
+            assert_eq!(report.metrics.total.median_seconds_to_land, None);
+        }
     }
 }

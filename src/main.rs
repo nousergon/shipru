@@ -91,10 +91,10 @@ enum Command {
     },
     /// Show what was done, how well and at what cost
     Metrics {
-        /// Only issues taken in the last so many days (daily JSON totals always cover the whole ledger)
+        /// Only issues taken in the last so many days
         #[arg(long, conflicts_with = "json")]
         days: Option<u64>,
-        /// Everything, for another program to read
+        /// Everything, including daily totals over the whole ledger, for another program to read
         #[arg(long)]
         json: bool,
         /// The sums in the text format of Prometheus. Its node exporter reads them from a file
