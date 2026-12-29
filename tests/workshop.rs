@@ -817,6 +817,35 @@ fn an_empty_account_looks_like_a_broken_agent() {
 }
 
 #[test]
+fn a_provider_refusal_looks_like_a_broken_agent_or_leaks_its_text() {
+    for (error, what) in [
+        (
+            r#"{"code":-32603,"message":"Internal error: 400: conversation too long"}"#,
+            Ours::ContentRefused,
+        ),
+        (
+            r#"{"code":-32603,"message":"Internal error","data":{"response":{"httpStatusCode":400,"message":"refused_content"}}}"#,
+            Ours::ContentRefused,
+        ),
+        (
+            r#"{"code":-32603,"message":"Internal error: request took 1400 ms"}"#,
+            Ours::AgentStopped,
+        ),
+    ] {
+        let mut setup = Setup::new("echo new > new.txt", "Done");
+        setup.agent().env.push(("UNPAID".into(), error.into()));
+        let log = setup.dir.path().join("session.log");
+        let result = tracing::subscriber::with_default(shipru::log::json(fs::File::create(&log).unwrap()), || {
+            fault(setup.write())
+        });
+        assert_eq!(result.0, Fault::Ours(what), "{error}");
+        let log = fs::read_to_string(log).unwrap();
+        assert!(log.contains("the agent failed"));
+        assert!(!log.contains("conversation too long") && !log.contains("refused_content"));
+    }
+}
+
+#[test]
 fn a_plan_that_starts_again_by_itself_asks_a_person_for_money() {
     let mut setup = Setup::new("echo new > new.txt", "Done");
     let error = r#"{"code":-32003,"message":"You've hit your session limit","data":{"errorKind":"rate_limit"}}"#;

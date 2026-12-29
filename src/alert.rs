@@ -93,8 +93,8 @@ impl Alerts {
                 "fault_disk",
                 "Make room on it, or lower `free_gb`. It goes on by itself once there is room",
             ),
-            // The next agent is asked, and a stop or a limit is by choice.
-            Ours::NoVerdict | Ours::Interrupted | Ours::Spent => return,
+            // Item failures are told when it stops. An interruption or spend limit is by choice.
+            Ours::NoVerdict | Ours::ContentRefused | Ours::Interrupted | Ours::Spent => return,
         };
         let now = Instant::now();
         let mut faults = self.faults.lock().unwrap_or_else(PoisonError::into_inner);

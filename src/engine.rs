@@ -616,7 +616,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 // No other agent has more room.
                 let agent = agent.filter(|_| failure.fault != Fault::Ours(Ours::Disk));
                 let ours = matches!(failure.fault, Fault::Ours(_));
-                if ours && failure.fault != Fault::Ours(Ours::NoVerdict) {
+                if ours && !matches!(failure.fault, Fault::Ours(Ours::NoVerdict | Ours::ContentRefused)) {
                     let who = match (&agent, failure.fault) {
                         // What stops it may be this project's set-up, and then it can still work for others.
                         (Some(agent), Fault::Ours(Ours::AgentStopped | Ours::OutOfTime)) => only_for(id.repo(), agent),
@@ -1413,7 +1413,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         } else {
             item.findings.clone()
         };
-        let last = match findings {
+        let mut last = match findings {
             Some(_) if self.hub.leaks(id)? => {
                 "\n\nNot everyone who reads this may see the code, so the last problem is only in what `shipru log` shows."
                     .to_owned()
@@ -1421,6 +1421,11 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             Some(text) => format!("\n\nThe last problem:\n\n{text}"),
             None => String::new(),
         };
+        if item.content_refused
+            && matches!(why, StopReason::OutOfAttempts | StopReason::NoVerdict | StopReason::TurnedDown)
+        {
+            last.push_str(&format!("\n\nReason: {}.", Ours::ContentRefused.words()));
+        }
         let text = if item.offered.is_some() && why == StopReason::TurnedDown {
             let instead = match advice {
                 Some(advice) => advice,

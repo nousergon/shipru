@@ -243,20 +243,21 @@ async fn talk(sandbox: &Sandbox<'_>, ask: &Ask<'_>, heard: &Arc<Mutex<Heard>>) -
         () = listen => return Err(stopped("the agent could not be reached".into())),
     };
     let ended = ended.map_err(|error| {
+        let names = error.data.as_ref().map(named).unwrap_or_default();
+        let bad_request = has_status(&error.message, &names, "400");
         let what = match error.code {
             ErrorCode::AUTH_REQUIRED => Ours::Credential,
             // A plan whose hours or week are used up starts again by itself.
             _ if i32::from(error.code) == QUOTA_EXCEEDED => Ours::Spent,
-            _ if unpaid(&error) => Ours::Unpaid,
+            _ if unpaid(&error.message, &names) => Ours::Unpaid,
+            _ if bad_request => Ours::ContentRefused,
             _ => Ours::AgentStopped,
         };
-        // The log gets only the names and numbers it gives, because its sentences may repeat the task or a key.
-        let program = lock(heard).program.clone();
-        let named = error.data.as_ref().map(named).unwrap_or_default();
+        // Even a short name in the data may repeat part of a refused job.
         warn!(
-            agent = program,
+            agent = lock(heard).program,
             code = i32::from(error.code),
-            named = named.join(" "),
+            named = (!bad_request).then(|| names.join(" ")),
             "the agent failed"
         );
         let complaints = String::from_utf8_lossy(&complaints);
@@ -340,10 +341,10 @@ impl Usage {
     }
 }
 
-/// Whether the model wants money before it goes on. The protocol has no code for that, so only the words of the provider
-/// or the name that the agent gave it say so. Only their letters count: one writes `usageLimitExceeded`, another
-/// `usage_limit_exceeded` or "usage limit exceeded".
-fn unpaid(error: &Error) -> bool {
+/// Whether the model wants money before it goes on. ACP has no code for that, so look for the HTTP status or the
+/// provider's words. Only their letters count: one writes `usageLimitExceeded`, another `usage_limit_exceeded`
+/// or "usage limit exceeded".
+fn unpaid(message: &str, names: &[String]) -> bool {
     const SIGNS: [&str; 9] = [
         "insufficientbalance",
         "insufficientcredit",
@@ -355,12 +356,16 @@ fn unpaid(error: &Error) -> bool {
         "usagelimit",
         "spendlimit",
     ];
-    let names = error.data.as_ref().map(named).unwrap_or_default();
-    let said = format!("{} {}", error.message, names.join(" ")).to_lowercase();
+    let said = format!("{message} {}", names.join(" ")).to_lowercase();
     let letters: String = said.chars().filter(char::is_ascii_alphabetic).collect();
-    said.split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|word| word == "402")
-        || SIGNS.iter().any(|sign| letters.contains(sign))
+    has_status(message, names, "402") || SIGNS.iter().any(|sign| letters.contains(sign))
+}
+
+fn has_status(message: &str, names: &[String], status: &str) -> bool {
+    message
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word == status)
+        || names.iter().any(|name| name == status)
 }
 
 /// The names and numbers in what came with an error, such as `usageLimitExceeded` or an HTTP status.
@@ -395,7 +400,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use agent_client_protocol::Error;
     use serde_json::json;
 
     use super::{named, unpaid};
@@ -409,7 +413,7 @@ mod tests {
             ("You have used all available credits.", true),
             ("429 rate_limit_exceeded: try again in 20 s", false),
         ] {
-            assert_eq!(unpaid(&Error::new(-32603, said)), empty, "{said}");
+            assert_eq!(unpaid(said, &[]), empty, "{said}");
         }
     }
 
