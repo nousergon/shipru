@@ -420,7 +420,8 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         Ok(())
     }
 
-    /// What is closest to its end goes first, so a review comes before a draft. Then the most urgent, then the oldest.
+    /// What is closest to its end goes first, so a review comes before a draft. Then the most urgent, then
+    /// what was begun, then the oldest.
     fn in_order(&self, mut items: Vec<Waiting>) -> Vec<ItemId> {
         let paused = self.settings.pause_file.exists();
         items.retain(|item| {
@@ -440,10 +441,9 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 Stage::Landing => 0,
                 Stage::Reviewing => 1,
                 Stage::Checking => 2,
-                _ if item.begun => 3,
-                _ => 4,
+                _ => 3,
             };
-            (left, place.unwrap_or(urgent.len()))
+            (left, place.unwrap_or(urgent.len()), !item.begun)
         });
         items.into_iter().map(|item| item.id).collect()
     }
