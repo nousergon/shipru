@@ -51,6 +51,9 @@ use crate::{
 /// The name of our verdict on a commit. GitHub's rules can require it.
 pub const VERDICT: &str = "Shipru review";
 
+/// How many characters GitHub allows in a commit status description.
+const STATUS_TEXT: usize = 140;
+
 /// Who merges what is in a merge queue.
 const QUEUE_BOT: &str = "github-merge-queue";
 
@@ -131,6 +134,7 @@ query($owner: String!, $name: String!, $trackerOwner: String!, $tracker: String!
     ref(qualifiedName: $ref) { target { oid } }
     pullRequests(headRefName: $branch, last: 20) { nodes {
       id number state headRefOid closedAt isCrossRepository
+      labels(first: 100) { nodes { name } pageInfo { hasNextPage endCursor } }
       mergeCommit { oid } mergedBy { login } autoMergeRequest { enabledAt } mergeQueueEntry { id }
     } }
   }
@@ -312,7 +316,7 @@ impl Github {
         }
         data["repository"]["viewer"] = data["viewer"].take();
         serde_json::from_value(data["repository"].take())
-            .map_err(|error| trouble(Ours::Unreachable, format!("GitHub's answer makes no sense: {error}")))
+            .map_err(|_| trouble(Ours::Unreachable, "serde_json::Error in Github::ask".into()))
     }
 
     /// An issue asks for a change in its own repository, and one in Linear in its team's. In Linear and in the shared
@@ -338,6 +342,23 @@ impl Github {
             // Anyone can use our branch's name in their own fork.
             !pull.is_cross_repository && (pull.state == "OPEN" || pull.closed_at.as_deref() >= Some(since))
         })
+    }
+
+    fn review_requested(&self, pull: &PullNode) -> Result<bool, Trouble> {
+        if pull.state != "OPEN" {
+            return Ok(false);
+        }
+        let Some(label) = &self.labels.review else {
+            return Ok(false);
+        };
+        let requested = pull.labels.nodes.iter().any(|one| one.name.eq_ignore_ascii_case(label));
+        if !requested && pull.labels.page_info.has_next_page {
+            return Err(trouble(
+                Ours::Unreachable,
+                "Incomplete label list in Github::review_requested".into(),
+            ));
+        }
+        Ok(requested)
     }
 
     fn open(&self, id: &ItemId) -> Result<(Repository, PullNode), Trouble> {
@@ -697,6 +718,7 @@ impl Hub for &Github {
             number: pull.number,
             head: pull.head_ref_oid.clone(),
             state,
+            review_requested: self.review_requested(pull)?,
         }))
     }
 
@@ -709,21 +731,38 @@ impl Hub for &Github {
             .map(drop)
     }
 
-    fn has_verdict(&self, id: &ItemId, head: &str) -> Result<bool, Trouble> {
+    fn has_verdict(&self, id: &ItemId, head: &str, text: Option<&str>) -> Result<bool, Trouble> {
         let token = self.token(id.repo(), Purpose::Read)?;
         let commit = format!("/repos/{}/commits/{head}", id.repo());
         let (path, list) = match &self.sign_in {
             SignIn::App(_) => ("check-runs?per_page=100&filter=latest", "check_runs"),
             SignIn::Token(_) => ("status?per_page=100", "statuses"),
         };
-        let answer = self.http.get(&token, &format!("{commit}/{path}"))?;
-        let empty = vec![];
+        let answer = self
+            .http
+            .get(&token, &format!("{commit}/{path}"))
+            .map_err(|error| trouble(error.what, "Trouble reading verdict in Github::has_verdict".into()))?;
+        let entries = answer[list]
+            .as_array()
+            .ok_or_else(|| trouble(Ours::Unreachable, "Missing verdict list in Github::has_verdict".into()))?;
         let passed = |entry: &Value| match &self.sign_in {
             // Another app may use the same name.
-            SignIn::App(app) => entry["name"] == VERDICT && entry["conclusion"] == "success" && app.is(&entry["app"]),
-            SignIn::Token(_) => entry["context"] == VERDICT && entry["state"] == "success",
+            SignIn::App(app) => {
+                entry["name"] == VERDICT
+                    && entry["conclusion"] == "success"
+                    && app.is(&entry["app"])
+                    && text.is_none_or(|text| entry["output"]["summary"] == text)
+            }
+            SignIn::Token(_) => {
+                entry["context"] == VERDICT
+                    && entry["state"] == "success"
+                    && text.is_none_or(|text| {
+                        let description = shorten(text, STATUS_TEXT);
+                        entry["description"].as_str() == Some(description.as_str())
+                    })
+            }
         };
-        Ok(answer[list].as_array().unwrap_or(&empty).iter().any(passed))
+        Ok(entries.iter().any(passed))
     }
 
     fn tells(&self) -> bool {
@@ -798,7 +837,7 @@ impl Hub for &Github {
             ),
             SignIn::Token(_) => (
                 format!("{repo}/statuses/{head}"),
-                json!({ "context": VERDICT, "state": "success", "description": shorten(text, 140) }),
+                json!({ "context": VERDICT, "state": "success", "description": shorten(text, STATUS_TEXT) }),
             ),
         };
         self.http.post(&token, &path, &verdict).map(drop)
@@ -811,18 +850,22 @@ impl Hub for &Github {
 
     /// GitHub merges once everything it requires has passed. If nothing is
     /// left to wait for it refuses to wait, so then it is asked to merge now.
-    fn request_merge(&self, id: &ItemId, wanted: &Pull) -> Result<(), Trouble> {
+    fn request_merge(&self, id: &ItemId, wanted: &Pull, review_can_reopen: bool) -> Result<bool, Trouble> {
         let (at, pull) = self.open(id)?;
         if pull.number != wanted.number {
             let detail = format!("pull request {} took the place of {}", pull.number, wanted.number);
             return Err(trouble(Ours::Refused, detail));
         }
         let head = &wanted.head;
+        // The label may have arrived since the engine last looked at the pull request.
+        if review_can_reopen && pull.head_ref_oid == head.as_str() && self.review_requested(&pull)? {
+            return Ok(false);
+        }
         let token = self.token(id.repo(), Purpose::Merge)?;
         let mut wanted = json!({ "pull": pull.id, "head": head });
         // A merge queue has a method of its own, and there is no way past it.
         if self.rules(id.repo())?.1.queue {
-            return self.http.graphql(&token, MERGE, &wanted).map(drop);
+            return self.http.graphql(&token, MERGE, &wanted).map(|_| true);
         }
         let method = match at {
             Repository {
@@ -837,12 +880,12 @@ impl Hub for &Github {
         };
         wanted["method"] = method.to_uppercase().into();
         if self.http.graphql(&token, MERGE, &wanted).is_ok() {
-            return Ok(());
+            return Ok(true);
         }
         let path = format!("/repos/{}/pulls/{}/merge", id.repo(), pull.number);
         self.http
             .put(&token, &path, &json!({ "sha": head, "merge_method": method }))
-            .map(drop)
+            .map(|_| true)
     }
 
     fn call_off(&self, id: &ItemId) -> Result<(), Trouble> {
@@ -1080,6 +1123,7 @@ struct PullNode {
     head_ref_oid: String,
     closed_at: Option<String>,
     is_cross_repository: bool,
+    labels: Page<Name>,
     merge_commit: Option<Commit>,
     merged_by: Option<Login>,
     auto_merge_request: Option<Value>,
@@ -1276,7 +1320,7 @@ mod tests {
         assert!(!github.issue(&missing).unwrap().open);
         assert!(github.pull(&missing).unwrap().is_none());
         assert!(github.pushed(&missing).unwrap().is_none());
-        assert!(!github.has_verdict(&missing, &variable("GITHUB_SHA")).unwrap());
+        assert!(!github.has_verdict(&missing, &variable("GITHUB_SHA"), None).unwrap());
         assert!(
             !github
                 .has_comment(&format!("{repo}#1").parse().unwrap(), "none")
