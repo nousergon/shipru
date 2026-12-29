@@ -697,7 +697,7 @@ fn a_second_review_searches_the_whole_change_again() {
     for (heard, reviewer) in [
         (
             vec![&first],
-            r#"grep -q "one too few" "$HOME/prompt" && grep -q "^+four" "$HOME/since.diff" && ! grep -q "^+three" "$HOME/since.diff""#,
+            r#"grep -q "one too few" "$HOME/prompt" && grep -q "all that people asked for" "$HOME/prompt" && grep -q "^+four" "$HOME/since.diff" && ! grep -q "^+three" "$HOME/since.diff""#,
         ),
         // Asked again about the same commit.
         (

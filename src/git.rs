@@ -318,13 +318,16 @@ impl Repo {
 
     /// All that the issue's branch changes, seen from where it left the default branch.
     pub fn diff(&self, default: &str, head: &str) -> Result<String, Trouble> {
-        let range = format!("{default}...{head}");
-        self.git(["diff", "--no-ext-diff", "--no-textconv", "--no-color", &range])
+        self.shown(&format!("{default}...{head}"))
     }
 
     /// All that differs between two commits, wherever each came from.
     pub fn since(&self, earlier: &str, head: &str) -> Result<String, Trouble> {
-        self.git(["diff", "--no-ext-diff", "--no-textconv", "--no-color", earlier, head])
+        self.shown(&format!("{earlier}..{head}"))
+    }
+
+    fn shown(&self, range: &str) -> Result<String, Trouble> {
+        self.git(["diff", "--no-ext-diff", "--no-textconv", "--no-color", range])
     }
 
     /// The size of that same change, for the record.

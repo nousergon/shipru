@@ -1300,8 +1300,8 @@ fn reviewing(issue: &Issue, diff: &str, rules: Option<&str>, since: Option<&str>
         });
         format!(
             "# What earlier reviews found\n\n{heard}This is another review of the same change, and it counts for it before all \
-             that stands above: look only at whether each of these still holds, and at what changed since. {since} A finding \
-             that was wrong needs no repair. A defect that was there before and that no review named turns the change down \
+             that stands above: look only at whether each of these still holds, whether the change does all that people asked for \
+             on its pull request, and at what changed since. {since} A finding that was wrong needs no repair. A defect that was there before and that no review named turns the change down \
              only if it leaks a secret, loses data or spends money that nobody allowed.\n\n"
         )
     });
