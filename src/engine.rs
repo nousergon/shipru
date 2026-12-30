@@ -80,6 +80,8 @@ pub struct Issue {
     pub blocked: bool,
     /// Why it can't be worked on as it is.
     pub problem: Option<shipru_core::Issue>,
+    /// The heading to fill in when the problem is `NoSection`.
+    pub missing_section: Option<String>,
     /// It is a pull request that somebody else offers for review.
     pub offered: bool,
     /// What people who may change the repository asked for on its pull request, oldest first.
@@ -281,8 +283,6 @@ pub struct Settings {
     pub repos: Vec<String>,
     /// The most urgent first.
     pub priority_labels: Vec<String>,
-    /// The section each label asks for.
-    pub sections: BTreeMap<String, String>,
     /// Tried in order.
     pub writers: Vec<Agent>,
     /// Puts them in another order for each issue.
@@ -818,16 +818,12 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         }
 
         // Once the change is reviewed, new words in the issue no longer matter.
-        if item.stage != Stage::Landing {
-            if let Some(why) = issue.problem {
-                return self.stop(id, item, StopReason::Issue(why));
-            }
-            if let Some(heading) =
-                shipru_core::Issue::missing_section(&issue.body, &issue.labels, &self.settings.sections)
-            {
-                let why = StopReason::Issue(shipru_core::Issue::NoSection);
-                return self.stop_with_advice(id, item, why, Some(&format!("Fill in the \"{heading}\" section")));
-            }
+        if let Some(why) = issue.problem.filter(|_| item.stage != Stage::Landing) {
+            let advice = issue
+                .missing_section
+                .as_ref()
+                .map(|heading| format!("Fill in the \"{heading}\" section"));
+            return self.stop_with_advice(id, item, StopReason::Issue(why), advice.as_deref());
         }
 
         // GitHub keeps them, so no restart, new label or later draft loses one.

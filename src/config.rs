@@ -489,6 +489,7 @@ impl Config {
             &settings.trusted,
             self.folder.clone(),
         );
+        github.require_sections(self.sections.clone());
         github.tell_verdicts_to(self.verdict_command.clone());
         if let Some(linear) = &self.linear {
             let key = variable(&linear.key_env).filter(|key| !key.is_empty());
@@ -582,7 +583,6 @@ impl Config {
     pub fn settings(&self) -> Result<Settings, Error> {
         Ok(Settings {
             priority_labels: self.priority_labels.clone(),
-            sections: self.sections.clone(),
             repos: self.works_on().map(str::to_lowercase).collect(),
             writers: self.writers(&[])?,
             reviewers: self.with_limits(&self.roles.review)?,

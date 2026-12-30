@@ -147,16 +147,8 @@ fn issue() -> Issue {
     Issue {
         title: "Say more".into(),
         body: "Please.".into(),
-        labels: vec![],
         open: true,
-        blocked: false,
-        label: None,
-        problem: None,
-        offered: false,
-        wishes: vec![],
-        given_up: vec![],
-        answers: String::new(),
-        heard: vec![],
+        ..Issue::default()
     }
 }
 
