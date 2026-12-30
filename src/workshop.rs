@@ -696,7 +696,8 @@ impl<S: Source> Shop<S> {
             if value.contains('\n') {
                 // Redact the whole value before a line can break up the match.
                 secrets.push(value.clone());
-                secrets.extend(value.lines().map(str::to_owned));
+                let lines = value.lines().filter(|line| line.chars().take(SECRET).count() == SECRET);
+                secrets.extend(lines.map(str::to_owned));
             } else {
                 secrets.push(value);
             }

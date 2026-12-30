@@ -205,15 +205,25 @@ fn with_headers(act: &str) -> Setup {
 
 #[test]
 fn an_agent_sends_a_literal_job_placeholder() {
-    let setup =
-        with_headers(r#"echo "$HEADERS" | tail -n 1 | grep -qx 'x-job: writer o/r#7' && echo three >> kept.txt"#);
+    let setup = with_headers(
+        r#"printf '%s\n' "$HEADERS" | tail -n 1 | grep -Fxq 'x-job: writer o/r#7' && echo three >> kept.txt"#,
+    );
     setup.written();
 }
 
 #[test]
 fn a_draft_leaks_one_line_of_an_agents_variable() {
-    let setup = with_headers(r#"echo "$HEADERS" | head -n 1 > notes.txt"#);
-    assert_eq!(fault(setup.write()).0, Fault::Draft(Draft::Forbidden));
+    let setup = with_headers(r#"printf '%s\n' "$HEADERS" | head -n 1 > notes.txt"#);
+    let (what, detail) = fault(setup.write());
+    assert_eq!(what, Fault::Draft(Draft::Forbidden));
+    assert!(!detail.contains("x-key:"));
+}
+
+#[test]
+fn a_short_non_ascii_header_line_blocks_a_draft() {
+    let mut setup = with_headers(r#"printf '%s\n' "$HEADERS" | tail -n 1 > notes.txt"#);
+    setup.agent().env.last_mut().unwrap().1.push_str("\nx-note: été sûr");
+    setup.written();
 }
 
 #[test]
