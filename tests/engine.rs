@@ -39,6 +39,7 @@ struct State {
     pulls: BTreeMap<ItemId, Pull>,
     /// Items whose pull request was opened, in order.
     opened: Vec<ItemId>,
+    opening_labels: Vec<String>,
     verdicts: HashMap<String, String>,
     merging: BTreeSet<String>,
     comments: Vec<String>,
@@ -225,9 +226,10 @@ impl Hub for &World {
             pull
         }))
     }
-    fn open_pull(&self, id: &ItemId, _: &str, _: &str) -> Result<(), Trouble> {
+    fn open_pull(&self, id: &ItemId, _: &str, _: &str, labels: &[String]) -> Result<(), Trouble> {
         self.change("open pull".into(), |s| {
             s.opened.push(id.clone());
+            s.opening_labels = labels.to_vec();
             let head = s.branch[id].clone();
             s.pulls.insert(
                 id.clone(),
@@ -2493,6 +2495,7 @@ fn a_change_that_needs_no_review_waits_for_one_or_says_that_it_had_one() {
     setup.world.state().issues.get_mut(&id()).unwrap().labels = vec!["ready".into(), "small".into()];
     setup.drive();
     let state = setup.world.state();
+    assert_eq!(state.opening_labels, ["ready", "small"]);
     assert_eq!(state.asked.len(), 1, "{:?}", state.asked);
     assert!(state.verdicts["c1"].contains("Not reviewed"), "{:?}", state.verdicts);
     assert!(state.merging.contains("c1"));

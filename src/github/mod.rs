@@ -360,9 +360,21 @@ impl Github {
 
     fn label(&self, id: &ItemId, labels: &[String]) -> Result<(), Trouble> {
         let (_, pull) = self.open(id)?;
-        let path = format!("/repos/{}/issues/{}/labels", id.repo(), pull.number);
         let token = self.token(id.repo(), Purpose::Talk)?;
-        self.http.post(&token, &path, &json!({ "labels": labels })).map(drop)
+        self.post_labels(id, pull.number, &token, labels)
+    }
+
+    fn post_labels(&self, id: &ItemId, number: u64, token: &str, labels: &[String]) -> Result<(), Trouble> {
+        let path = format!("/repos/{}/issues/{number}/labels", id.repo());
+        self.http.post(token, &path, &json!({ "labels": labels })).map(drop)
+    }
+
+    fn copied(&self, labels: &[String]) -> Vec<String> {
+        labels
+            .iter()
+            .filter(|label| self.labels.copied.contains(label))
+            .cloned()
+            .collect()
     }
 
     fn problem(&self, id: &ItemId, issue: &IssueNode) -> Result<Option<shipru_core::Issue>, Trouble> {
@@ -738,13 +750,19 @@ impl Hub for &Github {
         }))
     }
 
-    fn open_pull(&self, id: &ItemId, title: &str, text: &str) -> Result<(), Trouble> {
+    fn open_pull(&self, id: &ItemId, title: &str, text: &str, labels: &[String]) -> Result<(), Trouble> {
         let base = self.look(id)?.default_branch_ref.map(|branch| branch.name);
         let pull = json!({ "title": title, "body": text, "head": git::branch(&id.key()), "base": base });
         let token = self.token(id.repo(), Purpose::Talk)?;
-        self.http
-            .post(&token, &format!("/repos/{}/pulls", id.repo()), &pull)
-            .map(drop)
+        let opened = self.http.post(&token, &format!("/repos/{}/pulls", id.repo()), &pull)?;
+        // Checks start at once. The verdict tries again if this fails.
+        let copied = self.copied(labels);
+        if !copied.is_empty()
+            && let Some(number) = opened["number"].as_u64()
+        {
+            let _ = self.post_labels(id, number, &token, &copied);
+        }
+        Ok(())
     }
 
     fn has_verdict(&self, id: &ItemId, head: &str) -> Result<bool, Trouble> {
@@ -819,8 +837,7 @@ impl Hub for &Github {
 
     fn write_verdict(&self, id: &ItemId, head: &str, text: &str, labels: &[String]) -> Result<(), Trouble> {
         // Before the verdict, which says that all of this is done.
-        let mut copied = labels.to_vec();
-        copied.retain(|label| self.labels.copied.contains(label));
+        let copied = self.copied(labels);
         if !copied.is_empty() {
             self.label(id, &copied)?;
         }

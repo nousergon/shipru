@@ -287,6 +287,55 @@ fn a_change_that_waits_for_a_person_is_in_no_list() {
     assert_eq!(labels, [json!({ "labels": ["for a person"] })]);
 }
 
+fn opening_pull(fail_labels: bool) -> Setup {
+    let opened = std::cell::Cell::new(false);
+    let fail = std::cell::Cell::new(fail_labels);
+    Setup::new(
+        SignIn::Token("t".into()),
+        Box::new(move |what, _| match what {
+            "POST /graphql" => {
+                let pulls = opened.get().then(|| pull(9, "OPEN", None, false));
+                let repo =
+                    json!({ "defaultBranchRef": { "name": "main" }, "pullRequests": { "nodes": pulls.as_slice() } });
+                (200, json!({ "data": { "repository": repo } }))
+            }
+            "POST /repos/o/r/pulls" => {
+                opened.set(true);
+                (201, json!({ "number": 9 }))
+            }
+            "POST /repos/o/r/issues/9/labels" if fail.replace(false) => (500, json!({})),
+            _ => (200, json!([])),
+        }),
+    )
+}
+
+#[test]
+fn a_change_that_needs_no_review_stands_still_when_its_labels_come_too_late() {
+    let setup = opening_pull(false);
+    let labels = ["ready", "easy"].map(str::to_owned);
+    (&setup.github).open_pull(&id(), "Title", "Body", &labels).unwrap();
+    let asked = setup.asked.lock().unwrap();
+    let opened = asked
+        .iter()
+        .position(|(what, _)| what == "POST /repos/o/r/pulls")
+        .unwrap();
+    assert_eq!(
+        asked[opened + 1],
+        ("POST /repos/o/r/issues/9/labels".into(), json!({ "labels": ["easy"] }))
+    );
+}
+
+#[test]
+fn a_failed_label_copy_opens_another_pull_or_leaves_the_first_unlabelled() {
+    let setup = opening_pull(true);
+    let labels = ["easy", "hard"].map(str::to_owned);
+    (&setup.github).open_pull(&id(), "Title", "Body", &labels[..1]).unwrap();
+    (&setup.github).write_verdict(&id(), "c9", "Good", &labels).unwrap();
+    assert_eq!(setup.requests("POST /repos/o/r/pulls").len(), 1);
+    let copied = setup.requests("POST /repos/o/r/issues/9/labels");
+    assert_eq!(copied, [json!({ "labels": ["easy"] }), json!({ "labels": labels })]);
+}
+
 #[test]
 fn a_rule_on_github_misses_a_label_that_only_the_issue_has() {
     let setup = Setup::with(Value::Null, json!([pull(9, "OPEN", None, false)]));
