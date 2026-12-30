@@ -1016,6 +1016,9 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
     }
 
     fn draft(&self, id: &ItemId, item: &Item, issue: &Issue) -> Result<Next, Interrupted> {
+        if item.empty_drafts >= 2 {
+            return self.stop(id, item, StopReason::Unwritable);
+        }
         // A version that needs another repair has the wrong design, and an agent that begins anew from the same words mostly
         // fails again. So whoever wrote the issue thinks it through first. The next round builds on this version only if a
         // person wrote into it.
@@ -1687,6 +1690,10 @@ const ANEW: &str = "Reviews turned this version down as often as they may, so an
 fn explain(why: StopReason, last: &str) -> String {
     let (what, next) = match why {
         StopReason::OutOfAttempts => ("every draft failed", "Make the issue clearer or smaller"),
+        StopReason::Unwritable => (
+            "two writers in a row changed nothing and said why",
+            "Answer them in the issue, or take out what can't be done without a person",
+        ),
         StopReason::TurnedDown => (
             "reviews turned this change down as often as they may",
             "First find what in the issue led there, and write a simpler design into it or split it",
