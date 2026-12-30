@@ -84,6 +84,6 @@ Missing reports are excluded. Even a zero sum cannot tell you what unreported wo
 - `removed` counts lines deleted in it.
 - `seconds` measures seconds in each active stage.
 - `faults` counts failures as above.
-- `failures` records each failure’s time (`at`), `stage`, responsibility (`whose`), cause (`what`) and `agent`.
+- `failures` records each failure’s time (`at`), `stage`, responsibility (`whose`), cause (`what`) and `agent`. `said` holds the words of a writer that changed nothing.
 - `sessions` lists each `role`, `agent` (`name`, `program`, `model`, `family`), `instructions` hash and reported `tokens` and `cost` as above. `took` measures session duration in seconds. `findings` counts defects. Optional `notes` give `file`, `line` number, `problem` and `rule`.
 - `reviews` lists verdict times (`at`), `writer` or outside families, `reviewer` and the verdict. `added` counts lines inserted in the reviewed draft (unknown for outside requests). `first` flags the item’s first verdict across rounds. `refused` flags rejection, and `findings` then holds what the review said: one line each, with file, line and problem.

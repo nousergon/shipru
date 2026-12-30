@@ -108,6 +108,9 @@ pub struct Failed {
     pub fault: Fault,
     /// Whose session it was, if it failed in one.
     pub agent: Option<String>,
+    /// What a writer said that changed nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -416,6 +419,7 @@ impl Round {
                     stage: before.name(),
                     fault: *fault,
                     agent: agent.clone(),
+                    said: (*fault == Fault::Draft(Draft::Empty)).then(|| detail.clone()),
                 });
             }
             Event::Stopped { why } => self.why = Some(*why),
@@ -1033,6 +1037,28 @@ mod tests {
             .map(|one| one.findings.as_deref())
             .collect();
         assert_eq!(said, [Some("a.rs:1: wrong"), None]);
+    }
+
+    #[test]
+    fn a_writer_that_says_why_it_changes_nothing_is_only_counted() {
+        let events = [
+            Event::Admitted {
+                label: "1".into(),
+                labels: vec![],
+            },
+            Event::Started {
+                writer: "a".into(),
+                wishes: 0,
+                anew: false,
+            },
+            Event::Failed {
+                fault: Fault::Draft(Draft::Empty),
+                detail: "no access".into(),
+                agent: Some("a".into()),
+            },
+        ];
+        let metrics = Metrics::of(&entries("o/r#1", &events), 0, 9000);
+        assert_eq!(metrics.rounds[0].failures[0].said.as_deref(), Some("no access"));
     }
 
     #[test]
