@@ -35,6 +35,8 @@ pub const WORKFLOWS: &str = ".github/workflows";
 pub struct Remote {
     pub url: String,
     pub token: Option<String>,
+    /// The default branch's full ref if the source's HEAD can point elsewhere.
+    pub default_ref: Option<String>,
 }
 
 /// Files that are in no commit, each with a print of what it holds.
@@ -66,13 +68,14 @@ impl Repo {
 
     /// Brings our copy up to date and returns the default branch's newest commit.
     pub fn fetch(&self, remote: &Remote) -> Result<String, Trouble> {
+        let default = remote.default_ref.as_deref().unwrap_or("HEAD");
         let mut command = self.command([
             "fetch",
             "--prune",
             "--quiet",
             "--no-tags",
             &remote.url,
-            "+HEAD:refs/shipru/default",
+            &format!("+{default}:refs/shipru/default"),
             "+refs/heads/shipru/*:refs/shipru/pushed/*",
         ]);
         sign_in(&mut command, remote);
