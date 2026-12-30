@@ -177,7 +177,7 @@ pub trait Hub: Sync {
     fn push(&self, id: &ItemId, head: &str, workflows: bool) -> Result<bool, Trouble>;
 
     fn pull(&self, id: &ItemId) -> Result<Option<Pull>, Trouble>;
-    fn open_pull(&self, id: &ItemId, title: &str, text: &str) -> Result<(), Trouble>;
+    fn open_pull(&self, id: &ItemId, title: &str, text: &str, labels: &[String]) -> Result<(), Trouble>;
 
     /// Whether the operator has a program that wants each verdict.
     fn tells(&self) -> bool;
@@ -1217,7 +1217,9 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 || Ok(self.hub.pull(id)?.is_some()),
                 || {
                     let text = introduce(id);
-                    self.hub.open_pull(id, &issue.title, &text).map(|()| true)
+                    self.hub
+                        .open_pull(id, &issue.title, &text, &issue.labels)
+                        .map(|()| true)
                 },
             )?;
         }

@@ -90,7 +90,7 @@ impl Hub for &Local {
             state: PullState::Open,
         }))
     }
-    fn open_pull(&self, _: &ItemId, _: &str, _: &str) -> Result<(), Trouble> {
+    fn open_pull(&self, _: &ItemId, _: &str, _: &str, _: &[String]) -> Result<(), Trouble> {
         Ok(())
     }
     fn has_verdict(&self, _: &ItemId, _: &str) -> Result<bool, Trouble> {
