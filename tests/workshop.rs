@@ -1046,6 +1046,8 @@ fn a_generic_turn_error_hides_the_providers_refusal() {
 
 #[test]
 fn a_provider_refusal_looks_like_a_broken_agent_or_leaks_its_text() {
+    // While tracing knows only one subscriber, a line that another test's thread reaches first stays off for all threads.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     for (error, what, words) in [
         (
             r#"{"code":-32603,"message":"Internal error: 400: conversation too long"}"#,
