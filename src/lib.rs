@@ -17,5 +17,6 @@ pub mod offers;
 pub mod pi;
 pub mod report;
 pub mod sandbox;
+pub mod through;
 pub mod web;
 pub mod workshop;

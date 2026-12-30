@@ -9,6 +9,8 @@ class Model(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         asked = self.rfile.read(int(self.headers["Content-Length"])).decode()
         if self.path.endswith("/responses"):
+            if (self.headers["x-key"], self.headers["Authorization"]) != ("made-up", "Bearer its-own"):
+                return self.send_error(401)
             return self.codex(json.loads(asked)["input"])
         if self.headers["Authorization"] != "Bearer made-up":
             return self.send_error(401)

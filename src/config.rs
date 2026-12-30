@@ -2,7 +2,7 @@
 //! is an error, so a spelling mistake never passes for a setting.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -25,6 +25,7 @@ use crate::{
     installed,
     pi::{self, Price},
     sandbox::Host,
+    through::{self, Key},
     workshop::{Install, Limits, Program, Project, Shop, SignInFile},
 };
 
@@ -187,6 +188,8 @@ struct InstallSettings {
 struct Router {
     url: String,
     key_env: Option<String>,
+    /// The header in which an agent with a `router_path` shows the key.
+    key_header: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -214,7 +217,10 @@ struct AgentSettings {
     /// Variables it needs, by name. Their values come from Shipru's own environment.
     #[serde(default)]
     env: Vec<String>,
-    /// More hosts it may reach, such as `example.com` or `example.com:8443`. `router` is the one in `[router]`.
+    /// Where the router serves this agent's own protocol, such as `/anthropic`. Claude Code and Codex then ask their
+    /// models there. They still need their own sign-in.
+    router_path: Option<String>,
+    /// More hosts it may reach, such as `example.com` or `example.com:8443`.
     #[serde(default)]
     hosts: Vec<String>,
 }
@@ -703,15 +709,62 @@ impl Config {
         agent.ok_or_else(|| wrong(format!("roles names {name}, but there is no [agents.{name}]")))
     }
 
-    fn router_host(&self) -> Result<Host, Error> {
+    /// The variables that send a program through the router.
+    fn through(
+        &self,
+        name: &str,
+        path: &str,
+        variable: &impl Fn(&str) -> Option<String>,
+    ) -> Result<Vec<(String, String)>, Error> {
+        let (_, address) = self.router_host()?;
+        let router = self.router.as_ref().ok_or_else(|| wrong("there is no [router]"))?;
+        if !path.starts_with('/') {
+            return Err(wrong(format!("the router_path of {name} doesn't begin with a slash")));
+        }
+        let plain = |text: &String| !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+        if router.key_header.as_ref().is_some_and(|header| !plain(header)) {
+            return Err(wrong("the key_header of [router] isn't the name of a header"));
+        }
+        let value;
+        let key = match (&router.key_env, &router.key_header) {
+            (Some(name_of_key), Some(header)) => {
+                let given = variable(name_of_key).filter(|key| !key.is_empty());
+                value = given.ok_or_else(|| wrong(format!("{name} needs the variable {name_of_key}")))?;
+                Some(Key {
+                    header,
+                    variable: name_of_key,
+                    value: &value,
+                })
+            }
+            (None, None) => None,
+            _ => {
+                return Err(wrong(format!(
+                    "{name} has a router_path, so [router] needs both key_env and key_header, or neither"
+                )));
+            }
+        };
+        let runs = self.agent(name)?.runs(name);
+        let variables = through::variables(runs, &format!("{address}{path}"), key.as_ref());
+        if variables.is_empty() {
+            return Err(wrong(format!(
+                "{name} has a router_path, but only claude and codex can use one"
+            )));
+        }
+        Ok(variables)
+    }
+
+    /// The router's host, and its address without a path.
+    fn router_host(&self) -> Result<(Host, String), Error> {
         let router = self.router.as_ref().ok_or_else(|| wrong("there is no [router]"))?;
         // Told without the address, because it may hold a secret.
         let unread = || wrong("the url of [router] can't be read");
         let url = Url::parse(&router.url).map_err(|_| unread())?;
-        Ok(Host {
+        let host = Host {
             name: url.host_str().ok_or_else(unread)?.to_lowercase(),
             port: url.port_or_known_default().ok_or_else(unread)?,
-        })
+        };
+        let address = format!("{}://{}:{}", url.scheme(), host.name, host.port);
+        Ok((host, address))
     }
 
     fn program(&self, name: &str, variable: &impl Fn(&str) -> Option<String>) -> Result<Program, Error> {
@@ -777,7 +830,7 @@ impl Config {
                 program.command = vec!["pi-acp".into()];
                 from = Some("pi-acp @earendil-works/pi-coding-agent");
                 also = Some("pi".to_owned());
-                program.hosts = vec![self.router_host()?];
+                program.hosts = vec![self.router_host()?.0];
                 program.knows_cost = agent.price.is_some();
                 program.files = pi::files(
                     &router.url,
@@ -820,10 +873,22 @@ impl Config {
             program.places.extend(places);
         }
         for name in &agent.hosts {
-            program.hosts.push(match name.as_str() {
-                "router" => self.router_host()?,
-                _ => host(name)?,
-            });
+            if name == "router" {
+                return Err(wrong("hosts can't say router any more. Give the agent a router_path"));
+            }
+            program.hosts.push(host(name)?);
+        }
+        if let Some(path) = &agent.router_path {
+            program.hosts.push(self.router_host()?.0);
+            program.env = self.through(name, path, variable)?;
+            // The last of two with one name would win.
+            let given = program.env.iter().map(|(given, _)| given).chain(&variables);
+            let mut seen = HashSet::new();
+            if let Some(twice) = given.into_iter().find(|given| !seen.insert(*given)) {
+                return Err(wrong(format!(
+                    "{name} has a router_path, which sets {twice} already. Take it out of env, or give key_env another name"
+                )));
+            }
         }
         for wanted in variables {
             let value = variable(&wanted).ok_or_else(|| wrong(format!("{name} needs the variable {wanted}")))?;
