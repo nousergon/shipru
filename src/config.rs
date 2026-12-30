@@ -4,6 +4,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex, atomic::AtomicBool},
@@ -341,9 +342,15 @@ fn on_the_way(file: &Path) -> Option<Vec<String>> {
 impl Config {
     /// The settings in this file, and in the one that it names.
     pub fn open(path: &Path) -> Result<Self, Error> {
-        let read = |path: &Path| {
-            fs::read_to_string(path)
-                .map_err(|error| wrong(format!("the settings {} can't be read: {error}", path.display())))
+        let read = |file: &Path| {
+            fs::read_to_string(file).map_err(|error| {
+                let why = if file == path && error.kind() == ErrorKind::NotFound {
+                    "file not found. Run `shipru init` in the repository or name the file with `--config`".to_owned()
+                } else {
+                    error.to_string()
+                };
+                wrong(format!("the settings {} can't be read: {why}", file.display()))
+            })
         };
         let text = read(path)?;
         let mut settings: toml::Table = toml::from_str(&text)?;

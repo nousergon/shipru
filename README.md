@@ -19,7 +19,7 @@ This changes nothing but one new branch, and nothing on GitHub. You need Linux o
 1. `curl -LsSf https://github.com/nousergon/shipru/releases/latest/download/shipru-installer.sh | sh` puts one file in `~/.local/bin`. With Rust, `cargo install --git https://github.com/nousergon/shipru shipru` does it too.
 2. `shipru init` in your repository. It finds your agents, your tests and what they need, and writes `shipru.toml`. [`shipru.example.toml`](shipru.example.toml) explains every setting. For a model that you pay by the token, `shipru init --router openrouter` or `deepinfra` lists them with their prices, and `--model` takes one. Each review comes from another family of models than the one that wrote the change, if you have two.
 3. `shipru doctor` and `shipru check` prove that all of it works here, and say how to fix what doesn't.
-4. Try the example in `issue.md` that `shipru init` creates, or replace it with your own issue.
+4. Write an issue in `issue.md`. The first line is the title, and a section named `Acceptance` says when it is done. A section named `Files` may list the files to change, one on each line in backquotes, with "create" behind a new one. A draft then has to change each of them, and no work starts while one is missing.
 5. `shipru try issue.md`
 
 You get a branch that passed your check, with the review printed above it, or the reason there is none.
@@ -33,7 +33,7 @@ Shipru sets `SHIPRU_JOB` for each agent to its role and item, such as `writer ow
 
 To let a GitHub App start work by labelling issues, put `trusted = ["name[bot]"]` in each `[[repo]]` where it should count, or use `github.trusted` to trust it in every repository. If an issue in the shared tracker names another repository, the named repository's list applies.
 
-With `review_label` set, that label on anyone else's pull request asks for a review, and new commits for another one, except in a draft or from a fork. It comes as a comment, or through a program of yours (`verdict_command`). A review after a repair also gets what earlier ones found and what changed since. Your `rules_file` can say how much a later review looks at.
+With `review_label` set, that label on anyone else's pull request asks for a review, and new commits for another one, except in a draft or from a fork. If the pull request has a label in `unreviewed_labels`, Shipru says once that it needs no review. To ask for one, change the complexity and remove and reapply the review label. A review comes as a comment, or through a program of yours (`verdict_command`). A review after a repair also gets what earlier ones found and what changed since. Your `rules_file` can say how much a later review looks at.
 Review notes worth fixing later stay in the local ledger and appear with the session in `shipru metrics --json`, without going to GitHub or later agents.
 
 If a router or provider refuses two drafts, the final allowed draft, or the last available review, Shipru stops with `content_refused`. The comment quotes up to 200 characters of the reason when readers may see the code. Change the text or correct the rule, then remove the label and add it again.
@@ -56,7 +56,7 @@ Your issues can be in Linear too: see `[linear]` in [shipru.example.toml](shipru
 | `shipru status` | Say what Shipru is doing. It fails if Shipru is down or stuck, and only warns of an agent that keeps failing |
 | `shipru log` | Show everything that happened to one issue |
 | `shipru pause` | Begin no new issue, but finish those that were begun. `shipru resume` ends it |
-| `shipru metrics` | Show what was done, how well and at what cost, plus how many issues are ready to start or resume and how many drafts await review. `--json` is for other programs, and `--prometheus` for Prometheus and Grafana |
+| `shipru metrics` | Show [work, quality, cost and queues](METRICS.md). `--json` is for other programs, and `--prometheus` for Prometheus and Grafana |
 | `shipru dashboard` | All of that on a page in your browser. Only who has the address it prints can open it |
 | `shipru compare` | Let your models solve tasks you solved before, and grade them with your own tests |
 | `shipru verify` | Prove that no item was lost, and count the items in each stage                  |

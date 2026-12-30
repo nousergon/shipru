@@ -1,6 +1,7 @@
 use std::{
     error::Error,
-    fs, io,
+    fs,
+    io::{self, IsTerminal, Write},
     net::TcpListener,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -34,14 +35,12 @@ use uuid::Uuid;
 /// How many bytes of all projects' downloads are kept.
 const DOWNLOADS: u64 = 3 << 30;
 
-const SETTINGS: &str = "shipru.toml";
-
 /// Runs any coding agent on your GitHub issues.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
     /// The settings file
-    #[arg(long, global = true, default_value = SETTINGS)]
+    #[arg(long, global = true, default_value = "shipru.toml")]
     config: PathBuf,
     #[command(subcommand)]
     command: Command,
@@ -315,19 +314,12 @@ fn init(file: &Path, router: Option<&str>, models: &[String]) -> Result<(), Box<
     }
     offers.retain(|offer| models.contains(&offer.model));
     let text = init::settings(Path::new("."), variable, router.map(|router| (router, &offers[..])))?;
-    let issue = init::write(file, &text).map_err(|error| format!("init can't write its files ({:?})", error.kind()))?;
-    let quote = |path: &Path| format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
-    let (command, issue) = if file == Path::new(SETTINGS) {
-        ("shipru".to_owned(), issue.display().to_string())
-    } else {
-        (
-            format!("shipru --config={}", quote(file)),
-            format!("-- {}", quote(&issue)),
-        )
-    };
+    let mut new =
+        fs::File::create_new(file).map_err(|error| format!("{} can't be written: {error}", file.display()))?;
+    new.write_all(text.as_bytes())?;
     println!("{text}");
     println!(
-        "Correct the settings in {}, then run `{command} doctor`, `{command} check` and `{command} try {issue}`.",
+        "This is in {}. Correct what is wrong, then run `shipru doctor` and `shipru check`.",
         file.display()
     );
     Ok(())
@@ -588,7 +580,7 @@ fn start(cli: &Cli) -> ExitCode {
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            error!(%error, "failed");
+            error!(name: log::COMMAND_FAILED, %error, "failed");
             ExitCode::FAILURE
         }
     }
@@ -597,7 +589,12 @@ fn start(cli: &Cli) -> ExitCode {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     // Answers go to standard output, so the log goes to standard error.
-    if let Err(error) = tracing::subscriber::set_global_default(log::json(io::stderr)) {
+    let installed = if io::stderr().is_terminal() {
+        tracing::subscriber::set_global_default(log::terminal(io::stderr))
+    } else {
+        tracing::subscriber::set_global_default(log::json(io::stderr))
+    };
+    if let Err(error) = installed {
         eprintln!("there is no log: {error}");
         return ExitCode::FAILURE;
     }
@@ -609,6 +606,33 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    #[test]
+    fn missing_settings_leave_a_person_without_a_next_step() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("missing\nshipru.toml");
+        let cli = Cli::parse_from(["shipru", "doctor", "--config", path.to_str().unwrap()]);
+        let (reader, writer) = io::pipe().unwrap();
+        let _ = tracing::subscriber::with_default(log::terminal(Arc::new(writer)), || start(&cli));
+
+        let line = io::read_to_string(reader).unwrap();
+        assert_eq!(line.lines().count(), 1);
+        assert!(line.starts_with("shipru: the settings "), "{line}");
+        assert!(line.contains("shipru init") && line.contains("--config"), "{line}");
+    }
+
+    #[test]
+    fn an_error_during_a_run_loses_its_fields_on_a_terminal() {
+        let (reader, writer) = io::pipe().unwrap();
+        tracing::subscriber::with_default(log::terminal(Arc::new(writer)), || {
+            error!(items = 3, "left alone");
+        });
+
+        let line = io::read_to_string(reader).unwrap();
+        let (time, words) = line.split_once(" ERROR ").unwrap();
+        assert!(!time.is_empty());
+        assert_eq!(words, "left alone items=3\n");
+    }
 
     #[test]
     fn a_log_line_that_cannot_be_traced_to_its_run() {
