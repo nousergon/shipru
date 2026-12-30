@@ -148,9 +148,12 @@ kinds = ["easy", "hard"]
 # An issue stops after this many failed drafts.
 # attempts = 3
 # So many reviews in a row may turn one version of a change down. Then it is not mended again. An issue stops, so that its
-# author thinks it through. The next round begins with the findings and without that draft, unless a person wrote into it. A pull
-# request of somebody else gets no further review.
+# author changes its title or text before labelling it again. The next round begins with the findings and without
+# that draft, unless a person wrote into it. A pull request of somebody else gets at most one second opinion on the same commit.
 # review_rounds = 2
+# Across all rounds, stop at either limit. Sessions count writers and reviewers, excluding interruptions.
+# life_refusals = 4
+# life_sessions = 40
 # A change that adds more lines than this gets no review and goes back to its author to be split, unless its issue or pull
 # request says why it can't be, in a line that starts with `Size:`. Large changes fail their reviews far more often. The files
 # in the second list don't count, nor does a file that only moved.

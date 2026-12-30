@@ -255,6 +255,8 @@ struct LimitSettings {
     attempts: u32,
     /// This many reviews in a row may turn one version of a change down. Then its author thinks it through first.
     review_rounds: u32,
+    life_refusals: u32,
+    life_sessions: u32,
     /// A change that adds more lines gets no review, unless its issue or pull request says why it has to.
     review_lines: Option<u32>,
     /// Files that don't count there, because nobody writes them by hand.
@@ -275,6 +277,8 @@ impl Default for LimitSettings {
             one_check: false,
             attempts: 3,
             review_rounds: 2,
+            life_refusals: 4,
+            life_sessions: 40,
             review_lines: None,
             uncounted: ["*.lock", "*package-lock.json", "*pnpm-lock.yaml", "*go.sum"]
                 .map(String::from)
@@ -598,6 +602,8 @@ impl Config {
             unreviewed_labels: self.roles.unreviewed_labels.clone(),
             attempts: self.limits.attempts,
             review_rounds: self.limits.review_rounds.max(1) as usize,
+            life_refusals: self.limits.life_refusals.max(1),
+            life_sessions: self.limits.life_sessions.max(1),
             finished_a_day: self.finished_a_day,
             pause_file: self.pause_file(),
             land: self.lands().map(str::to_lowercase).collect(),

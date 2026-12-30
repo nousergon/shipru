@@ -48,6 +48,18 @@ pub enum Ours {
     Interrupted,
 }
 
+impl Fault {
+    /// A disk interruption is charged to the draft as a failed check, including in older ledgers.
+    pub const DISK_INTERRUPTION: &str = "The last session was ended before it was done, because ";
+
+    pub fn cut_short(self) -> bool {
+        match self {
+            Self::Ours(why) => !matches!(why, Ours::AgentStopped | Ours::ContentRefused | Ours::NoVerdict),
+            _ => false,
+        }
+    }
+}
+
 impl Ours {
     pub fn words(self) -> &'static str {
         match self {

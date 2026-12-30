@@ -1066,6 +1066,7 @@ impl<S: Source> Shop<S> {
             ..
         } = heard;
         let work = Work {
+            ended: None,
             role,
             agent: shipru_core::Agent {
                 name: name.to_owned(),

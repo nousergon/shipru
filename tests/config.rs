@@ -35,6 +35,20 @@ fn refusal(text: &str) -> String {
 }
 
 #[test]
+fn lifetime_limits_are_ignored_or_missing_from_old_settings() {
+    let limits = |text: &str| {
+        let settings = Config::read(text).unwrap().settings().unwrap();
+        (settings.life_refusals, settings.life_sessions)
+    };
+    assert_eq!(limits(WHOLE), (4, 40));
+    let changed = WHOLE
+        .replace("# [limits]", "[limits]")
+        .replace("# life_refusals = 4", "life_refusals = 6")
+        .replace("# life_sessions = 40", "life_sessions = 12");
+    assert_eq!(limits(&changed), (6, 12));
+}
+
+#[test]
 fn a_setting_that_is_misspelled_or_can_not_work() {
     shop(WHOLE).unwrap();
     for (from, to, says) in [
