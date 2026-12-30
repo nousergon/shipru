@@ -1,12 +1,49 @@
 //! The first settings, written from what is in a repository and on this machine. Each one is a guess that
 //! `shipru doctor` and `shipru check` then prove, so none has to be right.
 
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    io::{self, Write},
+    path::Path,
+    process::Command,
+};
 
 use crate::{
     installed,
     offers::{Offer, Router},
 };
+
+/// Finish writing in the destination folder before making either file visible.
+pub fn stage(path: &Path, text: &str) -> io::Result<tempfile::NamedTempFile> {
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    file.write_all(text.as_bytes())?;
+    Ok(file)
+}
+
+/// Publish only a complete example, without replacing an issue of the user's own.
+pub fn example(path: &Path) -> io::Result<()> {
+    if path.is_file() {
+        return Ok(());
+    }
+    let file = stage(
+        path,
+        "Add a greeting to the repository
+
+<!-- You can replace this example with your own issue. -->
+
+## Files
+- `HELLO.md` (create)
+
+## Acceptance
+- `HELLO.md` contains just one line, `Hello, world!`
+",
+    )?;
+    match file.persist_noclobber(path) {
+        Ok(_) => Ok(()),
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists && path.is_file() => Ok(()),
+        Err(error) => Err(error.error),
+    }
+}
 
 /// How projects of one kind are checked.
 struct Kind {
@@ -253,6 +290,36 @@ mod tests {
 
     use super::*;
     use crate::config::Config;
+
+    #[test]
+    fn the_first_issue_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("issue.md");
+        example(&path).unwrap();
+        let text = fs::read_to_string(path).unwrap();
+        let issue = crate::local::Local::new(dir.path().into(), dir.path().into(), &text).issue;
+        assert!(!issue.title.is_empty());
+        assert_eq!(shipru_core::Issue::missing_from(&issue.body), None);
+        assert_eq!(shipru_core::spec::files(&issue.body), ["HELLO.md"]);
+        assert!(shipru_core::spec::existing(&issue.body).is_empty());
+    }
+
+    #[test]
+    fn a_directory_is_mistaken_for_an_issue() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("issue.md");
+        fs::create_dir(&path).unwrap();
+        assert!(example(&path).is_err());
+    }
+
+    #[test]
+    fn the_example_overwrites_an_existing_issue() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("issue.md");
+        fs::write(&path, "My issue").unwrap();
+        example(&path).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), "My issue");
+    }
 
     /// The settings for a clone with these files, on a machine with these programs.
     fn found(files: &[(&str, &str)], programs: &[&str], models: &[&str]) -> Result<String, String> {
