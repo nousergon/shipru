@@ -19,7 +19,7 @@ This changes nothing but one new branch, and nothing on GitHub. You need Linux o
 1. `curl -LsSf https://github.com/nousergon/shipru/releases/latest/download/shipru-installer.sh | sh` puts one file in `~/.local/bin`. With Rust, `cargo install --git https://github.com/nousergon/shipru shipru` does it too.
 2. `shipru init` in your repository. It finds your agents, your tests and what they need, and writes `shipru.toml`. [`shipru.example.toml`](shipru.example.toml) explains every setting. For a model that you pay by the token, `shipru init --router openrouter` or `deepinfra` lists them with their prices, and `--model` takes one. Each review comes from another family of models than the one that wrote the change, if you have two.
 3. `shipru doctor` and `shipru check` prove that all of it works here, and say how to fix what doesn't.
-4. Write an issue in `issue.md`. The first line is the title, and a section named `Acceptance` says when it is done. A section named `Files` may list the files to change, one on each line in backquotes, with "create" behind a new one. A draft then has to change each of them, and no work starts while one is missing.
+4. Try the example in `issue.md` that `shipru init` creates, or replace it with your own issue.
 5. `shipru try issue.md`
 
 You get a branch that passed your check, with the review printed above it, or the reason there is none.

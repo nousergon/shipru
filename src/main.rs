@@ -1,7 +1,6 @@
 use std::{
     error::Error,
-    fs,
-    io::{self, Write},
+    fs, io,
     net::TcpListener,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -35,12 +34,14 @@ use uuid::Uuid;
 /// How many bytes of all projects' downloads are kept.
 const DOWNLOADS: u64 = 3 << 30;
 
+const SETTINGS: &str = "shipru.toml";
+
 /// Runs any coding agent on your GitHub issues.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
     /// The settings file
-    #[arg(long, global = true, default_value = "shipru.toml")]
+    #[arg(long, global = true, default_value = SETTINGS)]
     config: PathBuf,
     #[command(subcommand)]
     command: Command,
@@ -314,12 +315,19 @@ fn init(file: &Path, router: Option<&str>, models: &[String]) -> Result<(), Box<
     }
     offers.retain(|offer| models.contains(&offer.model));
     let text = init::settings(Path::new("."), variable, router.map(|router| (router, &offers[..])))?;
-    let mut new =
-        fs::File::create_new(file).map_err(|error| format!("{} can't be written: {error}", file.display()))?;
-    new.write_all(text.as_bytes())?;
+    let issue = init::write(file, &text).map_err(|error| format!("init can't write its files ({:?})", error.kind()))?;
+    let quote = |path: &Path| format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
+    let (command, issue) = if file == Path::new(SETTINGS) {
+        ("shipru".to_owned(), issue.display().to_string())
+    } else {
+        (
+            format!("shipru --config={}", quote(file)),
+            format!("-- {}", quote(&issue)),
+        )
+    };
     println!("{text}");
     println!(
-        "This is in {}. Correct what is wrong, then run `shipru doctor` and `shipru check`.",
+        "Correct the settings in {}, then run `{command} doctor`, `{command} check` and `{command} try {issue}`.",
         file.display()
     );
     Ok(())
