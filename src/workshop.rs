@@ -54,8 +54,6 @@ const NAMED: usize = 20;
 const SECRET: usize = 16;
 /// How a writer says that there is nothing to change.
 const DONE: &str = "ALREADY DONE";
-/// Read in the agent's home before each command so that `env` shows no key to the model.
-pub(crate) const FORGET: &str = ".forget";
 /// The largest report of a check that is read.
 const REPORT: u64 = 64 * 1024 * 1024;
 
@@ -972,25 +970,6 @@ impl<S: Source> Shop<S> {
                 return (None, Err(error.into()));
             }
         }
-        let mut env = self.env(id);
-        env.extend_from_slice(&program.env);
-        let mut forget = String::new();
-        for (name, _) in &env {
-            // Only shell variable names can go into a command.
-            if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            {
-                let failure = Failure {
-                    fault: Fault::Ours(Ours::AgentStopped),
-                    detail: "invalid shell variable name in the project or agent settings".into(),
-                };
-                return (None, Err(failure));
-            }
-            let _ = writeln!(forget, "unset {name}");
-        }
-        if let Err(error) = room.put(Path::new(FORGET), &forget) {
-            return (None, Err(error.into()));
-        }
         let signed_in = match program.sign_in.as_ref().map(|sign_in| sign_in.lend(room)).transpose() {
             Ok(signed_in) => signed_in,
             Err(error) => return (None, Err(error.into())),
@@ -1003,10 +982,9 @@ impl<S: Source> Shop<S> {
         } else {
             "reviewer"
         };
+        let mut env = self.env(id);
+        env.extend_from_slice(&program.env);
         env.push(job(label, &id.to_string()));
-        // Claude Code reads this file. Pi's settings name it too, and Codex keeps keys back by itself.
-        let forget = room.home.join(FORGET);
-        env.push(("CLAUDE_ENV_FILE".into(), forget.to_string_lossy().into_owned()));
         let tools = [self.tools(id), program.places.clone()].concat();
         let sandbox = Sandbox {
             code: &room.code,
@@ -1014,6 +992,7 @@ impl<S: Source> Shop<S> {
             home: &room.home,
             tools: &tools,
             net: Net::Hosts(&program.hosts),
+            // With the project's own, so that it can run the tests.
             env: &env,
         };
         let digest = Sha256::digest(&prompt);
