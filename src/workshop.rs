@@ -924,20 +924,32 @@ impl<S: Source> Shop<S> {
         head: &str,
         workflows: bool,
     ) -> Result<Option<String>, Trouble> {
-        if repo.mentions(base, head, secrets)? {
-            let why = "The last draft held a sign-in or key. Never write one into a file.";
-            return Ok(Some(why.into()));
+        let parent = repo.find(&format!("{head}^"))?.ok_or_else(|| Trouble {
+            what: Ours::Git,
+            detail: "Draft parent missing in Shop::forbidden".into(),
+        })?;
+        let diff_failed = |error: Trouble| Trouble {
+            detail: "git diff failed in Shop::forbidden".into(),
+            ..error
+        };
+        // Check both what the writer changed (including removals) and what the replacement would publish.
+        for from in std::iter::once(base).chain((parent != base).then_some(parent.as_str())) {
+            if repo.mentions(from, head, secrets).map_err(diff_failed)? {
+                let why = "The last draft held a sign-in or key. Never write one into a file.";
+                return Ok(Some(why.into()));
+            }
+            if !workflows {
+                let touched = repo
+                    .changed(&format!("{from}..{head}"), &[WORKFLOWS.into()])
+                    .map_err(diff_failed)?;
+                if !touched.is_empty() {
+                    return Ok(Some(
+                        "The last draft changed GitHub workflow files. Only a person may do that.".into(),
+                    ));
+                }
+            }
         }
-        if workflows {
-            return Ok(None);
-        }
-        let touched = repo.changed(&format!("{base}..{head}"), &[WORKFLOWS.into()])?;
-        Ok((!touched.is_empty()).then(|| {
-            format!(
-                "The last draft changed {}. Only a person may do that. Leave those files as they are.",
-                touched.join(", ")
-            )
-        }))
+        Ok(None)
     }
 
     /// Runs a command in a sandbox. The inner error is what it printed last before it failed.

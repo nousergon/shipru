@@ -684,7 +684,7 @@ fn a_draft_that_can_not_be_pushed_or_must_not_be() {
         setup.shop.projects.get_mut("o/r").unwrap().env = vec![("TOKEN".into(), format!("{key}-too"))];
         let (what, detail) = fault(setup.write());
         assert_eq!(what, Fault::Draft(Draft::Forbidden), "{act}");
-        assert!(!detail.contains(key));
+        assert!(!detail.contains(key) && !detail.contains("a.yml"));
         // The next draft must not carry the last one in its history.
         setup.act("echo fine > new.txt");
         let head = setup.written().head;
@@ -710,28 +710,50 @@ fn a_forbidden_reversion_replaces_the_draft() {
 }
 
 #[test]
+fn a_replacement_publishes_an_unchanged_file_with_a_now_known_secret() {
+    let mut setup = Setup::new("echo only-for-this-test > draft.txt", "Done");
+    let first = setup.written().head;
+    setup.agent().env.push(("KEY".into(), "only-for-this-test".into()));
+    setup.act("echo unrelated > other.txt");
+    assert_eq!(fault(setup.write()).0, Fault::Draft(Draft::Forbidden));
+    let repo = Repo::open(&setup.shop.dir, "o/r").unwrap();
+    assert_eq!(repo.last(&setup.id.key()).unwrap(), Some(first));
+}
+
+#[test]
 fn a_failed_draft_reaches_the_remote_or_its_writer_is_forgotten() {
-    let mut setup = Setup::new(": > kept.txt; echo rejected > draft.txt", "Done");
-    let failed = setup.written().head;
-    let failure = setup.shop.check(&setup.id, &failed).unwrap_err();
-    assert_eq!(failure.fault, Fault::Draft(Draft::CheckFailed));
+    for newer in [false, true] {
+        let mut setup = Setup::new(": > kept.txt; echo rejected > draft.txt", "Done");
+        let failed = setup.written().head;
+        let failure = setup.shop.check(&setup.id, &failed).unwrap_err();
+        assert_eq!(failure.fault, Fault::Draft(Draft::CheckFailed));
+        if newer {
+            setup.publish("old.txt", "newer\n");
+            for _ in 0..2 {
+                // After a crash the ledger can still name the original failed commit.
+                let caught = setup.shop.catch_up(&setup.id, &failed).unwrap();
+                assert_eq!(setup.show(&format!("{caught}:old.txt")), "newer\n");
+                assert!(setup.shop.check(&setup.id, &caught).is_err());
+            }
+        }
 
-    setup.act("echo fixed > kept.txt; rm draft.txt");
-    let other = setup.shop.programs["fake"].clone();
-    setup.shop.programs.insert("other".into(), other);
-    let repair = setup.shop.write(&setup.id, &issue(), "other", None, None);
-    let fixed = repair.result.unwrap().head;
-    setup.shop.check(&setup.id, &fixed).unwrap();
-    setup.push(&fixed);
+        setup.act("echo fixed > kept.txt; rm draft.txt");
+        let other = setup.shop.programs["fake"].clone();
+        setup.shop.programs.insert("other".into(), other);
+        let repair = setup.shop.write(&setup.id, &issue(), "other", None, None);
+        let fixed = repair.result.unwrap().head;
+        setup.shop.check(&setup.id, &fixed).unwrap();
+        setup.push(&fixed);
 
-    let origin = setup.dir.path().join("origin");
-    let range = "main..shipru/7";
-    assert_eq!(git(&origin, &["rev-list", range]).trim(), fixed);
-    assert!(!git(&origin, &["log", "-p", range]).contains("rejected"));
-    let message = git(&origin, &["log", "--format=%B", range]);
-    let trailers = message.trim().rsplit("\n\n").next().unwrap();
-    assert_eq!(trailers, "Written-by: fake\nWritten-by: other");
-    assert_eq!(setup.shop.writers(&setup.id).unwrap(), ["fake", "other"]);
+        let origin = setup.dir.path().join("origin");
+        let range = "main..shipru/7";
+        assert_eq!(git(&origin, &["rev-list", range]).trim(), fixed);
+        assert!(!git(&origin, &["log", "-p", range]).contains("rejected"));
+        let message = git(&origin, &["log", "--format=%B", range]);
+        let trailers = message.trim().rsplit("\n\n").next().unwrap();
+        assert_eq!(trailers, "Written-by: fake\nWritten-by: other");
+        assert_eq!(setup.shop.writers(&setup.id).unwrap(), ["fake", "other"]);
+    }
 }
 
 #[test]
@@ -783,6 +805,19 @@ fn a_repair_replaces_a_pushed_draft() {
     let third = write(&second, "third");
     assert_eq!(repo.find(&format!("{third}^")).unwrap(), Some(second));
     setup.push(&third);
+
+    // A merge must keep the pushed parent, but not pin the unpublished repair.
+    let failed = write(&third, "rejected");
+    setup.publish("old.txt", "newer\n");
+    let default = repo.fetch(&remote).unwrap();
+    let caught = repo.catch_up("7", &failed, &default).unwrap().unwrap();
+    repo.turn(&code, &failed, &caught).unwrap();
+    let fixed = write(&caught, "fixed");
+    assert_eq!(repo.find(&format!("{fixed}^^1")).unwrap(), Some(third));
+    assert_eq!(repo.find(&format!("{fixed}^^2")).unwrap(), Some(default));
+    setup.push(&fixed);
+    let origin = setup.dir.path().join("origin");
+    assert!(!git(&origin, &["log", "-p", "main..shipru/7"]).contains("rejected"));
 }
 
 #[test]
@@ -882,6 +917,9 @@ fn a_pull_request_whose_author_never_looked_at_the_rules_is_reviewed() {
 fn a_change_that_begins_anew_keeps_the_last_draft_or_its_writer() {
     let mut setup = Setup::new("echo mine > kept.txt; echo new > new.txt", "Done");
     let given_up = setup.written().head;
+    setup.push(&given_up);
+    setup.act("echo rejected > draft.txt");
+    setup.written();
     assert!(setup.shop.start_again(&setup.id).unwrap());
     // Asked once more after a crash, it adds nothing to the history.
     assert!(setup.shop.start_again(&setup.id).unwrap());
@@ -895,16 +933,18 @@ fn a_change_that_begins_anew_keeps_the_last_draft_or_its_writer() {
     let change = setup.shop.write(&setup.id, &issue, "fake", None, None).result.unwrap();
     assert_eq!((change.files, change.added, change.removed), (1, 1, 0));
     assert_eq!(setup.shop.writers(&setup.id).unwrap(), ["fake"]);
-    // GitHub takes it without force, and the pull request stays the same.
+    // The branch moves forward from what was pushed, not from the discarded repair.
+    setup.push(&change.head);
+    let origin = setup.dir.path().join("origin");
+    assert!(!git(&origin, &["log", "-p", "main..shipru/7"]).contains("rejected"));
     assert_eq!(setup.show(&format!("{}^^:new.txt", change.head)), "new\n");
-    assert_ne!(given_up, change.head);
 }
 
 #[test]
 fn a_workflow_that_the_newest_code_replaced_is_pushed_unreviewed() {
     let mut setup = Setup::new("mkdir -p .github/workflows; echo x > .github/workflows/a.yml", "Done");
     setup.shop.projects.get_mut("o/r").unwrap().workflows = true;
-    setup.written();
+    setup.push(&setup.written().head);
     fs::create_dir_all(setup.dir.path().join("origin/.github/workflows")).unwrap();
     setup.publish(".github/workflows/a.yml", "y");
     // The two conflict, so the next draft starts from the newest code, with the first one still in its history.
@@ -1222,7 +1262,7 @@ fn a_plan_that_starts_again_by_itself_asks_a_person_for_money() {
 #[test]
 fn a_retry_that_loses_the_last_draft_or_the_newest_code() {
     let mut setup = Setup::new("echo first > draft.txt", "Done");
-    let first = setup.written().head;
+    setup.written();
     setup.publish("old.txt", "newer\n");
     setup.act("echo second >> draft.txt");
     let second = setup.written();
@@ -1244,8 +1284,9 @@ fn a_retry_that_loses_the_last_draft_or_the_newest_code() {
     setup.publish("draft.txt", "theirs\n");
     let third = setup.written().head;
     assert_eq!(setup.show(&format!("{third}:draft.txt")), "theirs\nsecond\n");
-    let repo = setup.dir.path().join("shipru/repos/o/r.git");
-    git(&repo, &["merge-base", "--is-ancestor", &first, &third]);
+    setup.push(&third);
+    let origin = setup.dir.path().join("origin");
+    assert_eq!(git(&origin, &["rev-list", "main..shipru/7"]).trim(), third);
 }
 
 #[test]
