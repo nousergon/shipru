@@ -9,6 +9,11 @@
 `shipru metrics --json` groups ledger entries into rounds. Labelling an issue again starts another round.
 Timestamps use milliseconds since 1970 UTC. A null means unavailable or inapplicable.
 
+## `traces`
+
+For each UTC start date, `saved` and `failed` count trace uploads from agent sessions recorded in the period.
+Sessions without a configured store are excluded.
+
 ## `total`
 
 Counts cover issue rounds. Outside pull requests contribute only to `reviewed`, `faults.ours` and `used`.

@@ -29,6 +29,8 @@ use crate::{
     workshop::{Install, Limits, Program, Project, Shop, SignInFile},
 };
 
+pub(crate) const CUSTOM_HEADERS: &str = "ANTHROPIC_CUSTOM_HEADERS";
+
 /// Files that decide what may merge, so no agent's change to them merges by itself. The same goes for `.github`.
 const ALWAYS_HELD: [&str; 4] = ["CODEOWNERS", "docs/CODEOWNERS", "shipru.toml", "**/shipru.toml"];
 
@@ -54,6 +56,7 @@ pub enum Level {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    trace_store: Option<crate::trace::Store>,
     /// For every repository that doesn't set its own.
     #[serde(default = "observe")]
     level: Level,
@@ -398,6 +401,9 @@ impl Config {
     }
 
     fn checked(self) -> Result<Self, Error> {
+        if self.trace_store.as_ref().is_some_and(|store| !store.valid()) {
+            return Err(wrong("trace_store needs a command and its arguments or an S3 prefix"));
+        }
         let config = self;
         for name in config.roles.write.iter().chain(&config.roles.review) {
             config.agent(name)?;
@@ -686,6 +692,7 @@ impl Config {
         };
         let minutes = |minutes: u64| Duration::from_secs(minutes * 60);
         Ok(Shop {
+            trace_store: self.trace_store.clone(),
             rules,
             dir: self.folder.clone(),
             installed: self.folder.join("installed"),
@@ -752,6 +759,9 @@ impl Config {
         match runs {
             "claude" => {
                 program.command = vec!["claude-agent-acp".into()];
+                if !variables.iter().any(|name| name == CUSTOM_HEADERS) {
+                    program.env.push((CUSTOM_HEADERS.into(), String::new()));
+                }
                 from = Some("@agentclientprotocol/claude-agent-acp");
                 program.write_mode = Some("auto".into());
                 program.review_mode = Some("plan".into());

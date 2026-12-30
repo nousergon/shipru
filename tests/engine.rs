@@ -420,6 +420,7 @@ impl Workshop for &World {
 
 fn work(name: &str, role: Role) -> Work {
     Work {
+        trace: None,
         role,
         agent: shipru_core::Agent {
             name: name.into(),
@@ -513,6 +514,7 @@ impl Setup {
             label: Some("1".into()),
             problem: None,
             offered: false,
+            pull: None,
             wishes: vec![],
             given_up: vec![],
             answers: String::new(),

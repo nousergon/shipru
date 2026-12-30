@@ -611,7 +611,7 @@ fn variable(name: &str) -> Option<String> {
 }
 
 fn start(cli: &Cli) -> ExitCode {
-    let _run = info_span!("run", id = %Uuid::new_v4()).entered();
+    let _run = info_span!("run", id = %*log::RUN).entered();
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

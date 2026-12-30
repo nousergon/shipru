@@ -43,9 +43,10 @@ pub fn files(
         "openai-completions"
     };
     let mut provider = json!({ "baseUrl": url, "api": api, "apiKey": key, "models": [entry] });
-    if let Some(headers) = headers {
-        provider["headers"] = json!(headers);
-    }
+    let mut headers = headers.cloned().unwrap_or_default();
+    headers.retain(|name, _| !name.eq_ignore_ascii_case("traceparent"));
+    headers.insert("traceparent".into(), "$TRACEPARENT".into());
+    provider["headers"] = json!(headers);
     // Six retries take two minutes, so a session outlives a restart of the router.
     let settings = json!({
         "defaultProvider": "router",
@@ -115,7 +116,7 @@ mod tests {
         for (family, api) in [("openai", "openai-responses"), ("deepseek", "openai-completions")] {
             let [(_, models), _] = files("http://router/v1", None, None, family, "m", None);
             assert!(models.contains(&format!("\"api\":\"{api}\"")), "{models}");
-            assert!(!models.contains("\"headers\""));
+            assert!(models.contains("$TRACEPARENT"));
         }
     }
 
@@ -130,7 +131,11 @@ mod tests {
         let headers = BTreeMap::from([("x-job".into(), "$SHIPRU_JOB".into()), ("x-source".into(), "pi".into())]);
         let [(_, models), _] = files("http://router/v1", None, Some(&headers), "openai", "m", None);
         let models: serde_json::Value = serde_json::from_str(&models).unwrap();
-        assert_eq!(models["providers"]["router"]["headers"], json!(headers));
+        let sent = &models["providers"]["router"]["headers"];
+        for (key, value) in headers {
+            assert_eq!(sent[key], value);
+        }
+        assert_eq!(sent["traceparent"], "$TRACEPARENT");
     }
 
     #[test]

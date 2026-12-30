@@ -79,6 +79,7 @@ impl Setup {
         };
         let minute = Duration::from_secs(60);
         let shop = Shop {
+            trace_store: None,
             dir: dir.path().join("shipru"),
             installed: dir.path().join("shipru/installed"),
             source: Folder(origin),
@@ -160,6 +161,7 @@ fn issue() -> Issue {
         label: None,
         problem: None,
         offered: false,
+        pull: None,
         wishes: vec![],
         given_up: vec![],
         answers: String::new(),
@@ -188,6 +190,129 @@ fn fault<T>(session: Session<T>) -> (Fault, String) {
         Err(Failure { fault, detail }) => (fault, detail),
         Ok(_) => panic!("it worked"),
     }
+}
+
+fn traced(review: bool) -> (String, String) {
+    use std::io::Read;
+
+    let mut setup = Setup::new(
+        r#"
+        printf '%s\n' "$ANTHROPIC_CUSTOM_HEADERS" | grep -Fxq "traceparent: $TRACEPARENT" || exit 1
+        printf '%s\n' "$ANTHROPIC_CUSTOM_HEADERS" | grep -Fxq "krepis-call-site: writer o/r#7" || exit 1
+        update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"looking"}}' >&3
+        update '{"sessionUpdate":"tool_call","toolCallId":"one","title":"read","rawInput":{"file":"kept.txt"}}' >&3
+        update '{"sessionUpdate":"tool_call_update","toolCallId":"one","status":"completed","rawOutput":{"text":"found '"$VALUE"'","parent":"'"$TRACEPARENT"'"}}' >&3
+        echo three >> kept.txt
+    "#,
+        "Done",
+    );
+    let value = uuid::Uuid::new_v4().to_string();
+    setup.agent().env.push(("VALUE".into(), value.clone()));
+    setup
+        .agent()
+        .env
+        .push(("ANTHROPIC_CUSTOM_HEADERS".into(), "krepis-call-site: {job}".into()));
+    setup.shop.trace_store = Some(shipru::trace::Store::Command(vec![
+        "sh".into(),
+        "-c".into(),
+        r#"cd "$0" && mkdir -p "$(dirname "$1")" && cat > "$1""#.into(),
+        path(&setup.dir, "."),
+    ]));
+    let session = setup.write();
+    let head = session.result.unwrap().head;
+    let mut trace = session.work.unwrap().trace.unwrap();
+    assert!(trace.saved);
+    if review {
+        setup.act(r#"printf '%s\n' "$ANTHROPIC_CUSTOM_HEADERS" | grep -Fxq "traceparent: $TRACEPARENT" || exit 1"#);
+        let session = setup.review(&head);
+        assert_eq!(session.result.unwrap_err().fault, Fault::Ours(Ours::NoVerdict));
+        let second = session.work.unwrap().trace.unwrap();
+        assert_ne!(trace.id, second.id);
+        trace = second;
+    }
+    assert!(!setup.shop.dir.join("rooms/o/r/7-write").exists());
+    let file = setup
+        .dir
+        .path()
+        .join(format!("date={}/{}.jsonl.gz", trace.date, trace.id));
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(fs::File::open(file).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    assert!(text.contains(&head));
+    (text, value)
+}
+
+#[test]
+fn deleting_the_room_loses_the_trace_of_messages_and_tools() {
+    let (text, _) = traced(false);
+    let spans: Vec<serde_json::Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(spans.len(), 3);
+    let root = &spans[0];
+    let id = root["traceId"].as_str().unwrap();
+    let parent = root["spanId"].as_str().unwrap();
+    assert_eq!((id.len(), parent.len()), (32, 16));
+    assert!(text.contains(&format!("00-{id}-{parent}-01")));
+    assert_eq!(root["name"], "invoke_agent fake");
+    assert_eq!(spans[1]["name"], "chat made-up-1");
+    assert_eq!(spans[2]["name"], "execute_tool read");
+    for span in &spans[1..] {
+        assert_eq!(span["traceId"], id);
+        assert_eq!(span["parentSpanId"], parent);
+    }
+    assert!(root.to_string().contains("gen_ai.usage.input_tokens"));
+    for word in ["Say more", "looking", "Done", "kept.txt", "found"] {
+        assert!(text.contains(word), "{word}");
+    }
+}
+
+#[test]
+fn a_failed_review_loses_its_second_question_or_overwrites_the_writers_trace() {
+    let (text, _) = traced(true);
+    assert!(text.contains("NoVerdict"));
+    assert!(text.contains("Your answer has no verdict"));
+}
+
+#[test]
+fn a_tool_result_leaks_a_known_value_in_the_trace() {
+    let (text, value) = traced(false);
+    assert!(!text.contains(&value));
+    assert!(text.contains("found ***"));
+}
+
+#[test]
+fn a_command_that_ignores_the_trace_claims_a_save() {
+    let mut setup = Setup::new("echo three >> kept.txt", "Done");
+    setup.shop.trace_store = Some(shipru::trace::Store::Command(vec!["true".into()]));
+    assert!(!setup.write().work.unwrap().trace.unwrap().saved);
+}
+
+#[test]
+fn an_unwritable_trace_store_stops_the_step_or_goes_uncounted() {
+    use shipru::{ledger::Ledger, metrics::Metrics};
+    use shipru_core::Event;
+    let mut setup = Setup::new("echo three >> kept.txt", "Done");
+    setup.shop.trace_store = Some(shipru::trace::Store::Command(vec!["false".into()]));
+    let session = setup.write();
+    session.result.unwrap();
+    let work = session.work.unwrap();
+    let date = work.trace.as_ref().unwrap().date.clone();
+    let mut ledger = Ledger::open(&setup.dir.path().join("ledger")).unwrap();
+    let admitted = Event::Admitted {
+        label: "1".into(),
+        labels: vec![],
+    };
+    let started = Event::Started {
+        writer: "fake".into(),
+        wishes: 0,
+        anew: false,
+    };
+    ledger.record_both(&setup.id, [&admitted, &started]).unwrap();
+    ledger.record(&setup.id, &Event::Worked(work)).unwrap();
+    let entries = ledger.entries().unwrap();
+    let metrics = Metrics::of(&entries, 0, entries[2].at);
+    let day = &metrics.traces[&date];
+    assert_eq!((day.failed, day.saved), (1, 0));
 }
 
 #[test]
@@ -1468,6 +1593,7 @@ fn a_model_that_is_graded_by_its_own_tests_or_finds_the_answer() {
     let folder = setup.dir.path().join("compare");
     fs::create_dir(&folder).unwrap();
     let shop = Shop {
+        trace_store: None,
         dir: folder.clone(),
         installed: setup.shop.installed.clone(),
         source: Past(folder.clone()),
@@ -1556,6 +1682,7 @@ fn a_refused_comparison_task_keeps_the_model_from_the_next_task() {
     let folder = setup.shop.dir;
     let model = setup.shop.programs["fake"].model.clone();
     let shop = Shop {
+        trace_store: None,
         dir: folder.clone(),
         source: Past(folder.clone()),
         installed: setup.shop.installed,
