@@ -115,7 +115,7 @@ pub struct Project {
     pub hold: Vec<String>,
     /// The same, whatever the settings say. Git looks for them alone, so no pattern in `hold` takes one out again.
     pub always_held: Vec<String>,
-    /// A program that looks at a change, and holds it for a person by failing. What it prints says why.
+    /// A program that looks at a change and its issue, and holds it for a person by failing. What it prints says why.
     pub hold_command: Vec<String>,
     /// Which of `Install::lists`, and whether `WORKFLOWS`, wait for a person only if that program says so.
     pub only_hold_command: Vec<String>,
@@ -546,7 +546,7 @@ impl<S: Source> Workshop for Shop<S> {
         Ok(!repo.workflows(&default, head)?.is_empty())
     }
 
-    fn held(&self, id: &ItemId, head: &str) -> Result<Vec<String>, Failure> {
+    fn held(&self, id: &ItemId, issue: &Issue, head: &str) -> Result<Vec<String>, Failure> {
         let (repo, default) = self.update(id)?;
         let project = self.project(id)?;
         let left = |place: &str| project.only_hold_command.iter().any(|named| named == place);
@@ -564,6 +564,13 @@ impl<S: Source> Workshop for Shop<S> {
         held.dedup();
         if let Some((program, args)) = project.hold_command.split_first() {
             let room = self.room(id, "hold")?;
+            let asked = room.home.join("issue.md");
+            let labels = issue.labels.join(", ");
+            fs::write(
+                &asked,
+                format!("{}\n\nLabels: {labels}\n\n{}\n", issue.title, issue.body),
+            )
+            .map_err(no_room)?;
             let sandbox = Sandbox {
                 code: repo.folder(),
                 may_write: false,
@@ -574,6 +581,7 @@ impl<S: Source> Workshop for Shop<S> {
                     ("REPO".into(), id.repo().into()),
                     ("BASE".into(), default),
                     ("HEAD".into(), head.into()),
+                    ("ISSUE".into(), asked.display().to_string()),
                 ],
             };
             let mut command = Command::new(program);

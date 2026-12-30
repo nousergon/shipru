@@ -17,7 +17,7 @@ Please [report it privately](https://github.com/nousergon/shipru/security/adviso
 | Code in the change runs outside the sandbox | Git hooks and settings from a draft are never used. What installs packages runs on your default branch, before the draft is there |
 | A draft changes your CI | GitHub runs a changed workflow with your secrets as soon as it is pushed, so a draft that touches one is refused. If you set `workflows = true`, it is pushed only after a review, and nothing else stands before that run. A person merges it, unless you name `.github/workflows` in `only_hold_command` |
 | A draft changes what is installed | Its check runs with the packages of your default branch, and a person has to merge it, unless you name the file in `only_hold_command`. GitHub's own checks install what it asks for, as they run its tests: give them no secrets |
-| A draft changes who may merge | Everything in `.github`, `CODEOWNERS`, `shipru.toml` and whatever you name in `hold` waits for a person, except the workflows if you left them to `hold_command` |
+| A draft changes who may merge | Everything in `.github`, `CODEOWNERS`, `shipru.toml` and whatever you name in `hold` waits for a person, except the workflows if you left them to `hold_command`. That program also sees the issue, so it can hold what an issue asks a person to merge |
 | Something unreviewed is merged | The check, the review and the merge each name one commit, and it must be the last one. The App writes the verdict, so nobody else's counts. Where a branch has a merge queue GitHub can't ask for that verdict, and only Shipru's own steps stand behind it |
 | A runaway bill | Each agent can have a limit for 24 hours. A crash loop can't spend past it |
 
