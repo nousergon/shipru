@@ -29,18 +29,14 @@ Shipru sets `SHIPRU_JOB` for each agent to its role and item, such as `writer ow
 ## Run it on GitHub
 
 1. Sign in with GitHub's own `gh auth login`, or put a token in `GITHUB_TOKEN`.
-2. Label an issue `ready`, and start `shipru run`. It opens a reviewed pull request, and you merge it, or ask for changes there. If you may write to the repository, it writes what you ask of its newest commit, as long as the issue has a try left. Every later draft and review gets your words too, and they count before the issue, until you dismiss that review.
+2. Label an issue `ready` and start `shipru run`.
 
-To let a GitHub App start work by labelling issues, put `trusted = ["name[bot]"]` in each `[[repo]]` where it should count, or use `github.trusted` to trust it in every repository. If an issue in the shared tracker names another repository, the named repository's list applies.
-
-With `review_label` set, that label on anyone else's pull request asks for a review, and new commits for another one, except in a draft or from a fork. If the pull request has a label in `unreviewed_labels`, Shipru says once that it needs no review. To ask for one, change the complexity and remove and reapply the review label. A review comes as a comment, or through a program of yours (`verdict_command`). A review after a repair also gets what earlier ones found and what changed since. Your `rules_file` can say how much a later review looks at.
-Review notes worth fixing later stay in the local ledger and appear with the session in `shipru metrics --json`, without going to GitHub or later agents.
-
-If a router or provider refuses two drafts, the final allowed draft, or the last available review, Shipru stops with `content_refused`. The comment quotes up to 200 characters of the reason when readers may see the code. Change the text or correct the rule, then remove the label and add it again.
-
-To let it merge too, `shipru app` makes a GitHub App of your own with one click, and keeps its key on your machine. Put the two lines it prints into `shipru.toml`, choose the repositories, and set `level = "land"`. `shipru doctor` then prints one command for an administrator. It adds the rule that GitHub merges nothing of Shipru's without its review, and leaves everyone else's changes alone. A branch with a merge queue needs no such rule, because GitHub can't ask for the review there: Shipru puts only what passed into the queue. From then on Shipru asks GitHub to merge what passed. Each repository can have its own level. An issue that GitHub shows as blocked by another waits until that one is closed.
-
-Your issues can be in Linear too: see `[linear]` in [shipru.example.toml](shipru.example.toml).
+- [Start with a label and request changes](docs/github.md#start-with-a-label)
+- [Let bots start work](docs/github.md#let-bots-start-work)
+- [Review other pull requests](docs/github.md#review-other-pull-requests)
+- [Let Shipru merge](docs/github.md#let-shipru-merge)
+- [Use Linear](docs/github.md#linear)
+- [Restart after a refusal](docs/github.md#when-shipru-stops)
 
 ## Commands
 
