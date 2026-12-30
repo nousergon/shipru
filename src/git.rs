@@ -323,21 +323,21 @@ impl Repo {
             detail: format!("git {} failed in Repo::try_git", args[0]),
         };
         let result = self.command(args).output().map_err(|_| failed())?;
-        match result.status.code() {
-            Some(0) if result.stderr.is_empty() => {
+        match (result.status.code(), result.stderr.as_slice()) {
+            // A patch can contain arbitrary bytes, even with --text.
+            (Some(0), []) if args[0] == "diff" => Ok(Some(String::from_utf8_lossy(&result.stdout).into_owned())),
+            (Some(0), []) => {
                 let text = String::from_utf8(result.stdout).map_err(|_| failed())?;
                 Ok(Some(text.trim_end().to_owned()))
             }
-            Some(1) if result.stderr.is_empty() => Ok(None),
+            (Some(1), []) => Ok(None),
             _ => Err(failed()),
         }
     }
 
     /// The fetched branch covers a crash between pushing and recording the push.
     fn replace(&self, key: &str, base: &str) -> Result<Option<(String, Vec<String>)>, Trouble> {
-        let sent = sent_ref(key);
-        let pushed = pushed_ref(key);
-        let default = "refs/shipru/default";
+        let (sent, pushed, default) = (sent_ref(key), pushed_ref(key), "refs/shipru/default");
         let refs = self.draft_git(["for-each-ref", "--contains", base, &sent, &pushed, default])?;
         if !refs.is_empty() {
             return Ok(None);
@@ -347,10 +347,8 @@ impl Repo {
             return Ok(None);
         };
         let writers = self.written_by(base, "--no-walk")?;
-        if writers.is_empty() || writers.iter().any(|name| name == UNKNOWN) {
-            return Ok(None);
-        }
-        Ok(Some((parent.to_owned(), writers)))
+        let known = !writers.is_empty() && writers.iter().all(|name| name != UNKNOWN);
+        Ok(known.then(|| (parent.to_owned(), writers)))
     }
 
     /// Commits what a folder holds now, without the files of `extra` that are still the same.
@@ -408,6 +406,10 @@ impl Repo {
     /// Drops the last draft, history and all. The next one starts at `base` again.
     pub fn forget(&self, key: &str, base: &str) -> Result<(), Trouble> {
         self.keep(key, base)
+    }
+
+    pub fn parent(&self, head: &str) -> Result<String, Trouble> {
+        self.draft_git(["rev-parse", "--verify", &format!("{head}^")])
     }
 
     /// Whether any of these words is in what a commit adds or removes.

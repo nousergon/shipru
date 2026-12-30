@@ -928,10 +928,7 @@ impl<S: Source> Shop<S> {
         head: &str,
         workflows: bool,
     ) -> Result<Option<String>, Trouble> {
-        let parent = repo.find(&format!("{head}^"))?.ok_or_else(|| Trouble {
-            what: Ours::Git,
-            detail: "Draft parent missing in Shop::forbidden".into(),
-        })?;
+        let parent = repo.parent(head)?;
         // Check both what the writer changed (including removals) and what the replacement would publish.
         for from in std::iter::once(base).chain((parent != base).then_some(parent.as_str())) {
             if repo.mentions(from, head, secrets)? {

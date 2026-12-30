@@ -675,6 +675,7 @@ fn a_draft_that_can_not_be_pushed_or_must_not_be() {
     let key = "only-for-this-test";
     for act in [
         "echo $KEY > notes.txt",
+        r#"printf '\377%s' "$KEY" > notes.bin"#,
         "echo $TOKEN > notes.txt",
         "mkdir -p .github/workflows; echo x > .github/workflows/a.yml",
     ] {
