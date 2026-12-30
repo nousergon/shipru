@@ -569,6 +569,17 @@ impl Setup {
         panic!("it never settles");
     }
 
+    fn age(&self, id: &ItemId, hours: i64) {
+        let db = rusqlite::Connection::open(self.dir.path().join("shipru.db")).unwrap();
+        db.execute_batch("DROP TRIGGER IF EXISTS entry_is_never_changed")
+            .unwrap();
+        db.execute(
+            "UPDATE entry SET at = at - ?1 WHERE item = ?2",
+            (hours * 3_600_000, id.to_string()),
+        )
+        .unwrap();
+    }
+
     fn item(&self) -> Item {
         self.item_at(&id())
     }
@@ -1510,14 +1521,7 @@ fn a_merged_or_old_offer_uses_up_a_version() {
                 automatic: false,
             };
         } else {
-            let db = rusqlite::Connection::open(setup.dir.path().join("shipru.db")).unwrap();
-            db.execute_batch("DROP TRIGGER entry_is_never_changed").unwrap();
-            let age = i64::try_from(Duration::from_secs(15 * 24 * 60 * 60).as_millis()).unwrap();
-            db.execute(
-                "UPDATE entry SET at = at - ?1 WHERE item = ?2",
-                (age, rival.to_string()),
-            )
-            .unwrap();
+            setup.age(&rival, 15 * 24);
         }
         let id = offer_files(&setup, 102, "c1", &["src/a.rs", "src/b.rs"], &["green"]);
         setup.drive_item(&id);
@@ -1560,15 +1564,74 @@ fn a_fail_without_a_defect_costs_the_draft_an_attempt() {
 }
 
 #[test]
+fn a_refused_reviewer_never_gets_another_turn_while_the_other_is_at_its_limit() {
+    let setup = Setup::new();
+    setup.world.state().resting = vec!["three".into()];
+    setup.world.state().reviews = vec![Err(ours(Ours::ContentRefused))];
+    setup.drive();
+    setup.age(&id(), 3);
+    setup.drive();
+    assert_eq!(setup.world.state().asked[1..], ["two reviews c1"]);
+    assert_eq!(setup.item().stage, Stage::Reviewing);
+    setup.age(&id(), 1);
+    setup.drive();
+    assert_eq!(setup.world.state().asked[1..], ["two reviews c1", "two reviews c1"]);
+    assert_eq!(setup.item().stage, Stage::Landed);
+}
+
+#[test]
+fn a_second_refusal_leaves_the_item_waiting_forever_for_the_other_reviewer() {
+    let setup = Setup::new();
+    setup.world.state().resting = vec!["three".into()];
+    setup.world.state().reviews = vec![Err(ours(Ours::ContentRefused)); 2];
+    setup.drive();
+    setup.age(&id(), 4);
+    setup.drive();
+    setup.age(&id(), 23);
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Reviewing);
+    setup.age(&id(), 1);
+    setup.drive();
+    setup.drive();
+    let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+    assert!(matches!(
+        reader.entries().unwrap().last().unwrap().event,
+        Event::Stopped {
+            why: StopReason::ContentRefused
+        }
+    ));
+    let state = setup.world.state();
+    assert_eq!(state.asked[1..], ["two reviews c1", "two reviews c1"]);
+    assert_eq!(state.comments.len(), 1);
+    assert!(state.comments[0].contains("router or provider refused the text"));
+}
+
+#[test]
+fn a_wait_for_reviewers_at_their_limits_stops_the_item() {
+    let setup = Setup::new();
+    setup.world.state().resting = vec!["two".into(), "three".into()];
+    setup.drive();
+    setup.age(&id(), 48);
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Reviewing);
+    assert!(setup.world.state().comments.is_empty());
+}
+
+#[test]
 fn the_only_reviewer_is_asked_for_ever_when_it_runs_out_of_time() {
     for what in [Ours::NoVerdict, Ours::OutOfTime] {
         let mut setup = Setup::new();
         setup.settings.reviewers.truncate(2);
         setup.world.state().reviews = vec![Err(ours(what)); 2];
         setup.drive();
-        assert_eq!(setup.world.state().asked[1..], ["two reviews c1"], "{what:?}");
-        let item = setup.item();
-        assert_eq!((item.stage, item.no_verdict), (Stage::Stopped, vec!["two".to_owned()]));
+        setup.age(&id(), 4);
+        setup.drive();
+        assert_eq!(
+            setup.world.state().asked[1..],
+            ["two reviews c1", "two reviews c1"],
+            "{what:?}"
+        );
+        assert_eq!(setup.item().stage, Stage::Stopped);
         let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
         assert!(matches!(
             reader.entries().unwrap().last().unwrap().event,
@@ -1586,9 +1649,11 @@ fn a_refused_review_is_repeated_forever_or_its_reason_is_not_safe_to_tell() {
     let mut failure = ours(Ours::ContentRefused);
     failure.detail = "private refusal text".into();
     setup.world.state().leaks = true;
-    setup.world.state().reviews = vec![Err(failure); 3];
+    setup.world.state().reviews = vec![Err(failure); 4];
     setup.drive();
     assert_eq!(setup.world.state().asked[1..], ["two reviews c1", "three reviews c1"]);
+    setup.age(&id(), 4);
+    setup.drive();
     assert_eq!(setup.item().stage, Stage::Stopped);
     setup.drive();
     let state = setup.world.state();
@@ -1615,7 +1680,11 @@ fn a_refused_review_is_repeated_forever_or_its_reason_is_not_safe_to_tell() {
 #[test]
 fn a_refusal_hides_the_last_reviewers_failure() {
     let setup = Setup::new();
-    setup.world.state().reviews = vec![Err(ours(Ours::NoVerdict)), Err(ours(Ours::ContentRefused))];
+    let failures = vec![Err(ours(Ours::NoVerdict)), Err(ours(Ours::ContentRefused))];
+    setup.world.state().reviews = failures.clone();
+    setup.drive();
+    setup.age(&id(), 4);
+    setup.world.state().reviews = failures;
     setup.drive();
     let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
     assert!(matches!(

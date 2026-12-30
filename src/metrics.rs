@@ -761,11 +761,12 @@ mod tests {
         let id: ItemId = id.parse().unwrap();
         let mut before = None;
         let entry = |(at, event): (u64, &Event)| {
-            let after = Item::after(before.as_ref(), event).unwrap();
+            let at = at * 1000;
+            let after = Item::after(before.as_ref(), event, at).unwrap();
             before = Some(after.clone());
             Entry {
                 id: id.clone(),
-                at: at * 1000,
+                at,
                 event: event.clone(),
                 after,
             }

@@ -1143,14 +1143,28 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             let same = item.turned_down.iter().filter(|one| one.head == head);
             same.filter_map(|one| one.by.as_ref()).any(|by| *by == agent.name)
         };
-        let mut left = self
-            .reviewers(&families)
-            .filter(|agent| !item.no_verdict.contains(&agent.name) && !judged(agent))
-            .peekable();
-        if left.peek().is_none() {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let since = |at| now.saturating_sub(Duration::from_millis(at));
+        let mut waiting = false;
+        let mut left = self.reviewers(&families).filter(|agent| !judged(agent));
+        let Some((reviewer, allowance)) = left.find_map(|agent| {
+            let failure = item.no_verdict.get(&agent.name);
+            if failure.is_some_and(|&(_, count)| count >= 2) {
+                return None;
+            }
+            waiting = true;
+            if failure.is_some_and(|&(at, _)| since(at) < HOUR * 4) {
+                return None;
+            }
+            Some((agent, self.allow(agent, id.repo())?))
+        }) else {
+            // Limits alone never stop a review. After a missing verdict, give the others a day to begin.
+            if waiting && (item.no_verdict.is_empty() || item.last_review.is_none_or(|at| since(at) < DAY)) {
+                return Ok(Next::Later);
+            }
             let why = if item.content_refused.is_some() {
                 StopReason::ContentRefused
-            } else if item.turned_down.iter().any(|one| one.head == head) {
+            } else if !waiting && item.turned_down.iter().any(|one| one.head == head) {
                 StopReason::TurnedDown
             } else if item.no_verdict.is_empty() {
                 StopReason::NoAgent
@@ -1158,9 +1172,6 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 StopReason::NoVerdict
             };
             return self.stop(id, item, why);
-        }
-        let Some((reviewer, allowance)) = left.find_map(|agent| Some((agent, self.allow(agent, id.repo())?))) else {
-            return Ok(Next::Later);
         };
 
         info!(item = %id, agent = reviewer.name, "a review begins");

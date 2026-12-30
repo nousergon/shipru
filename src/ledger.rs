@@ -493,22 +493,23 @@ fn format(db: &Connection) -> rusqlite::Result<i64> {
 fn add(write: &Transaction<'_>, id: &ItemId, event: &Event) -> Result<Item, Error> {
     let name = id.to_string();
     let (before, seq) = replay(write, &name, |_| ())?.map_or((None, 0), |(item, seq)| (Some(item), seq));
-    let after = Item::after(before.as_ref(), event).map_err(|source| Error::Illegal {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let at = i64::try_from(now).unwrap_or(i64::MAX);
+    let after = Item::after(before.as_ref(), event, at.unsigned_abs()).map_err(|source| Error::Illegal {
         item: id.clone(),
         source,
     })?;
     let mut event = serde_json::to_value(event)?;
     event["release"] = RELEASE.into();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
     write.execute(
         "INSERT INTO entry (item, seq, at, from_stage, to_stage, event) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         (
             name,
             seq + 1,
-            i64::try_from(now).unwrap_or(i64::MAX),
+            at,
             before.map(|item| item.stage.name()),
             after.stage.name(),
             event.to_string(),
@@ -540,15 +541,16 @@ fn replay(db: &Connection, name: &str, mut show: impl FnMut(Entry)) -> Result<Op
         if from != stage {
             return Err(wrong("it does not start where the last one ended".into()));
         }
+        let at = row.get::<_, i64>(4)?.unsigned_abs();
         let read = match newer {
-            None => read(now.as_ref(), &event, &to),
+            None => read(now.as_ref(), &event, &to, at),
             Some(_) => Err("the one before it is from a newer release".into()),
         };
         match read {
             Ok((event, item)) => {
                 show(Entry {
                     id,
-                    at: row.get::<_, i64>(4)?.unsigned_abs(),
+                    at,
                     event,
                     after: item.clone(),
                 });
@@ -566,9 +568,9 @@ fn replay(db: &Connection, name: &str, mut show: impl FnMut(Entry)) -> Result<Op
 }
 
 /// The event of one entry, and the item after it.
-fn read(before: Option<&Item>, event: &str, to: &str) -> Result<(Event, Item), String> {
+fn read(before: Option<&Item>, event: &str, to: &str, at: u64) -> Result<(Event, Item), String> {
     let event: Event = serde_json::from_str(event).map_err(|error| error.to_string())?;
-    let item = Item::after(before, &event).map_err(|error| error.to_string())?;
+    let item = Item::after(before, &event, at).map_err(|error| error.to_string())?;
     match item.stage.name() {
         name if name == to => Ok((event, item)),
         name => Err(format!("it says {to}, but its events make it {name}")),
