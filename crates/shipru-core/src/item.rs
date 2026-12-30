@@ -1,4 +1,4 @@
-use std::{fmt, str::FromStr};
+use std::{collections::BTreeMap, fmt, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 
@@ -183,8 +183,11 @@ pub struct Item {
     pub turned_down: Vec<TurnedDown>,
     /// What reviews found when the issue was last worked on. The next writer hears it, however that round ended.
     pub given_up: Vec<String>,
-    /// Reviewers that gave no usable verdict on `head`.
-    pub no_verdict: Vec<String>,
+    /// For each reviewer without a usable verdict on `head`, the last failure in milliseconds and the count.
+    /// The first failure delays a retry. The second rules the reviewer out for this version.
+    pub no_verdict: BTreeMap<String, (u64, u32)>,
+    /// When a reviewer last ran on this version, including sessions that failed for other reasons.
+    pub last_review: Option<u64>,
     /// Drafts refused since the issue was last labelled.
     pub refused_drafts: u32,
     /// What the provider said if it refused the last draft or review. Never sent to another agent.
@@ -249,7 +252,7 @@ impl Item {
     }
 
     /// What an item becomes. `None` is an issue the ledger has never seen.
-    pub fn after(before: Option<&Self>, event: &Event) -> Result<Self, Illegal> {
+    pub fn after(before: Option<&Self>, event: &Event, at: u64) -> Result<Self, Illegal> {
         let illegal = || Illegal {
             stage: before.map(|item| item.stage),
             event: match event {
@@ -275,7 +278,8 @@ impl Item {
             findings: None,
             turned_down: vec![],
             given_up: vec![],
-            no_verdict: vec![],
+            no_verdict: BTreeMap::new(),
+            last_review: None,
             content_refused: None,
             review: None,
             asked: false,
@@ -354,7 +358,8 @@ impl Item {
                 empty_drafts: 0,
                 head: Some(head.clone()),
                 no_change: *files == 0,
-                no_verdict: vec![],
+                no_verdict: BTreeMap::new(),
+                last_review: None,
                 content_refused: None,
                 review: None,
                 asked: false,
@@ -363,7 +368,8 @@ impl Item {
             }),
             (Stage::Checking | Stage::Reviewing | Stage::Landing, Event::CaughtUp { head }) => Ok(Self {
                 head: Some(head.clone()),
-                no_verdict: vec![],
+                no_verdict: BTreeMap::new(),
+                last_review: None,
                 content_refused: None,
                 review: None,
                 asked: false,
@@ -449,9 +455,13 @@ impl Item {
                 (_, Fault::Ours(Ours::NoVerdict))
                 | (Stage::Reviewing, Fault::Ours(Ours::OutOfTime | Ours::ContentRefused)) => {
                     let mut no_verdict = item.no_verdict.clone();
-                    no_verdict.extend(agent.clone());
+                    if let Some(name) = agent {
+                        let failure = no_verdict.entry(name.clone()).or_default();
+                        *failure = (at, failure.1 + 1);
+                    }
                     Self {
                         no_verdict,
+                        last_review: Some(at),
                         content_refused: (*fault == Fault::Ours(Ours::ContentRefused)).then(|| detail.clone()),
                         ..item.clone()
                     }
@@ -522,6 +532,10 @@ impl Item {
                 ..item.clone()
             }),
             (Stage::Landed, Event::Aged { .. }) => Ok(item.clone()),
+            (Stage::Reviewing, Event::Worked(_)) => Ok(Self {
+                last_review: Some(at),
+                ..item.clone()
+            }),
             // Work is recorded even if the item moved on, because it was still paid for.
             (_, Event::Worked(_)) => Ok(item.clone()),
 
@@ -540,7 +554,7 @@ mod tests {
     fn after(events: &[Event]) -> Result<Item, Illegal> {
         let mut item = None;
         for event in events {
-            item = Some(Item::after(item.as_ref(), event)?);
+            item = Some(Item::after(item.as_ref(), event, 0)?);
         }
         Ok(item.unwrap())
     }
@@ -704,8 +718,8 @@ mod tests {
     fn a_reviewer_that_names_no_defect_counts_against_the_draft() {
         let item = after(&with(until_reviewing(), [failed(Fault::Ours(Ours::NoVerdict))])).unwrap();
         assert_eq!(
-            (item.stage, item.failed_drafts, item.no_verdict),
-            (Stage::Reviewing, 0, vec!["two".to_owned()])
+            (item.stage, item.failed_drafts, item.no_verdict.get("two")),
+            (Stage::Reviewing, 0, Some(&(0, 1)))
         );
     }
 
@@ -808,7 +822,7 @@ mod tests {
         fn some_order_of_events_lands_an_unchecked_commit(events in prop::collection::vec(any_event(), 1..60)) {
             let (mut item, mut written, mut checked, mut passed) = (None, None, false, false);
             for event in &events {
-                let Ok(next) = Item::after(item.as_ref(), event) else { continue };
+                let Ok(next) = Item::after(item.as_ref(), event, 0) else { continue };
                 match event {
                     Event::Committed { head, .. } | Event::CaughtUp { head } => (written, checked, passed) = (Some(head.clone()), false, false),
                     Event::CheckPassed { .. } => checked = true,
