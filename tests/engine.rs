@@ -613,8 +613,6 @@ fn offer(head: &str, label: &str) -> Offer {
         origin: None,
         issue: Issue {
             label: Some(label.into()),
-            // It excuses an issue's change, not a review that somebody asked for.
-            labels: vec!["small".into()],
             offered: true,
             ..Issue::default()
         },
@@ -1065,6 +1063,44 @@ fn fail(problem: &str) -> Result<Verdict, Failure> {
             problem: problem.into(),
         }],
     })
+}
+
+#[test]
+fn a_small_offer_is_refused_without_any_unreviewed_labels() {
+    let mut setup = Setup::new();
+    setup.settings.unreviewed_labels.clear();
+    setup.world.state().issues.clear();
+    let mut small = offer("p1", "1");
+    small.issue.labels = vec!["small".into()];
+    setup.world.state().offer = Some(small);
+    setup.drive();
+    assert_eq!(setup.world.state().asked.len(), 1);
+}
+
+#[test]
+fn an_offer_needing_no_review_costs_one_or_cannot_be_asked_again() {
+    let setup = Setup::new();
+    setup.world.state().issues.clear();
+    let mut small = offer("p1", "1");
+    small.issue.labels = vec!["small".into()];
+    setup.world.state().offer = Some(small);
+    setup.drive();
+    setup.drive();
+    {
+        let state = setup.world.state();
+        assert!(state.asked.is_empty());
+        assert_eq!(state.comments.len(), 1);
+        assert!(state.comments[0].contains("needs no review"));
+        assert!(state.comments[0].contains("another complexity"));
+    }
+
+    let mut larger = offer("p1", "2");
+    larger.issue.labels = vec!["large".into()];
+    setup.world.state().offer = Some(larger);
+    setup.drive();
+    let state = setup.world.state();
+    assert_eq!(state.asked.len(), 1);
+    assert!(state.comments[1].contains("PASS at head p1"));
 }
 
 #[test]
