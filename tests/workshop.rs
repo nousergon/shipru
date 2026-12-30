@@ -184,6 +184,33 @@ fn fault<T>(session: Session<T>) -> (Fault, String) {
 }
 
 #[test]
+fn a_setting_replaces_the_writers_job() {
+    let mut setup = Setup::new("echo \"$SHIPRU_JOB\" > job", "Done");
+    setup.agent().env.push(("SHIPRU_JOB".into(), "wrong".into()));
+    setup.id = "other/place#12:o/r".parse().unwrap();
+    assert_eq!(
+        setup.show(&format!("{}:job", setup.written().head)),
+        "writer other/place#12:o/r\n"
+    );
+}
+
+#[test]
+fn a_reviewer_gets_the_writers_job() {
+    let mut setup = Setup::new("echo three >> kept.txt", r#"{\"verdict\":\"pass\"}"#);
+    let head = setup.written().head;
+    setup.act(r#"[ "$SHIPRU_JOB" = "reviewer o/r#7" ] || exit 1"#);
+    assert_eq!(setup.review(&head).result.unwrap(), Verdict::Pass);
+}
+
+#[test]
+fn a_check_is_charged_to_an_issue() {
+    let mut setup = Setup::new("", "");
+    setup.shop.dir = setup.dir.path().join("check");
+    setup.shop.projects.get_mut("o/r").unwrap().check = r#"[ "$SHIPRU_JOB" = "check o/r" ]"#.into();
+    setup.shop.sound_base(&setup.id).unwrap();
+}
+
+#[test]
 fn a_draft_that_misses_files_or_is_not_counted() {
     let setup = Setup::new("echo new > new.txt; rm old.txt; echo three >> kept.txt", "Done");
     let session = setup.write();
@@ -1284,7 +1311,10 @@ fn a_model_that_is_graded_by_its_own_tests_or_finds_the_answer() {
         program
     };
     let programs = HashMap::from([
-        ("able".into(), model("echo yes > answer.txt")),
+        (
+            "able".into(),
+            model(r#"[ "$SHIPRU_JOB" = "compare o/r#2" ] && echo yes > answer.txt"#),
+        ),
         ("cheat".into(), model("echo no > answer.txt; echo true > tests/b.sh")),
         (
             "rigs".into(),

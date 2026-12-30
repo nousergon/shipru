@@ -57,6 +57,13 @@ const DONE: &str = "ALREADY DONE";
 /// The largest report of a check that is read.
 const REPORT: u64 = 64 * 1024 * 1024;
 
+fn job(role: &str, item: &str) -> (String, String) {
+    let unsafe_char = |c: char| !c.is_ascii_alphanumeric() && !"._/#:-".contains(c);
+    let mut item = item.replace(unsafe_char, "-");
+    item.truncate(80);
+    ("SHIPRU_JOB".into(), format!("{role} {item}"))
+}
+
 /// One way to run an agent.
 #[derive(Debug, Clone)]
 pub struct Program {
@@ -807,6 +814,11 @@ impl<S: Source> Shop<S> {
         self.tools.iter().chain(named).cloned().chain(kept).collect()
     }
 
+    // The check and compare commands work in their own folders but share the main downloads.
+    fn command_folder(&self, name: &str) -> bool {
+        self.dir.ends_with(name) && self.dir.join("installed") != self.installed
+    }
+
     /// Runs the project's check on a commit. The answer is its report, empty if it wrote none, and
     /// what it printed last if it failed.
     fn run_check(
@@ -822,11 +834,14 @@ impl<S: Source> Shop<S> {
         let project = self.project(id)?;
         // Outside the code, so that no draft can bring one along.
         let report = room.home.join("report.xml");
-        let told = [
+        let mut told = vec![
             ("BASE".to_owned(), default.to_owned()),
             ("TESTS".to_owned(), tests.to_owned()),
             ("REPORT".to_owned(), report.display().to_string()),
         ];
+        if self.command_folder("check") {
+            told.push(job("check", id.repo()));
+        }
         let sandbox = Sandbox {
             code: &room.code,
             may_write: true,
@@ -948,6 +963,16 @@ impl<S: Source> Shop<S> {
             Err(error) => return (None, Err(error.into())),
         };
         let writes = role == Role::Writer;
+        let label = if self.command_folder("compare") {
+            "compare"
+        } else if writes {
+            "writer"
+        } else {
+            "reviewer"
+        };
+        let mut env = self.env(id);
+        env.extend_from_slice(&program.env);
+        env.push(job(label, &id.to_string()));
         let tools = [self.tools(id), program.places.clone()].concat();
         let sandbox = Sandbox {
             code: &room.code,
@@ -956,7 +981,7 @@ impl<S: Source> Shop<S> {
             tools: &tools,
             net: Net::Hosts(&program.hosts),
             // With the project's own, so that it can run the tests.
-            env: &[&self.env(id)[..], &program.env].concat(),
+            env: &env,
         };
         let digest = Sha256::digest(&prompt);
         let instructions = digest
