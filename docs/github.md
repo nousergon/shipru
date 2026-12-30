@@ -14,7 +14,9 @@ If an issue in a shared tracker names another repository, Shipru uses that repos
 
 ## Review other pull requests
 
-Set `review_label` and put that label on someone else's pull request. Shipru reviews it and reviews each new commit. It skips drafts and pull requests from forks.
+Set `review_label` and put that label on someone else's pull request to ask for one review. This works for drafts and pull requests from forks, too.
+
+Shipru does not follow new pushes on drafts, pull requests from forks, or pull requests targeting a branch other than the default. It also stops following pushes when the review rounds run out. Remove and reapply the label to ask for another review.
 
 If the pull request has a label in `unreviewed_labels`, Shipru says once that it needs no review. To ask for one, change the complexity, then remove and reapply the review label.
 

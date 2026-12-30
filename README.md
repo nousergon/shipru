@@ -31,7 +31,7 @@ Shipru sets `SHIPRU_JOB` for each agent to its role and item, such as `writer ow
 1. Sign in with GitHub's own `gh auth login`, or put a token in `GITHUB_TOKEN`.
 2. Label an issue `ready` and start `shipru run`.
 
-- [Start with a label and request changes](docs/github.md#start-with-a-label)
+- [Labels and change requests](docs/github.md#start-with-a-label)
 - [Let bots start work](docs/github.md#let-bots-start-work)
 - [Review other pull requests](docs/github.md#review-other-pull-requests)
 - [Let Shipru merge](docs/github.md#let-shipru-merge)
