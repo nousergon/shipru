@@ -80,8 +80,6 @@ pub struct Issue {
     pub blocked: bool,
     /// Why it can't be worked on as it is.
     pub problem: Option<shipru_core::Issue>,
-    /// The heading to fill in when the problem is `NoSection`.
-    pub missing_section: Option<String>,
     /// It is a pull request that somebody else offers for review.
     pub offered: bool,
     /// What people who may change the repository asked for on its pull request, oldest first.
@@ -819,11 +817,14 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
 
         // Once the change is reviewed, new words in the issue no longer matter.
         if let Some(why) = issue.problem.filter(|_| item.stage != Stage::Landing) {
-            let advice = issue
-                .missing_section
-                .as_ref()
-                .map(|heading| format!("Fill in the \"{heading}\" section"));
-            return self.stop_with_advice(id, item, StopReason::Issue(why), advice.as_deref());
+            let fault = Fault::Issue(why);
+            return Err(Interrupted::Failed(
+                Failure {
+                    fault,
+                    detail: String::new(),
+                },
+                None,
+            ));
         }
 
         // GitHub keeps them, so no restart, new label or later draft loses one.
@@ -1088,7 +1089,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         if let Some(lacks) = unready.map_err(|failure| Interrupted::Failed(failure, None))? {
             let why = StopReason::Unready;
             let mark = format!("unready-{}-{head}", item.label);
-            return self.say_stop(id, item, why, &mark, &explain(why, &format!(" {lacks}"), None));
+            return self.say_stop(id, item, why, &mark, &explain(why, &format!(" {lacks}")));
         }
         let families = match &item.offered {
             Some(families) => Some(families.clone()),
@@ -1437,7 +1438,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         reason: &str,
     ) -> Result<Next, Interrupted> {
         let why = StopReason::VerdictRefused;
-        let text = explain(why, &format!("\n\n{}", refused(reason)), None);
+        let text = explain(why, &format!("\n\n{}", refused(reason)));
         let mark = format!("verdict-refused-{head}-{pull}");
         self.say_stop(id, item, why, &mark, &text)
     }
@@ -1485,7 +1486,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             };
             format!("This version gets no further review.{last}\n\n{instead}")
         } else {
-            explain(why, &last, advice)
+            explain(why, &last)
         };
         self.say_stop(id, item, why, &format!("stopped-{}", item.label), &text)
     }
@@ -1645,7 +1646,7 @@ const ANEW: &str = "Reviews turned this version down as often as they may, so an
                     think that a finding is wrong, push nothing, remove the label and add it again: then a reviewer who has \
                     not judged this commit does.";
 
-fn explain(why: StopReason, last: &str, advice: Option<&str>) -> String {
+fn explain(why: StopReason, last: &str) -> String {
     let (what, next) = match why {
         StopReason::OutOfAttempts => ("every draft failed", "Make the issue clearer or smaller"),
         StopReason::TurnedDown => (
@@ -1676,7 +1677,7 @@ fn explain(why: StopReason, last: &str, advice: Option<&str>) -> String {
             "Turn on GitHub's merge queue, which needs no such race",
         ),
         StopReason::Unready => ("a review of this change would be wasted", "Correct that"),
-        StopReason::Issue(why) => (why.words(), advice.unwrap_or("Correct that")),
+        StopReason::Issue(why) => (why.words(), "Correct that"),
     };
     format!("Shipru stopped because {what}.{last}\n\n{next}, or remove the label and add it again to retry.")
 }

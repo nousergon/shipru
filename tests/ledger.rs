@@ -345,24 +345,6 @@ fn a_kill_leaves_the_ledger_locked_or_broken() {
 }
 
 #[test]
-fn an_old_stop_for_missing_acceptance_prevents_reopening_the_ledger() {
-    let (_dir, path) = file();
-    Ledger::open(&path).unwrap().record(&item(1), &admitted()).unwrap();
-    Connection::open(&path)
-        .unwrap()
-        .execute_batch(
-            r#"INSERT INTO entry (item, seq, at, from_stage, to_stage, event)
-               VALUES ('acme/app#1', 2, 0, 'ready', 'stopped',
-                       '{"kind":"stopped","why":{"issue":"no_acceptance"}}')"#,
-        )
-        .unwrap();
-    assert_eq!(
-        Ledger::open(&path).unwrap().item(&item(1)).unwrap().unwrap().stage,
-        Stage::Stopped
-    );
-}
-
-#[test]
 fn older_offers_without_a_base_or_files_fail_to_reopen() {
     let (_dir, path) = file();
     drop(Ledger::open(&path).unwrap());

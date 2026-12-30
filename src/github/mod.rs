@@ -219,7 +219,6 @@ pub struct Github {
     /// A repository whose issues may ask for a change in any of `repos`.
     tracker: Option<String>,
     labels: Labels,
-    sections: BTreeMap<String, String>,
     linear: Option<Linear>,
     /// The same for people in Linear, by the address of their account.
     people: Vec<String>,
@@ -250,7 +249,6 @@ impl Github {
             repos,
             tracker: tracker.map(str::to_lowercase),
             labels,
-            sections: BTreeMap::new(),
             linear: None,
             people: vec![],
             folder,
@@ -267,11 +265,6 @@ impl Github {
     pub fn listen_to(&mut self, linear: Linear, people: Vec<String>) {
         self.linear = Some(linear);
         self.people = people;
-    }
-
-    /// Requires a filled section on issues with each named label.
-    pub fn require_sections(&mut self, sections: BTreeMap<String, String>) {
-        self.sections = sections;
     }
 
     /// A program of the operator's gets every verdict too.
@@ -384,6 +377,14 @@ impl Github {
             .collect()
     }
 
+    fn problem(&self, id: &ItemId, issue: &IssueNode) -> Result<Option<shipru_core::Issue>, Trouble> {
+        let Some(label) = issue.label(&self.labels.ready) else {
+            return Ok(None);
+        };
+        let stranger = self.stranger(id, label, &issue.user_content_edits, &issue.timeline_items)?;
+        Ok(stranger.or_else(|| shipru_core::Issue::missing_from(&issue.body)))
+    }
+
     /// Whether somebody who may not change the repository labelled it, or changed its words since.
     fn stranger(
         &self,
@@ -447,24 +448,6 @@ impl Github {
         Ok(may)
     }
 
-    fn inspect_issue(&self, id: &ItemId, node: IssueNode) -> Result<Issue, Trouble> {
-        let problem = match node.label(&self.labels.ready) {
-            Some(label) => self
-                .stranger(id, label, &node.user_content_edits, &node.timeline_items)?
-                .or_else(|| shipru_core::Issue::missing_acceptance(&node.body)),
-            None => None,
-        };
-        let mut issue = self.describe(node, problem);
-        if issue.label.is_some()
-            && issue.problem.is_none()
-            && let Some(heading) = shipru_core::Issue::missing_section(&issue.body, &issue.labels, &self.sections)
-        {
-            issue.problem = Some(shipru_core::Issue::NoSection);
-            issue.missing_section = Some(heading.to_owned());
-        }
-        Ok(issue)
-    }
-
     fn describe(&self, node: IssueNode, problem: Option<shipru_core::Issue>) -> Issue {
         Issue {
             label: node
@@ -476,7 +459,11 @@ impl Github {
             open: node.state == "OPEN",
             blocked: node.dependencies.blocked_by > 0,
             problem,
-            ..Issue::default()
+            offered: false,
+            wishes: vec![],
+            given_up: vec![],
+            answers: String::new(),
+            heard: vec![],
         }
     }
 }
@@ -581,7 +568,10 @@ impl Github {
                 blocked: false,
                 problem,
                 offered: true,
-                ..Issue::default()
+                wishes: vec![],
+                given_up: vec![],
+                answers: String::new(),
+                heard: vec![],
             };
             offers.push((
                 id,
@@ -713,7 +703,8 @@ impl Hub for &Github {
         let Some(issue) = issue.filter(|issue| self.id(id.tracker(), issue).as_ref() == Some(id)) else {
             return Ok(Issue::default());
         };
-        self.inspect_issue(id, issue)
+        let problem = self.problem(id, &issue)?;
+        Ok(self.describe(issue, problem))
     }
 
     fn pushed(&self, id: &ItemId) -> Result<Option<String>, Trouble> {
@@ -1327,55 +1318,6 @@ mod tests {
         for key in ["9", "o/r/7", "07", "other/7"] {
             assert_eq!(branch_item(&pull, key), None);
         }
-    }
-
-    fn issue_with_section(label: &str, section: &str, required: bool) -> Issue {
-        let example = include_str!("../../shipru.example.toml");
-        let example = if required {
-            example.replace("# sections =", "sections =")
-        } else {
-            example.to_owned()
-        };
-        let config = crate::config::Config::read(&format!("{example}\n[github]\ntrusted = ['sorter[bot]']\n")).unwrap();
-        let github = config.github(|_| Some("token".into())).unwrap();
-        let ready = &github.labels.ready;
-        let node = serde_json::from_value(json!({
-            "number": 7, "title": "t", "body": format!("{section}\n## Acceptance\nIt works."), "state": "OPEN",
-            "issueDependenciesSummary": { "blockedBy": 0 },
-            "labels": { "nodes": [{ "name": ready }, { "name": label }] },
-            "userContentEdits": { "nodes": [] },
-            "timelineItems": { "nodes": [{
-                "__typename": "LabeledEvent", "createdAt": "2026-01-05T00:00:00Z",
-                "label": { "name": ready }, "actor": { "login": "sorter", "__typename": "Bot" },
-            }] },
-        }))
-        .unwrap();
-        github.inspect_issue(&config.first(7).unwrap(), node).unwrap()
-    }
-
-    #[test]
-    fn a_labelled_issue_without_its_required_section_looks_ready_in_scan() {
-        let issue = issue_with_section("Hard", "## Why hard later\nSomething else.", true);
-        assert_eq!(issue.problem, Some(shipru_core::Issue::NoSection));
-        assert_eq!(issue.missing_section.as_deref(), Some("Why hard"));
-    }
-
-    #[test]
-    fn an_empty_required_section_borrows_the_next_section() {
-        let issue = issue_with_section("Hard", "## Why hard\n  ", true);
-        assert_eq!(issue.problem, Some(shipru_core::Issue::NoSection));
-    }
-
-    #[test]
-    fn a_filled_required_section_is_still_blocked() {
-        let issue = issue_with_section("Hard", "### Why Hard:\r\nTwo writers can race.", true);
-        assert_eq!(issue.problem, None);
-    }
-
-    #[test]
-    fn an_unconfigured_label_blocks_an_issue() {
-        assert_eq!(issue_with_section("hard", "", false).problem, None);
-        assert_eq!(issue_with_section("easy", "", true).problem, None);
     }
 
     /// Real questions to the real GitHub, which refuses a word it doesn't know. CI asks them, with a token that can only read.

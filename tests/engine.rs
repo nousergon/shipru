@@ -498,8 +498,14 @@ impl Setup {
             body: String::new(),
             labels: vec!["ready".into()],
             open: true,
+            blocked: false,
             label: Some("1".into()),
-            ..Issue::default()
+            problem: None,
+            offered: false,
+            wishes: vec![],
+            given_up: vec![],
+            answers: String::new(),
+            heard: vec![],
         };
         world.state().issues.insert(id(), issue);
         Self {
@@ -875,23 +881,6 @@ fn a_verdict_refused_for_good_runs_the_program_once() {
         }
         assert_eq!(setup.item().stage, Stage::Reviewed);
     }
-}
-
-#[test]
-fn an_issue_missing_a_required_section_starts_or_never_names_the_heading() {
-    let setup = Setup::new();
-    {
-        let mut state = setup.world.state();
-        let issue = state.issues.get_mut(&id()).unwrap();
-        issue.problem = Some(shipru_core::Issue::NoSection);
-        issue.missing_section = Some("Why hard".into());
-    }
-    setup.drive();
-    setup.drive();
-    assert_eq!((setup.item().stage, setup.world.state().drafts), (Stage::Stopped, 0));
-    let state = setup.world.state();
-    assert_eq!(state.comments.len(), 1);
-    assert!(state.comments[0].contains("Fill in the \"Why hard\" section"));
 }
 
 #[test]

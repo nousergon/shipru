@@ -762,6 +762,42 @@ mod tests {
     }
 
     #[test]
+    fn a_json_metric_has_no_definition() {
+        fn check(section: &str, value: &serde_json::Value) {
+            let page = include_str!("../METRICS.md");
+            let heading = format!("## `{section}`");
+            let (_, rest) = page.split_once(&heading).unwrap_or_else(|| panic!("missing {heading}"));
+            let definitions = rest.split("\n## ").next().unwrap();
+            for (field, child) in value.as_object().unwrap() {
+                let name = format!("- `{field}` ");
+                assert!(
+                    definitions.lines().any(|line| line.starts_with(&name)),
+                    "missing {section}.{field}"
+                );
+                if child.is_object() {
+                    check(field, child);
+                }
+            }
+        }
+
+        let events = [
+            Event::Admitted {
+                label: "1".into(),
+                labels: vec![],
+            },
+            Event::Started {
+                writer: "a".into(),
+                wishes: 0,
+                anew: false,
+            },
+            work(Role::Writer, "a", None),
+        ];
+        let json = serde_json::to_value(Metrics::of(&entries("o/r#1", &events), 0, 9000)).unwrap();
+        check("total", &json["total"]);
+        check("models", &json["models"][0]);
+    }
+
+    #[test]
     fn drafts_sent_back_from_review_are_missing_from_the_ready_count() {
         let admitted = Event::Admitted {
             label: "1".into(),
