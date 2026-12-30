@@ -1396,6 +1396,14 @@ fn work_on_another_issue_is_taken_for_one_more_version_because_both_change_the_r
         setup.world.state().reviews = vec![Ok(Verdict::Pass)];
         setup.drive_item(&id);
         assert_eq!(setup.world.state().asked.len() - asked, verdicts);
+        if verdicts == 1 {
+            // At a new head with no closing issue, file matching applies again.
+            offer_files(&setup, 102, "c2", &["README.md", "src/a.rs"], &["red"]);
+            setup.world.state().reviews = vec![Ok(Verdict::Pass)];
+            setup.drive_item(&id);
+            assert_eq!(setup.item_at(&id).stage, Stage::Stopped);
+            assert_eq!(setup.world.state().asked.len() - asked, verdicts);
+        }
     }
 }
 
