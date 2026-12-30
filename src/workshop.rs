@@ -266,7 +266,7 @@ impl<S: Source> Workshop for Shop<S> {
         // A sign-in may be renewed meanwhile, and the old one may still work.
         let secrets = RefCell::new(self.secrets(id, writer, Role::Writer, &room));
         let (title, name) = (&issue.title, id.issue());
-        let message = format!("{title}\n\nFor {name}\n\nWritten-by: {writer}");
+        let message = format!("{title}\n\nFor {name}");
         let says_done = |text: &str| {
             text.lines()
                 .rev()
@@ -291,7 +291,7 @@ impl<S: Source> Workshop for Shop<S> {
                 answers: Self::answers(&answers, &secrets),
                 ..change
             };
-            let head = repo.commit(&id.key(), &base, &room.code, &installed, &message)?;
+            let head = repo.commit(&id.key(), &base, &room.code, &installed, &message, writer)?;
             // An earlier draft may be in the folder, so what counts is the difference from the default branch.
             let change = repo.change(&default, head.clone().unwrap_or_else(|| base.clone()))?;
             // A commit that undoes the whole draft still changes where the next attempt starts.
@@ -928,20 +928,19 @@ impl<S: Source> Shop<S> {
         head: &str,
         workflows: bool,
     ) -> Result<Option<String>, Trouble> {
-        if repo.mentions(base, head, secrets)? {
-            let why = "The last draft held a sign-in or key. Never write one into a file.";
-            return Ok(Some(why.into()));
+        let parent = repo.parent(head)?;
+        // Check both what the writer changed (including removals) and what the replacement would publish.
+        for from in std::iter::once(base).chain((parent != base).then_some(parent.as_str())) {
+            if repo.mentions(from, head, secrets)? {
+                let why = "The last draft held a sign-in or key. Never write one into a file.";
+                return Ok(Some(why.into()));
+            }
+            if !workflows && repo.changes_workflows(from, head)? {
+                let why = "The last draft changed GitHub workflow files. Only a person may do that.";
+                return Ok(Some(why.into()));
+            }
         }
-        if workflows {
-            return Ok(None);
-        }
-        let touched = repo.workflows(base, head)?;
-        Ok((!touched.is_empty()).then(|| {
-            format!(
-                "The last draft changed {}. Only a person may do that. Leave those files as they are.",
-                touched.join(", ")
-            )
-        }))
+        Ok(None)
     }
 
     /// Runs a command in a sandbox. The inner error is what it printed last before it failed.
