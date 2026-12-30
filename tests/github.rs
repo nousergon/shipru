@@ -145,6 +145,7 @@ fn reviewed(number: u64) -> Pull {
         number,
         head: "c9".into(),
         state: PullState::Open,
+        review_requested: false,
     }
 }
 
@@ -155,7 +156,28 @@ fn pull(number: u64, state: &str, ended: Option<&str>, fork: bool) -> Value {
         "mergeCommit": (state == "MERGED").then(|| json!({ "oid": "m" })),
         "mergedBy": (state == "MERGED").then(|| json!({ "login": "shipru-for-o" })),
         "autoMergeRequest": null, "mergeQueueEntry": null,
+        "labels": { "nodes": [], "pageInfo": { "hasNextPage": false } },
     })
+}
+
+#[test]
+fn a_review_label_on_the_current_pull_is_missed_or_merged_past() {
+    let mut open = pull(9, "OPEN", None, false);
+    open["labels"]["nodes"] = json!([{ "name": "Review" }]);
+    let setup = Setup::with(Value::Null, json!([open]));
+    let github = &setup.github;
+    assert!(github.pull(&id()).unwrap().unwrap().review_requested);
+    assert!(github.request_merge(&id(), &reviewed(9)).is_err());
+    assert_eq!(setup.requests("POST /graphql").len(), 2);
+    assert!(setup.requests("PUT /repos/o/r/pulls/9/merge").is_empty());
+}
+
+#[test]
+fn a_partial_label_list_is_treated_as_no_review_request() {
+    let mut open = pull(9, "OPEN", None, false);
+    open["labels"]["pageInfo"]["hasNextPage"] = json!(true);
+    let setup = Setup::with(Value::Null, json!([open]));
+    assert!((&setup.github).pull(&id()).is_err());
 }
 
 #[test]
@@ -642,17 +664,18 @@ fn a_verdict_that_someone_else_can_write_or_a_token_that_can_do_too_much() {
             "GET /repos/o/r/installation" => (200, json!({ "id": 5 })),
             "POST /app/installations/5/access_tokens" => (201, json!({ "token": "short" })),
             _ if what.contains("/commits/fake/") => {
-                let run = json!({ "name": VERDICT, "conclusion": "success", "app": { "id": 41, "client_id": "x" } });
+                let run = json!({ "name": VERDICT, "conclusion": "success", "output": { "summary": "Good" }, "app": { "id": 41, "client_id": "x" } });
                 (200, json!({ "check_runs": [run] }))
             }
             _ => {
-                let run = json!({ "name": VERDICT, "conclusion": "success", "app": { "id": 42, "client_id": "y" } });
+                let run = json!({ "name": VERDICT, "conclusion": "success", "output": { "summary": "Good" }, "app": { "id": 42, "client_id": "y" } });
                 (200, json!({ "check_runs": [run] }))
             }
         }),
     );
-    assert!(!(&setup.github).has_verdict(&id(), "fake").unwrap());
-    assert!((&setup.github).has_verdict(&id(), "real").unwrap());
+    assert!(!(&setup.github).has_verdict(&id(), "fake", "Good").unwrap());
+    assert!(!(&setup.github).has_verdict(&id(), "real", "Another verdict").unwrap());
+    assert!((&setup.github).has_verdict(&id(), "real", "Good").unwrap());
     (&setup.github).write_verdict(&id(), "real", "Good", &[]).unwrap();
     let written = &setup.requests("POST /repos/o/r/check-runs")[0];
     assert_eq!(

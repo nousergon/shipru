@@ -119,6 +119,7 @@ pub struct Pull {
     pub number: u64,
     pub head: String,
     pub state: PullState,
+    pub review_requested: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,7 +184,8 @@ pub trait Hub: Sync {
     fn tells(&self) -> bool;
     /// Hands it what a review found. It may be told twice if Shipru stops before recording the answer.
     fn tell(&self, id: &ItemId, told: &Told) -> Result<Delivery, Trouble>;
-    fn has_verdict(&self, id: &ItemId, head: &str) -> Result<bool, Trouble>;
+    /// Whether the current verdict matches this review outcome, including an exemption.
+    fn has_verdict(&self, id: &ItemId, head: &str, text: &str) -> Result<bool, Trouble>;
     /// Also puts those of the issue's labels on the pull request that the operator wants there.
     fn write_verdict(&self, id: &ItemId, head: &str, text: &str, labels: &[String]) -> Result<(), Trouble>;
 
@@ -893,6 +895,16 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                     }
                     return self.stop(id, item, StopReason::TakenOver);
                 };
+                if pull.review_requested
+                    && self.settings.review_by != ReviewBy::Off
+                    && item.review == Some(Review::Skipped(Unreviewed::Label))
+                {
+                    if !self.let_go(id, item)? {
+                        return Ok(Next::Again);
+                    }
+                    self.record(id, &Event::ReviewRequested { head: head.to_owned() })?;
+                    return Ok(Next::Again);
+                }
                 let held = self.workshop.held(id, head);
                 // The settings may have changed since we asked. What may merge without a person is decided every time,
                 // before anything else that can fail.
@@ -903,16 +915,18 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 if let Some(reason) = item.refusal(head, pull.number) {
                     return self.stop_with_refusal(id, item, head, pull.number, reason);
                 }
-                if reviewed && item.told != Some(pull.number) && self.hub.tells() {
-                    // Whoever waits for that program's word must not see a merge before it.
-                    if !self.let_go(id, item)? {
-                        return Ok(Next::Again);
-                    }
-                    let writers = self.writers(id, item)?;
-                    let text = self.reviewed(item, &writers);
+                let needs_telling = reviewed && item.told != Some(pull.number) && self.hub.tells();
+                // Whoever waits for that program's word must not see a merge before it.
+                if needs_telling && !self.let_go(id, item)? {
+                    return Ok(Next::Again);
+                }
+                let writers = self.writers(id, item)?;
+                let text = self.reviewed(item, &writers);
+                if needs_telling {
                     let family = |name: &String| self.family(name).map_or("unknown", String::as_str).to_owned();
+                    let families = writers.iter().map(family).collect();
                     if let Some(Delivery::Refused(reason)) =
-                        self.tell(id, item, pull.number, head, writers.iter().map(family).collect(), text)?
+                        self.tell(id, item, pull.number, head, families, text.clone())?
                     {
                         return self.stop_with_refusal(id, item, head, pull.number, &reason);
                     }
@@ -920,11 +934,8 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 self.once(
                     id,
                     Action::WriteVerdict,
-                    || self.hub.has_verdict(id, head),
-                    || {
-                        let text = self.reviewed(item, &self.writers(id, item)?);
-                        self.hub.write_verdict(id, head, &text, &issue.labels).map(|()| true)
-                    },
+                    || self.hub.has_verdict(id, head, &text),
+                    || self.hub.write_verdict(id, head, &text, &issue.labels).map(|()| true),
                 )?;
                 let held = held.map_err(|failure| Interrupted::Failed(failure, None))?;
                 let blocked = self.hub.blocked(id, head)?;
@@ -999,7 +1010,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         let before = self.barred(&wrote);
         let usable = |writer: &&Agent| {
             !writer.not_for.iter().any(|label| issue.labels.contains(label))
-                && (self.skips_review(issue).is_some()
+                && (self.skips_review(item, issue).is_some()
                     || before.as_ref().is_some_and(|before| {
                         let all = [&before[..], std::slice::from_ref(&writer.family)].concat();
                         self.reviewers(&all).next().is_some()
@@ -1069,7 +1080,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
 
     /// `must` says that nothing excuses this change from a review.
     fn review(&self, id: &ItemId, item: &Item, issue: &Issue, head: &str, must: bool) -> Result<Next, Interrupted> {
-        let skips = self.skips_review(issue).filter(|_| !must);
+        let skips = self.skips_review(item, issue).filter(|_| !must);
         // The check says nothing about a claim that no change is needed. So a label alone doesn't excuse it.
         if let Some(why) = skips.filter(|why| !item.no_change || *why == Unreviewed::Off) {
             self.record(
@@ -1240,12 +1251,13 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         session.result.map_err(|failure| Interrupted::Failed(failure, agent))
     }
 
-    fn skips_review(&self, issue: &Issue) -> Option<Unreviewed> {
+    fn skips_review(&self, item: &Item, issue: &Issue) -> Option<Unreviewed> {
         if self.settings.review_by == ReviewBy::Off {
             return Some(Unreviewed::Off);
         }
         // A review that somebody asked for is not excused.
         let excused = !issue.offered
+            && !item.review_requested
             && issue
                 .labels
                 .iter()

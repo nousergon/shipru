@@ -187,6 +187,8 @@ pub struct Item {
     pub content_refused: bool,
     /// Who reviewed `head`, or why nobody did. It passed, unless an offered one has `findings`.
     pub review: Option<Review>,
+    /// A review was requested after an issue label excused it, including for any repair of it.
+    pub review_requested: bool,
     /// Shipru asked GitHub to merge `head`.
     pub asked: bool,
     /// The pull request for which the operator's own program has the verdict on `head`.
@@ -272,6 +274,7 @@ impl Item {
             no_verdict: vec![],
             content_refused: false,
             review: None,
+            review_requested: false,
             asked: false,
             told: None,
             refusals: before.map_or_else(Vec::new, |item| item.refusals.clone()),
@@ -372,6 +375,20 @@ impl Item {
                 review: Some(Review::Skipped(*why)),
                 ..to(Stage::Landing)
             }),
+            (Stage::Landing, Event::ReviewRequested { head })
+                if same_head(head)
+                    && item.offered.is_none()
+                    && !item.no_change
+                    && item.review == Some(Review::Skipped(Unreviewed::Label))
+                    && item.pending != Some(Action::Merge) =>
+            {
+                Ok(Self {
+                    review: None,
+                    review_requested: true,
+                    asked: false,
+                    ..to(Stage::Reviewing)
+                })
+            }
             (Stage::Landing, Event::AlreadyDone { head }) if same_head(head) && item.no_change => Ok(Self {
                 pending: None,
                 ..to(Stage::AlreadyDone)
@@ -624,6 +641,38 @@ mod tests {
     }
 
     #[test]
+    fn a_review_request_reopens_the_wrong_commit_or_overrides_a_verdict() {
+        let request = |head: &str| Event::ReviewRequested { head: head.into() };
+        for why in [Unreviewed::Off, Unreviewed::Label] {
+            let skipped = after(&with(
+                until_reviewing(),
+                [Event::ReviewSkipped { head: "a".into(), why }],
+            ))
+            .unwrap();
+            assert!(Item::after(Some(&skipped), &request("b")).is_err());
+            let requested = Item::after(Some(&skipped), &request("a"));
+            if why == Unreviewed::Off {
+                assert!(requested.is_err());
+                continue;
+            }
+            let requested = requested.unwrap();
+            assert_eq!(
+                (requested.stage, requested.review, requested.review_requested),
+                (Stage::Reviewing, None, true)
+            );
+        }
+        let approved = after(&with(
+            until_reviewing(),
+            [Event::Approved {
+                head: "a".into(),
+                by: "two".into(),
+            }],
+        ))
+        .unwrap();
+        assert!(Item::after(Some(&approved), &request("a")).is_err());
+    }
+
+    #[test]
     fn a_retry_keeps_the_verdict_of_the_draft_before_it() {
         let retried = with(
             until_reviewing(),
@@ -778,6 +827,7 @@ mod tests {
             3 => head().prop_map(|head| Event::CheckPassed { head }),
             3 => head().prop_map(|head| Event::Approved { head, by: "two".into() }),
             1 => head().prop_map(|head| Event::ReviewSkipped { head, why: Unreviewed::Label }),
+            1 => head().prop_map(|head| Event::ReviewRequested { head }),
             2 => head().prop_map(|head| Event::Merged { head, commit: "m".into(), by: MergedBy::Shipru }),
             1 => fault.prop_map(failed),
             1 => Just(Event::Stopped { why: StopReason::NoAgent }),
@@ -799,6 +849,7 @@ mod tests {
                     Event::Committed { head, .. } | Event::CaughtUp { head } => (written, checked, passed) = (Some(head.clone()), false, false),
                     Event::CheckPassed { .. } => checked = true,
                     Event::Approved { .. } | Event::ReviewSkipped { .. } => passed = true,
+                    Event::ReviewRequested { .. } => passed = false,
                     Event::Failed { fault: Fault::Draft(_), .. } | Event::Relabelled { .. } => written = None,
                     Event::Merged { head, .. } => prop_assert!(checked && passed && written.as_ref() == Some(head)),
                     _ => {}

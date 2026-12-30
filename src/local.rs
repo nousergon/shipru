@@ -88,12 +88,13 @@ impl Hub for &Local {
             number: 1,
             head,
             state: PullState::Open,
+            review_requested: false,
         }))
     }
     fn open_pull(&self, _: &ItemId, _: &str, _: &str) -> Result<(), Trouble> {
         Ok(())
     }
-    fn has_verdict(&self, _: &ItemId, _: &str) -> Result<bool, Trouble> {
+    fn has_verdict(&self, _: &ItemId, _: &str, _: &str) -> Result<bool, Trouble> {
         Ok(false)
     }
     fn write_verdict(&self, _: &ItemId, _: &str, text: &str, _: &[String]) -> Result<(), Trouble> {

@@ -133,6 +133,7 @@ query($owner: String!, $name: String!, $trackerOwner: String!, $tracker: String!
     ref(qualifiedName: $ref) { target { oid } }
     pullRequests(headRefName: $branch, last: 20) { nodes {
       id number state headRefOid closedAt isCrossRepository
+      labels(first: 100) { nodes { name } pageInfo { hasNextPage } }
       mergeCommit { oid } mergedBy { login } autoMergeRequest { enabledAt } mergeQueueEntry { id }
     } }
   }
@@ -205,7 +206,7 @@ pub struct Labels {
     pub held: Option<String>,
     /// These go from an issue to its pull request.
     pub copied: Vec<String>,
-    /// On somebody else's pull request, for a review.
+    /// On a pull request, for a review.
     pub review: Option<String>,
     /// What tells whose models wrote such a pull request, and their family.
     pub written_by: BTreeMap<String, String>,
@@ -320,7 +321,7 @@ impl Github {
         }
         data["repository"]["viewer"] = data["viewer"].take();
         serde_json::from_value(data["repository"].take())
-            .map_err(|error| trouble(Ours::Unreachable, format!("GitHub's answer makes no sense: {error}")))
+            .map_err(|_| trouble(Ours::Unreachable, "GitHub returned malformed repository data".into()))
     }
 
     /// An issue asks for a change in its own repository, and one in Linear in its team's. In Linear and in the shared
@@ -349,6 +350,22 @@ impl Github {
             // Anyone can use our branch's name in their own fork.
             !pull.is_cross_repository && (pull.state == "OPEN" || pull.closed_at.as_deref() >= Some(since))
         })
+    }
+
+    fn review_requested(&self, pull: &PullNode) -> Result<bool, Trouble> {
+        let Some(name) = &self.labels.review else {
+            return Ok(false);
+        };
+        if pull.labels.nodes.iter().any(|label| label.is(name)) {
+            return Ok(true);
+        }
+        if pull.labels.page_info.has_next_page {
+            return Err(trouble(
+                Ours::Unreachable,
+                "GitHub did not return all pull request labels".into(),
+            ));
+        }
+        Ok(false)
     }
 
     fn open(&self, id: &ItemId) -> Result<(Repository, PullNode), Trouble> {
@@ -731,10 +748,12 @@ impl Hub for &Github {
             },
             _ => PullState::Closed,
         };
+        let review_requested = state == PullState::Open && self.review_requested(pull)?;
         Ok(Some(Pull {
             number: pull.number,
             head: pull.head_ref_oid.clone(),
             state,
+            review_requested,
         }))
     }
 
@@ -747,7 +766,7 @@ impl Hub for &Github {
             .map(drop)
     }
 
-    fn has_verdict(&self, id: &ItemId, head: &str) -> Result<bool, Trouble> {
+    fn has_verdict(&self, id: &ItemId, head: &str, text: &str) -> Result<bool, Trouble> {
         let token = self.token(id.repo(), Purpose::Read)?;
         let commit = format!("/repos/{}/commits/{head}", id.repo());
         let (path, list) = match &self.sign_in {
@@ -755,13 +774,18 @@ impl Hub for &Github {
             SignIn::Token(_) => ("status?per_page=100", "statuses"),
         };
         let answer = self.http.get(&token, &format!("{commit}/{path}"))?;
-        let empty = vec![];
-        let passed = |entry: &Value| match &self.sign_in {
+        let entries = answer[list]
+            .as_array()
+            .ok_or_else(|| trouble(Ours::Unreachable, "GitHub did not return the verdict list".into()))?;
+        let current = entries.iter().find(|entry| match &self.sign_in {
             // Another app may use the same name.
-            SignIn::App(app) => entry["name"] == VERDICT && entry["conclusion"] == "success" && app.is(&entry["app"]),
-            SignIn::Token(_) => entry["context"] == VERDICT && entry["state"] == "success",
-        };
-        Ok(answer[list].as_array().unwrap_or(&empty).iter().any(passed))
+            SignIn::App(app) => entry["name"] == VERDICT && app.is(&entry["app"]),
+            SignIn::Token(_) => entry["context"] == VERDICT,
+        });
+        Ok(current.is_some_and(|entry| match &self.sign_in {
+            SignIn::App(_) => entry["conclusion"] == "success" && entry["output"]["summary"] == text,
+            SignIn::Token(_) => entry["state"] == "success" && entry["description"] == status_text(text),
+        }))
     }
 
     fn tells(&self) -> bool {
@@ -836,7 +860,7 @@ impl Hub for &Github {
             ),
             SignIn::Token(_) => (
                 format!("{repo}/statuses/{head}"),
-                json!({ "context": VERDICT, "state": "success", "description": shorten(text, 140) }),
+                json!({ "context": VERDICT, "state": "success", "description": status_text(text) }),
             ),
         };
         self.http.post(&token, &path, &verdict).map(drop)
@@ -854,6 +878,9 @@ impl Hub for &Github {
         if pull.number != wanted.number {
             let detail = format!("pull request {} took the place of {}", pull.number, wanted.number);
             return Err(trouble(Ours::Refused, detail));
+        }
+        if !wanted.review_requested && self.review_requested(&pull)? {
+            return Err(trouble(Ours::Unreachable, "The review label was just added".into()));
         }
         let head = &wanted.head;
         let token = self.token(id.repo(), Purpose::Merge)?;
@@ -1051,6 +1078,10 @@ fn hidden(mark: &str) -> String {
     format!("<!-- shipru {mark} -->")
 }
 
+fn status_text(text: &str) -> String {
+    shorten(text, 140)
+}
+
 fn shorten(text: &str, most: usize) -> String {
     text.chars().take(most).collect()
 }
@@ -1070,14 +1101,14 @@ struct Repository {
     viewer: Option<Login>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Page<T> {
     nodes: Vec<T>,
     page_info: PageInfo,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PageInfo {
     has_next_page: bool,
@@ -1089,7 +1120,7 @@ struct Nodes<T> {
     nodes: Vec<T>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Name {
     name: String,
 }
@@ -1118,6 +1149,7 @@ struct PullNode {
     head_ref_oid: String,
     closed_at: Option<String>,
     is_cross_repository: bool,
+    labels: Page<Name>,
     merge_commit: Option<Commit>,
     merged_by: Option<Login>,
     auto_merge_request: Option<Value>,
@@ -1242,9 +1274,15 @@ fn branch_item(pull: &ItemId, key: &str) -> Option<ItemId> {
     (item.key() == key && &item != pull).then_some(item)
 }
 
+impl Name {
+    fn is(&self, name: &str) -> bool {
+        self.name.eq_ignore_ascii_case(name)
+    }
+}
+
 /// The latest act of putting a label on, if it is still on.
 fn labelled<'a>(name: &str, labels: &Nodes<Name>, happened: &'a Nodes<Happened>) -> Option<&'a Happened> {
-    let on = |label: &Name| label.name.eq_ignore_ascii_case(name);
+    let on = |label: &Name| label.is(name);
     labels.nodes.iter().find(|label| on(label))?;
     let mut events = happened.nodes.iter().rev();
     events.find(|event| event.is("LabeledEvent") && event.label.as_ref().is_some_and(on))
@@ -1334,7 +1372,7 @@ mod tests {
         assert!(!github.issue(&missing).unwrap().open);
         assert!(github.pull(&missing).unwrap().is_none());
         assert!(github.pushed(&missing).unwrap().is_none());
-        assert!(!github.has_verdict(&missing, &variable("GITHUB_SHA")).unwrap());
+        assert!(!github.has_verdict(&missing, &variable("GITHUB_SHA"), "Good").unwrap());
         assert!(
             !github
                 .has_comment(&format!("{repo}#1").parse().unwrap(), "none")
