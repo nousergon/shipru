@@ -133,6 +133,9 @@ kinds = ["easy", "hard"]
 # rules_file = "/etc/shipru/rules.md"
 
 # [limits]
+# After SIGTERM, let running sessions finish for this many minutes. A second SIGTERM ends Shipru at once.
+# With systemd, TimeoutStopSec must be longer than this wait.
+# drain_minutes = 0
 # Issues and reviews worked on at the same time. A place without work costs nothing, so give as many as the machine can
 # carry. What is closest to its end goes first: a review comes before a draft.
 # parallel = 2

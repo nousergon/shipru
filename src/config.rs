@@ -7,7 +7,7 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -20,7 +20,7 @@ use crate::{
     alert::Alerts,
     alone,
     compare::Choice,
-    engine::{Agent, ReviewBy, Settings},
+    engine::{Agent, ReviewBy, Settings, Shutdown},
     git::WORKFLOWS,
     github::{self, App, Github, Labels, Linear, SignIn},
     installed,
@@ -261,6 +261,7 @@ struct LimitSettings {
     uncounted: Vec<String>,
     /// Whether somebody else's pull request has to answer the rules in `rules_file` before it is reviewed.
     rules_answered: bool,
+    drain_minutes: u32,
     write_minutes: u64,
     review_minutes: u64,
     check_minutes: u64,
@@ -280,6 +281,7 @@ impl Default for LimitSettings {
                 .map(String::from)
                 .into(),
             rules_answered: false,
+            drain_minutes: 0,
             write_minutes: 60,
             review_minutes: 30,
             check_minutes: 30,
@@ -584,6 +586,10 @@ impl Config {
         names.iter().map(agent).collect()
     }
 
+    pub fn drain(&self) -> Duration {
+        Duration::from_secs(u64::from(self.limits.drain_minutes) * 60)
+    }
+
     pub fn settings(&self) -> Result<Settings, Error> {
         Ok(Settings {
             priority_labels: self.priority_labels.clone(),
@@ -620,7 +626,7 @@ impl Config {
         &self,
         agents: &[String],
         source: S,
-        stop: Arc<AtomicBool>,
+        stop: Arc<Shutdown>,
         variable: impl Fn(&str) -> Option<String>,
     ) -> Result<Shop<S>, Error> {
         let mut programs = HashMap::new();

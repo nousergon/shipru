@@ -7,7 +7,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::{
-        Condvar, Mutex, MutexGuard, PoisonError,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -341,6 +341,64 @@ impl From<Trouble> for Interrupted {
     }
 }
 
+/// A stop closes admission at once. Running sessions share one deadline, even while the engine is asking GitHub.
+#[derive(Default)]
+pub struct Shutdown {
+    pub requested: Arc<AtomicBool>,
+    drain: Duration,
+    since: OnceLock<Instant>,
+    failed: AtomicBool,
+    ended: Mutex<(usize, usize)>,
+}
+
+impl Shutdown {
+    pub fn new(drain: Duration) -> Self {
+        Self {
+            drain,
+            ..Self::default()
+        }
+    }
+
+    pub fn request(&self) {
+        self.requested.store(true, Ordering::Relaxed);
+    }
+
+    fn fail(&self) {
+        self.failed.store(true, Ordering::Relaxed);
+        self.request();
+    }
+
+    fn since(&self) -> Option<&Instant> {
+        self.requested
+            .load(Ordering::Relaxed)
+            .then(|| self.since.get_or_init(Instant::now))
+    }
+
+    pub fn stopping(&self) -> bool {
+        self.since().is_some()
+    }
+
+    /// Time a running session may still use. A broken ledger never gets a grace period.
+    pub fn remaining(&self) -> Duration {
+        if self.failed.load(Ordering::Relaxed) {
+            return Duration::ZERO;
+        }
+        self.since()
+            .map_or(Duration::MAX, |at| self.drain.saturating_sub(at.elapsed()))
+    }
+
+    pub(crate) fn ended(&self, interrupted: bool) {
+        if self.stopping() {
+            let mut ended = lock(&self.ended);
+            if interrupted {
+                ended.1 += 1;
+            } else {
+                ended.0 += 1;
+            }
+        }
+    }
+}
+
 pub struct Engine<H, W> {
     ledger: Mutex<Ledger>,
     hub: H,
@@ -387,7 +445,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
     }
 
     /// Works until `stop` is set. A ledger that can't be trusted ends it at once.
-    pub fn run(&self, stop: &AtomicBool) -> Result<(), ledger::Error> {
+    pub fn run(&self, stop: &Shutdown) -> Result<(), ledger::Error> {
         let newer = self.ledger().newer().clone();
         if !newer.is_empty() {
             let newer: Vec<_> = newer.iter().map(ToString::to_string).collect();
@@ -398,13 +456,16 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             let workers: Vec<_> = (0..self.settings.reviews + self.settings.parallel.max(1))
                 .map(|place| {
                     let queue = &queue;
-                    log::spawn(scope, move || self.work(queue, place < self.settings.reviews, stop))
+                    log::spawn(scope, move || {
+                        self.work(queue, place < self.settings.reviews, stop)
+                            .inspect_err(|_| stop.fail())
+                    })
                 })
                 .collect();
             let mut result = Ok(());
             let mut looked: Option<Instant> = None;
             let mut looked_back: Option<Instant> = None;
-            while !stop.load(Ordering::Relaxed) {
+            while !stop.stopping() {
                 if looked.is_none_or(|at| at.elapsed() >= REST) {
                     looked = Some(Instant::now());
                     result = self.admit();
@@ -416,8 +477,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                         .and_then(|()| self.keeps_up(SystemTime::now()));
                 }
                 // A worker only ends early if the ledger failed or it panicked. Then nothing may go on.
-                if result.is_err() || workers.iter().any(std::thread::ScopedJoinHandle::is_finished) {
-                    stop.store(true, Ordering::Relaxed);
+                if result.is_err()
+                    || (workers.iter().any(std::thread::ScopedJoinHandle::is_finished) && !stop.stopping())
+                {
+                    stop.fail();
                 }
                 queue.wait(stop, Duration::from_secs(1));
             }
@@ -428,18 +491,23 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                     Err(panic) => std::panic::resume_unwind(panic),
                 }
             }
+            let (finished, cut_off) = *lock(&stop.ended);
+            info!(finished, cut_off, "stopped");
             result
         })
     }
 
-    fn work(&self, queue: &Queue, only_offers: bool, stop: &AtomicBool) -> Result<(), ledger::Error> {
-        while !stop.load(Ordering::Relaxed) {
+    fn work(&self, queue: &Queue, only_offers: bool, stop: &Shutdown) -> Result<(), ledger::Error> {
+        while !stop.stopping() {
             let mut unfinished = self.ledger().unfinished()?;
             unfinished.retain(|item| item.offered || !only_offers);
             let Some(id) = queue.take(self.in_order(unfinished), Instant::now()) else {
                 queue.wait(stop, Duration::from_secs(1));
                 continue;
             };
+            if stop.stopping() {
+                break;
+            }
             let next = self.step(&id);
             queue.give_back(&id, matches!(next, Ok(Next::Later)), Instant::now());
             next?;
@@ -1797,8 +1865,8 @@ impl Queue {
         self.wake();
     }
 
-    fn wait(&self, stop: &AtomicBool, most: Duration) {
-        if !stop.load(Ordering::Relaxed) {
+    fn wait(&self, stop: &Shutdown, most: Duration) {
+        if !stop.stopping() {
             drop(self.changed.wait_timeout(lock(&self.state), most));
         }
     }

@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use shipru::{
     config::{Config, Error},
@@ -32,6 +32,14 @@ fn shop_of(config: &Config, has: impl Fn(&str) -> bool) -> Result<Shop<()>, Erro
 
 fn refusal(text: &str) -> String {
     shop(text).err().expect("it was accepted").to_string()
+}
+
+#[test]
+fn shutdown_waits_by_default_or_ignores_the_configured_minutes() {
+    assert_eq!(Config::read(WHOLE).unwrap().drain(), Duration::ZERO);
+    let text = format!("{WHOLE}\n[limits]\ndrain_minutes = 2");
+    assert_eq!(Config::read(&text).unwrap().drain(), Duration::from_secs(120));
+    assert!(Config::read(&text.replace("minutes = 2", "minutes = -1")).is_err());
 }
 
 #[test]
