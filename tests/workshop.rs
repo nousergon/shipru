@@ -195,6 +195,17 @@ fn a_setting_replaces_the_writers_job() {
 }
 
 #[test]
+fn a_command_of_the_model_sees_the_agents_key() {
+    let mut setup = Setup::new(
+        r#"[ -n "$KEY" ] && . "$CLAUDE_ENV_FILE" && [ -z "$KEY" ] && [ "$TOOLS" = here ] && . ~/.forget && echo three >> kept.txt"#,
+        "Done",
+    );
+    setup.agent().env.push(("KEY".into(), "made-up-key-123456".into()));
+    setup.shop.projects.get_mut("o/r").unwrap().env = vec![("TOOLS".into(), "here".into())];
+    setup.written();
+}
+
+#[test]
 fn a_reviewer_gets_the_writers_job() {
     let mut setup = Setup::new("echo three >> kept.txt", r#"{\"verdict\":\"pass\"}"#);
     let head = setup.written().head;
