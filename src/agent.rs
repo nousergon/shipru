@@ -432,6 +432,19 @@ mod tests {
     #[test]
     fn a_used_up_credit_is_taken_for_an_agent_that_broke() {
         for (said, empty) in [
+            (
+                "Internal error: 400: Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.",
+                true,
+            ),
+            (
+                r#"Internal error: router API error (429): {"message":"You exceeded your current quota, please check your plan and billing details.","type":"insufficient_quota","param":null,"code":"insufficient_quota"}"#,
+                true,
+            ),
+            ("Internal error: 402: Insufficient Balance", true),
+            (
+                "Internal error: 402: The agent could not complete the request. No error details were provided.",
+                true,
+            ),
             ("429 credit_balance_exhausted", true),
             ("spend_limit_exceeded", true),
             ("spendLimitExceeded", true),
