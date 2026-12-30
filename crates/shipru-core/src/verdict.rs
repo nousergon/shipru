@@ -9,6 +9,14 @@ pub struct Finding {
     pub problem: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Note {
+    #[serde(flatten)]
+    pub finding: Finding,
+    pub rule: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     Pass,
@@ -18,18 +26,21 @@ pub enum Verdict {
 impl Verdict {
     /// The form a reviewer is told to answer in.
     pub const FORM: &str = r#"End your answer with exactly one line of JSON, not in a code block, and nothing after it. If the change is good:
-{"verdict":"pass"}
+{"verdict":"pass","notes":[]}
 If it has a defect, name every one with its file and the line in the new code:
-{"verdict":"fail","findings":[{"file":"src/a.py","line":12,"problem":"What goes wrong, and when"}]}"#;
+{"verdict":"fail","findings":[{"file":"src/a.py","line":12,"problem":"What goes wrong, and when"}],"notes":[]}
+In either case, put anything worth fixing later that doesn't turn the change down in notes, each like a finding with the rule id in "rule" when one applies."#;
 
     /// Only the last nonempty line counts. Earlier words may quote a verdict.
-    pub fn read(answer: &str) -> serde_json::Result<Self> {
+    pub fn read(answer: &str) -> serde_json::Result<(Self, Vec<Note>)> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Line {
             verdict: String,
             #[serde(default)]
             findings: Vec<Finding>,
+            #[serde(default)]
+            notes: Vec<Note>,
         }
 
         // Serde also accepts positional arrays for structs.
@@ -39,8 +50,8 @@ If it has a defect, name every one with its file and the line in the new code:
         }
         let line: Line = serde_json::from_str(line)?;
         match (line.verdict.as_str(), line.findings) {
-            ("pass", findings) if findings.is_empty() => Ok(Self::Pass),
-            ("fail", findings) if !findings.is_empty() => Ok(Self::Fail { findings }),
+            ("pass", findings) if findings.is_empty() => Ok((Self::Pass, line.notes)),
+            ("fail", findings) if !findings.is_empty() => Ok((Self::Fail { findings }, line.notes)),
             _ => Err(serde_json::Error::custom("neither a pass nor a fail with findings")),
         }
     }
@@ -64,8 +75,27 @@ mod tests {
         let fail = Verdict::Fail {
             findings: vec![finding],
         };
-        assert_eq!(Verdict::read(&format!("{words} {PASS}\n{FAIL}\n\n")).unwrap(), fail);
-        assert_eq!(Verdict::read(&format!("Fine.\n{PASS}")).unwrap(), Verdict::Pass);
+        assert_eq!(
+            Verdict::read(&format!("{words} {PASS}\n{FAIL}\n\n")).unwrap(),
+            (fail, vec![])
+        );
+        assert_eq!(
+            Verdict::read(&format!("Fine.\n{PASS}")).unwrap(),
+            (Verdict::Pass, vec![])
+        );
+    }
+
+    #[test]
+    fn a_note_on_a_refusal_counted_as_a_defect() {
+        let answer = r#"{"verdict":"fail","findings":[{"file":"a","line":1,"problem":"broken"}],"notes":[{"file":"b","line":2,"problem":"unclear","rule":"4c"}]}"#;
+        let (verdict, notes) = Verdict::read(answer).unwrap();
+        let Verdict::Fail { findings } = verdict else {
+            panic!("it passed")
+        };
+        assert_eq!(findings.len(), 1);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].finding.file, "b");
+        assert_eq!(notes[0].rule.as_deref(), Some("4c"));
     }
 
     #[test]
@@ -89,6 +119,7 @@ mod tests {
         for vague in [
             "",
             r#"["pass"]"#,
+            r#"{"verdict":"pass","notes":[{"file":"a","line":1,"problem":"p","extra":true}]}"#,
             r#"{"verdict":"pass","extra":true}"#,
             r#"{"verdict":"fail","findings":[]}"#,
             &FAIL.replace("fail", "pass"),

@@ -21,7 +21,7 @@ use std::{
 };
 
 use sha2::{Digest, Sha256};
-use shipru_core::{Draft, Fault, ItemId, Ours, Role, Seconds, Verdict, Work, spec};
+use shipru_core::{Draft, Fault, Finding, ItemId, Ours, Role, Seconds, Verdict, Work, spec};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -417,17 +417,16 @@ impl<S: Source> Workshop for Shop<S> {
         secrets.extend(self.secrets(id, reviewer, &room));
         let safe = |text: &String| !secrets.iter().any(|secret| text.contains(secret));
         let result = answer.and_then(|(text, mut answers)| {
-            let verdict = Verdict::read(&answers.pop().unwrap_or(text)).map_err(|_| Failure {
+            let (verdict, notes) = Verdict::read(&answers.pop().unwrap_or(text)).map_err(|_| Failure {
                 fault: Fault::Ours(Ours::NoVerdict),
                 detail: "The review gave no verdict in the form asked for.".into(),
             })?;
-            let Verdict::Fail { findings } = verdict else {
-                return Ok(Verdict::Pass);
-            };
-            // GitHub sees the decoded strings. JSON escaping can hide a secret in the answer.
-            if findings
+            // JSON escaping can hide a secret in the answer. Check the decoded strings.
+            let clean = |finding: &Finding| safe(&finding.file) && safe(&finding.problem);
+            if notes
                 .iter()
-                .any(|finding| !safe(&finding.file) || !safe(&finding.problem))
+                .any(|note| !clean(&note.finding) || !note.rule.as_ref().is_none_or(safe))
+                || matches!(&verdict, Verdict::Fail { findings } if !findings.iter().all(clean))
             {
                 return Err(Failure {
                     fault: Fault::Ours(Ours::NoVerdict),
@@ -435,11 +434,26 @@ impl<S: Source> Workshop for Shop<S> {
                 });
             }
             // A defect in a file or line that doesn't exist is no help to anyone.
-            let mut real = Vec::new();
-            for finding in findings {
+            let exists = |finding: &Finding| -> Result<bool, Trouble> {
                 let lines = repo.lines(head, &finding.file)?;
                 let there = lines.is_some_and(|lines| (1..=lines.max(1)).contains(&(finding.line as usize)));
-                if there && !finding.problem.trim().is_empty() {
+                Ok(there && !finding.problem.trim().is_empty())
+            };
+            if let Some(work) = &mut work {
+                let mut kept = Vec::new();
+                for note in notes {
+                    if exists(&note.finding)? {
+                        kept.push(note);
+                    }
+                }
+                work.notes = kept;
+            }
+            let Verdict::Fail { findings } = verdict else {
+                return Ok(Verdict::Pass);
+            };
+            let mut real = Vec::new();
+            for finding in findings {
+                if exists(&finding)? {
                     real.push(finding);
                 }
             }
@@ -991,6 +1005,7 @@ impl<S: Source> Shop<S> {
             tokens: tokens.or_else(|| program.is_pi.then(|| pi::tokens(&room.home)).flatten()),
             cost: cost.filter(|_| program.knows_cost),
             findings: None,
+            notes: Vec::new(),
         };
         (Some(work), result.map(|()| (text, answers)))
     }
@@ -1330,7 +1345,7 @@ fn reviewing(issue: &Issue, diff: &str, rules: Option<&str>, since: Option<&str>
     let rules = rules.map_or_else(String::new, |rules| {
         format!(
             "# The rules for every change\n\nThey say when a change is turned down. Where they differ from what stands above, \
-             they count. Judge every numbered line by the change itself, and see that what the author says to it is \
+             they count. See that what the author says to it is \
              true. That its author wrote nothing about a line is no defect.\n\n{rules}\n\n"
         )
     });

@@ -869,10 +869,29 @@ fn a_secret_that_json_writes_in_another_way_gets_out_with_a_review() {
     let key = "only \"for\" this test";
     setup.agent().env.push(("KEY".into(), key.into()));
     let finding = serde_json::json!({"file": "kept.txt", "line": 1, "problem": key});
-    let answer = serde_json::json!({"verdict": "fail", "findings": [finding]}).to_string();
-    let answer = serde_json::to_string(&answer).unwrap();
-    setup.act(&format!("SAY='{}'", answer.trim_matches('"')));
-    assert_eq!(fault(setup.review(&head)).0, Fault::Ours(Ours::NoVerdict));
+    for answer in [
+        serde_json::json!({"verdict": "fail", "findings": [finding]}),
+        serde_json::json!({"verdict": "pass", "notes": [finding]}),
+    ] {
+        let answer = serde_json::to_string(&answer.to_string()).unwrap();
+        setup.act(&format!("SAY='{}'", answer.trim_matches('"')));
+        assert_eq!(fault(setup.review(&head)).0, Fault::Ours(Ours::NoVerdict));
+    }
+}
+
+#[test]
+fn a_pass_loses_a_note_or_keeps_one_about_a_missing_file() {
+    let say = r#"{\"verdict\":\"pass\",\"notes\":[
+        {\"file\":\"kept.txt\",\"line\":3,\"problem\":\"unclear\",\"rule\":\"4c\"},
+        {\"file\":\"gone.txt\",\"line\":1,\"problem\":\"missing\"}]}"#
+        .replace('\n', "");
+    let setup = Setup::new("echo three >> kept.txt", &say);
+    let session = setup.review(&setup.written().head);
+    assert_eq!(session.result.unwrap(), Verdict::Pass);
+    let notes = session.work.unwrap().notes;
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].finding.file, "kept.txt");
+    assert_eq!(notes[0].rule.as_deref(), Some("4c"));
 }
 
 #[test]

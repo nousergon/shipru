@@ -421,6 +421,7 @@ fn work(name: &str, role: Role) -> Work {
         tokens: None,
         cost: Some(2),
         findings: None,
+        notes: Vec::new(),
     }
 }
 

@@ -53,7 +53,7 @@ enum Outcome {
     /// It can't tell a good change from a bad one, so no model gets it.
     Unusable { why: Unusable },
     Tried {
-        work: Work,
+        work: Box<Work>,
         /// `None` if the session ended through no fault of the model's.
         solved: Option<bool>,
         /// Why not, if it wasn't.
@@ -275,6 +275,7 @@ pub fn run<O: Source>(
             }
             if let Some(work) = work {
                 info!(issue = task.issue, agent = name, solved, "tried");
+                let work = Box::new(work);
                 book.add(task, &issue, Outcome::Tried { work, solved, fault })
                     .map_err(unwritten)?;
             }
@@ -585,7 +586,7 @@ mod tests {
             commit: "c".into(),
             labels: vec![kind.into()],
             outcome: Outcome::Tried {
-                work: Work {
+                work: Box::new(Work {
                     role: Role::Writer,
                     agent: shipru_core::Agent {
                         name: agent.into(),
@@ -598,7 +599,8 @@ mod tests {
                     tokens: None,
                     cost,
                     findings: None,
-                },
+                    notes: Vec::new(),
+                }),
                 solved: Some(n < solved),
                 fault: None,
             },
