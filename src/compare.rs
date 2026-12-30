@@ -99,6 +99,7 @@ impl Source for Past {
         Ok(Remote {
             url: format!("file://{}", self.place(repo).display()),
             token: None,
+            default_ref: None,
         })
     }
 }

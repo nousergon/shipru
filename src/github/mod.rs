@@ -1075,6 +1075,7 @@ fn address(repo: &str) -> Remote {
     Remote {
         url: format!("https://github.com/{repo}.git"),
         token: None,
+        default_ref: None,
     }
 }
 

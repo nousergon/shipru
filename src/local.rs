@@ -23,6 +23,7 @@ pub struct Local {
     pub folder: PathBuf,
     pub issue: Issue,
     offered: Option<(ItemId, Offer)>,
+    default_ref: Option<String>,
     head: Mutex<Option<String>>,
 }
 
@@ -42,6 +43,7 @@ impl Local {
             folder,
             issue,
             offered: None,
+            default_ref: None,
             head: Mutex::default(),
         }
     }
@@ -69,16 +71,70 @@ impl Local {
         parse(&format!("{object}^{{commit}}"))
     }
 
-    /// Resolve the revision before throwing away the previous try.
+    /// A checkout's HEAD can point anywhere. Use origin's recorded default branch, preferring its local tip.
+    fn default_branch(&self) -> Result<(String, String), &'static str> {
+        let git = || {
+            let mut command = Self::git();
+            command.current_dir(&self.code);
+            command
+        };
+        let unknown = "could not determine the default branch";
+        let exists = |name: &str| {
+            let checked = git().args(["show-ref", "--verify", "--quiet", name]).output();
+            match checked.map_err(|_| unknown)?.status.code() {
+                Some(0) => Ok(true),
+                Some(1) => Ok(false),
+                _ => Err(unknown),
+            }
+        };
+        let origin = git()
+            .args(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])
+            .output()
+            .map_err(|_| unknown)?;
+        match origin.status.code() {
+            Some(0) => {
+                let tracked = std::str::from_utf8(&origin.stdout).map_err(|_| unknown)?;
+                let tracked = tracked.strip_suffix('\n').ok_or(unknown)?;
+                let name = tracked.strip_prefix("refs/remotes/origin/").ok_or(unknown)?;
+                if !exists(tracked)? {
+                    return Err(unknown);
+                }
+                let local = format!("refs/heads/{name}");
+                let reference = if exists(&local)? { local } else { tracked.to_owned() };
+                Ok((name.to_owned(), reference))
+            }
+            Some(1) => {
+                // A standalone repository has no recorded default. Accept a single conventional branch.
+                let mut found = None;
+                for name in ["main", "master"] {
+                    let reference = format!("refs/heads/{name}");
+                    if exists(&reference)? {
+                        if found.is_some() {
+                            return Err(unknown);
+                        }
+                        found = Some((name.into(), reference));
+                    }
+                }
+                found.ok_or(unknown)
+            }
+            _ => Err(unknown),
+        }
+    }
+
+    /// Resolve the revision and find its base before throwing away the previous try.
     pub fn prepare(&mut self, id: &ItemId, review: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
-        let head = review.map(|revision| self.resolve(revision)).transpose()?;
+        let review = review
+            .map(|revision| Ok::<_, String>((self.resolve(revision)?, self.default_branch()?)))
+            .transpose()?;
         if self.folder.exists() {
             fs::remove_dir_all(&self.folder)?;
         }
         fs::create_dir_all(&self.folder)?;
-        let Some(head) = head else { return Ok(()) };
+        let Some((head, (base, default_ref))) = review else {
+            return Ok(());
+        };
 
-        // The usual fetch only brings HEAD and Shipru's branches.
+        // The usual fetch only brings the default and Shipru's branches.
         let repo = Repo::open(&self.folder, id.repo()).map_err(|trouble| trouble.detail)?;
         let fetched = Self::git()
             .current_dir(repo.folder())
@@ -95,7 +151,7 @@ impl Local {
             origin: None,
             issue: self.issue.clone(),
             head,
-            base: "HEAD".into(),
+            base,
             base_change: None,
             off_default: false,
             follow: false,
@@ -104,6 +160,7 @@ impl Local {
             files: vec![],
         };
         self.offered = Some((id.clone(), offer));
+        self.default_ref = Some(default_ref);
         Ok(())
     }
 
@@ -117,6 +174,7 @@ impl Source for &Local {
         Ok(Remote {
             url: format!("file://{}", self.code.display()),
             token: None,
+            default_ref: self.default_ref.clone(),
         })
     }
 }

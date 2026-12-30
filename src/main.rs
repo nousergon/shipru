@@ -77,7 +77,7 @@ enum Command {
         /// A git repository. The finished change becomes a branch there
         #[arg(long, default_value = ".")]
         code: PathBuf,
-        /// Review this revision against the repository's HEAD instead of writing a change
+        /// Review this revision against the default branch instead of writing a change
         #[arg(long, value_name = "BRANCH")]
         review: Option<String>,
     },
