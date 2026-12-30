@@ -672,6 +672,7 @@ mod tests {
             tokens: None,
             cost,
             findings: None,
+            notes: Vec::new(),
         })
     }
 
