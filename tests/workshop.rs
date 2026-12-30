@@ -195,6 +195,25 @@ fn a_setting_replaces_the_writers_job() {
 }
 
 #[test]
+fn a_command_of_the_model_sees_the_agents_key() {
+    let mut setup = Setup::new(
+        r#"( . "$CLAUDE_ENV_FILE" && [ -z "${KEY+x}" ] ) && [ -n "$KEY" ] && . ~/.forget && echo three >> kept.txt"#,
+        "Done",
+    );
+    setup.agent().env.push(("KEY".into(), "made-up-key-123456".into()));
+    setup.written();
+}
+
+#[test]
+fn a_variable_name_puts_a_command_in_the_agents_home() {
+    let mut setup = Setup::new("echo three >> kept.txt", "Done");
+    setup.agent().env.push(("KEY; echo bad".into(), "value".into()));
+    let (what, detail) = fault(setup.write());
+    assert_eq!(what, Fault::Ours(Ours::AgentStopped));
+    assert!(!detail.contains("echo bad"));
+}
+
+#[test]
 fn a_reviewer_gets_the_writers_job() {
     let mut setup = Setup::new("echo three >> kept.txt", r#"{\"verdict\":\"pass\"}"#);
     let head = setup.written().head;
