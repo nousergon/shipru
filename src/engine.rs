@@ -1070,19 +1070,27 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
     /// `must` says that nothing excuses this change from a review.
     fn review(&self, id: &ItemId, item: &Item, issue: &Issue, head: &str, must: bool) -> Result<Next, Interrupted> {
         let skips = self.skips_review(issue).filter(|_| !must);
-        // The check says nothing about a claim that no change is needed. So a label alone doesn't excuse it.
-        if let Some(why) = skips.filter(|why| !item.no_change || *why == Unreviewed::Off) {
-            self.record(
-                id,
-                &Event::ReviewSkipped {
-                    head: head.to_owned(),
-                    why,
-                },
-            )?;
-            return Ok(Next::Again);
-        }
-        let unready = self.workshop.unready(id, issue, head);
-        if let Some(lacks) = unready.map_err(|failure| Interrupted::Failed(failure, None))? {
+        let unready = match skips {
+            Some(Unreviewed::Label) if issue.offered => {
+                Some("A change with this label needs no review. To ask for one, give it another complexity.".into())
+            }
+            // The check says nothing about a claim that no change is needed. So a label alone doesn't excuse it.
+            Some(why) if !item.no_change || why == Unreviewed::Off => {
+                self.record(
+                    id,
+                    &Event::ReviewSkipped {
+                        head: head.to_owned(),
+                        why,
+                    },
+                )?;
+                return Ok(Next::Again);
+            }
+            _ => self
+                .workshop
+                .unready(id, issue, head)
+                .map_err(|failure| Interrupted::Failed(failure, None))?,
+        };
+        if let Some(lacks) = unready {
             let why = StopReason::Unready;
             let mark = format!("unready-{}-{head}", item.label);
             return self.say_stop(id, item, why, &mark, &explain(why, &format!(" {lacks}")));
@@ -1246,12 +1254,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         if self.settings.review_by == ReviewBy::Off {
             return Some(Unreviewed::Off);
         }
-        // A review that somebody asked for is not excused.
-        let excused = !issue.offered
-            && issue
-                .labels
-                .iter()
-                .any(|label| self.settings.unreviewed_labels.contains(label));
+        let excused = issue
+            .labels
+            .iter()
+            .any(|label| self.settings.unreviewed_labels.contains(label));
         excused.then_some(Unreviewed::Label)
     }
 
