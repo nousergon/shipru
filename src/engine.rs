@@ -991,10 +991,11 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             self.workshop.start_again(id)?;
             return self.stop(id, item, StopReason::TurnedDown);
         }
-        if item.refused_drafts >= 2 {
+        let out_of_attempts = item.failed_drafts >= self.settings.attempts;
+        if item.refused_drafts >= 2 || (out_of_attempts && item.content_refused.is_some()) {
             return self.stop(id, item, StopReason::ContentRefused);
         }
-        if item.failed_drafts >= self.settings.attempts {
+        if out_of_attempts {
             return self.stop(id, item, StopReason::OutOfAttempts);
         }
         // A draft that nobody may review can't land, so it isn't written. It builds on what others wrote before it.

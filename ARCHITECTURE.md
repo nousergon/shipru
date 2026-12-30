@@ -37,7 +37,7 @@ One row per module. A new module adds its row.
 
 ## How an item moves
 
-`ready` → `drafting` → `checking` → `reviewing` → `landing` → `landed`. A failed draft goes back to `ready`. A second refused draft stops the item with `content_refused`. So does a refused review when no reviewer remains for that version. If the code already does what the issue asks and a reviewer agrees, it is `already_done`, and nothing is merged. An item that needs a person is `stopped`, and one whose issue was closed or unlabelled is `withdrawn`. Labelling it again always makes it `ready`, and so does opening a closed one again. Somebody else's pull request with the review label starts at `reviewing`, gets its answer as a comment or through `verdict_command`, and ends as `reviewed`. Two weeks after a change landed, Shipru counts how many of its lines are still there.
+`ready` → `drafting` → `checking` → `reviewing` → `landing` → `landed`. A failed draft goes back to `ready`. A refused draft stops the item with `content_refused` if it is the second refusal or the final allowed draft. So does a refused review when no reviewer remains for that version. If the code already does what the issue asks and a reviewer agrees, it is `already_done`, and nothing is merged. An item that needs a person is `stopped`, and one whose issue was closed or unlabelled is `withdrawn`. Labelling it again always makes it `ready`, and so does opening a closed one again. Somebody else's pull request with the review label starts at `reviewing`, gets its answer as a comment or through `verdict_command`, and ends as `reviewed`. Two weeks after a change landed, Shipru counts how many of its lines are still there.
 
 Five rules hold in every version:
 

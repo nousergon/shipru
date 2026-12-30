@@ -1651,6 +1651,30 @@ fn a_third_draft_is_started_after_two_refusals_or_the_author_is_not_told_why() {
 }
 
 #[test]
+fn the_only_allowed_draft_is_refused_but_the_issue_is_blamed() {
+    let mut setup = Setup::new();
+    setup.settings.attempts = 1;
+    let mut failure = ours(Ours::ContentRefused);
+    failure.detail = "the request is too long".into();
+    setup.world.state().writes = vec![failure];
+    setup.drive();
+    let state = setup.world.state();
+    assert_eq!(state.asked.len(), 1);
+    assert_eq!(state.comments.len(), 1);
+    let comment = &state.comments[0];
+    assert!(comment.contains("router or provider refused the text"));
+    assert!(comment.contains("> the request is too long"));
+    assert!(comment.contains("correct the rule") && comment.contains("label"));
+    let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+    assert!(matches!(
+        reader.entries().unwrap().last().unwrap().event,
+        Event::Stopped {
+            why: StopReason::ContentRefused
+        }
+    ));
+}
+
+#[test]
 fn a_build_that_fills_the_disk_is_paid_for_again_and_again() {
     let setup = Setup::new();
     setup.world.state().writes = vec![ours(Ours::Disk); 9];
