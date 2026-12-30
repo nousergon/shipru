@@ -2,12 +2,12 @@
 //! What an agent did not say stays unknown, and is counted as unknown.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::{self, Write},
 };
 
 use serde::Serialize;
-use shipru_core::{Event, Fault, MergedBy, Ours, Role, Stage, StopReason, Tokens, Work};
+use shipru_core::{Draft, Event, Fault, MergedBy, Ours, Role, Stage, StopReason, Tokens, Work};
 
 use crate::ledger::Entry;
 
@@ -57,6 +57,11 @@ pub struct Round {
     /// What failed and in which stage, in order.
     pub failures: Vec<Failed>,
     pub sessions: Vec<Work>,
+    /// Every review that ended with a verdict, in order.
+    pub reviews: Vec<Reviewed>,
+    /// The reviewer awaiting a verdict.
+    #[serde(skip)]
+    judge: Option<String>,
     /// Every version of its drafts, the one that counts last.
     #[serde(skip)]
     versions: Vec<Version>,
@@ -66,6 +71,21 @@ pub struct Round {
     /// Somebody sent it back to work: an earlier round had stopped, or an agent had begun in it.
     #[serde(skip)]
     again: bool,
+}
+
+/// One verdict on a draft.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Reviewed {
+    /// Milliseconds since 1970, UTC.
+    pub at: u64,
+    /// The writer's model, or the families named by an offered pull request.
+    pub writer: String,
+    pub reviewer: String,
+    /// Lines added, unknown for an offered pull request.
+    pub added: Option<u32>,
+    /// The first verdict on this item across all rounds.
+    pub first: bool,
+    pub refused: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -219,6 +239,12 @@ impl Metrics {
                 round.note(entry, next.map_or(now, |next| next.at));
             }
         }
+        let mut seen = BTreeSet::new();
+        for round in &mut rounds {
+            if let Some(review) = round.reviews.first_mut() {
+                review.first = seen.insert(&round.item);
+            }
+        }
         rounds.retain(|round| round.taken >= since);
         Self {
             format: FORMAT,
@@ -249,6 +275,7 @@ fn land_the_round_of(head: &str, rounds: &mut Vec<Round>) {
         landed.drafts += round.drafts;
         landed.redone |= round.redone;
         landed.sessions.extend(round.sessions);
+        landed.reviews.extend(round.reviews);
         for failed in round.failures {
             landed.faults.add(failed.fault);
             landed.failures.push(failed);
@@ -283,6 +310,8 @@ impl Round {
             faults: Faults::default(),
             failures: vec![],
             sessions: vec![],
+            reviews: vec![],
+            judge: None,
             versions: vec![],
             reviewing_since: None,
             again: false,
@@ -292,6 +321,25 @@ impl Round {
     fn counts(&mut self, version: Version) {
         (self.files, self.added, self.removed) = (version.files, version.added, version.removed);
         self.versions.push(version);
+    }
+
+    fn verdict(&mut self, entry: &Entry, refused: bool) {
+        let Some(reviewer) = self.judge.take() else {
+            return;
+        };
+        let draft = self.versions.last();
+        let families = || entry.after.offered.as_ref().map(|families| families.join(", "));
+        self.reviews.push(Reviewed {
+            at: entry.at,
+            writer: draft
+                .map(|draft| draft.model.clone())
+                .or_else(families)
+                .unwrap_or_default(),
+            reviewer,
+            added: draft.map(|draft| draft.added),
+            first: false,
+            refused,
+        });
     }
 
     fn note(&mut self, entry: &Entry, until: u64) {
@@ -347,8 +395,18 @@ impl Round {
                     added: *added,
                 });
             }
-            Event::Worked(work) => self.sessions.push(work.clone()),
+            Event::Worked(work) => {
+                self.judge = (work.role == Role::Reviewer).then(|| work.agent.model.clone());
+                self.sessions.push(work.clone());
+            }
+            Event::Offered { .. } => self.judge = None,
+            Event::Approved { .. } => self.verdict(entry, false),
             Event::Failed { fault, agent, .. } => {
+                if *fault == Fault::Draft(Draft::ReviewFindings) {
+                    self.verdict(entry, true);
+                } else {
+                    self.judge = None;
+                }
                 self.faults.add(*fault);
                 self.failures.push(Failed {
                     at: entry.at,
@@ -654,7 +712,7 @@ fn models(rounds: &[Round]) -> Vec<Model> {
 
 #[cfg(test)]
 mod tests {
-    use shipru_core::{Agent, Cancelled, Draft, Item, ItemId, Seconds};
+    use shipru_core::{Agent, Cancelled, Item, ItemId, Seconds};
 
     use super::*;
 
@@ -885,6 +943,74 @@ mod tests {
         let events = [admitted, asked, committed("b"), passed, approved, merged("b")];
         let total = Metrics::of(&entries("o/r#1", &events), 0, 9000).total;
         assert_eq!((total.landed, total.unaided, total.redone), (1, 0, 1));
+    }
+
+    #[test]
+    fn a_refusal_counts_for_another_pair_or_for_a_review_without_a_verdict() {
+        let admitted = Event::Admitted {
+            label: "1".into(),
+            labels: vec![],
+        };
+        let started = Event::Started {
+            writer: "a".into(),
+            wishes: 0,
+            anew: false,
+        };
+        let failed = |fault| Event::Failed {
+            fault,
+            detail: String::new(),
+            agent: None,
+        };
+        let events = [
+            admitted,
+            started.clone(),
+            work(Role::Writer, "one", None),
+            committed("a"),
+            Event::CheckPassed { head: "a".into() },
+            work(Role::Reviewer, "silent", None),
+            failed(Fault::Ours(Ours::NoVerdict)),
+            work(Role::Reviewer, "strict", None),
+            failed(Fault::Draft(Draft::ReviewFindings)),
+            started,
+            work(Role::Writer, "two", None),
+            committed("b"),
+            Event::CheckPassed { head: "b".into() },
+            work(Role::Reviewer, "strict", None),
+            Event::Approved {
+                head: "b".into(),
+                by: "x".into(),
+            },
+        ];
+        let metrics = Metrics::of(&entries("o/r#1", &events), 0, 99_000);
+        let pairs: Vec<_> = metrics.rounds[0]
+            .reviews
+            .iter()
+            .map(|one| (one.writer.as_str(), one.reviewer.as_str(), one.first, one.refused))
+            .collect();
+        assert_eq!(pairs, [("one", "strict", true, true), ("two", "strict", false, false)]);
+    }
+
+    #[test]
+    fn an_offered_pull_request_loses_its_writers_or_counts_as_zero_lines() {
+        let offer = Event::Offered {
+            label: "1".into(),
+            labels: vec![],
+            head: "a".into(),
+            families: vec!["one".into(), "two".into()],
+            base: None,
+            base_change: None,
+            off_default: false,
+            closes: vec![],
+            files: vec![],
+        };
+        let approved = Event::Approved {
+            head: "a".into(),
+            by: "a".into(),
+        };
+        let events = [offer, work(Role::Reviewer, "strict", None), approved];
+        let metrics = Metrics::of(&entries("o/r#1", &events), 0, 9000);
+        let review = &metrics.rounds[0].reviews[0];
+        assert_eq!((review.writer.as_str(), review.added), ("one, two", None));
     }
 
     #[test]
