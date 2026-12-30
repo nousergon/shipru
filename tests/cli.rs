@@ -18,8 +18,10 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(output.unwrap().stdout).unwrap()
 }
 
+const PASS: &str = r#"{\"verdict\":\"pass\"}"#;
+
 /// Runs `shipru try` on a small repository, with a made-up agent that does as told.
-fn attempt(agent: &str) -> (TempDir, Output) {
+fn attempt(agent: &str, review: Option<&str>, say: &str) -> (TempDir, Output) {
     let dir = TempDir::new().unwrap();
     let code = dir.path().join("code");
     fs::create_dir(&code).unwrap();
@@ -29,12 +31,22 @@ fn attempt(agent: &str) -> (TempDir, Output) {
     git(&code, &["commit", "-qm", "a"]);
 
     let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/agent");
+    let (check, review_by, act) = if review.is_some() {
+        git(&code, &["switch", "-qc", "more"]);
+        fs::write(code.join("a.txt"), "a\nmore\n").unwrap();
+        git(&code, &["commit", "-qam", "more"]);
+        git(&code, &["switch", "-q", "main"]);
+        let prompt = r#"case "$line" in *"It says more."*"+more"*) ;; *) exit 1 ;; esac"#;
+        ("false", "off", prompt)
+    } else {
+        ("test -f a.txt", "any", "echo more >> a.txt")
+    };
     let settings = format!(
         r#"
         folder = {:?}
         [[repo]]
         name = "o/r"
-        check = "test -f a.txt"
+        check = "{check}"
         [agents.fake]
         family = "x"
         command = [{:?}]
@@ -42,7 +54,7 @@ fn attempt(agent: &str) -> (TempDir, Output) {
         [roles]
         write = ["fake"]
         review = ["fake"]
-        review_by = "any"
+        review_by = "{review_by}"
         [sandbox]
         tools = [{:?}]
         "#,
@@ -59,19 +71,24 @@ fn attempt(agent: &str) -> (TempDir, Output) {
 
     // Another issue was tried before. This one must not build on it.
     git(&code, &["branch", "shipru/1"]);
-    let output = Command::new(env!("CARGO_BIN_EXE_shipru"))
+    let before = git(&code, &["show-ref"]);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_shipru"));
+    command
         .current_dir(dir.path())
-        .args(["try", "issue.md", "--code", "code"])
-        .env("ACT", "echo more >> a.txt")
-        .env("SAY", r#"{\"verdict\":\"pass\"}"#)
-        .output()
-        .unwrap();
+        .args(["try", "issue.md", "--code", "code"]);
+    if let Some(branch) = review {
+        command.args(["--review", branch]);
+    }
+    let output = command.env("ACT", act).env("SAY", say).output().unwrap();
+    if review.is_some() {
+        assert_eq!(git(&code, &["show-ref"]), before);
+    }
     (dir, output)
 }
 
 #[test]
 fn a_new_user_whose_first_try_shows_nothing() {
-    let (dir, output) = attempt("fake.sh");
+    let (dir, output) = attempt("fake.sh", None, PASS);
     let said = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success(),
@@ -85,10 +102,46 @@ fn a_new_user_whose_first_try_shows_nothing() {
 
 #[test]
 fn a_try_that_waits_for_ever_for_a_broken_agent() {
-    let (_dir, output) = attempt("/bin/cat");
+    let (_dir, output) = attempt("/bin/cat", None, PASS);
     assert!(!output.status.success());
     let said = String::from_utf8_lossy(&output.stdout);
     assert!(said.contains("the agent"), "{said}");
+}
+
+#[test]
+fn a_try_that_writes_or_skips_the_requested_review() {
+    let (dir, output) = attempt("fake.sh", Some("more"), PASS);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let head = git(&dir.path().join("code"), &["rev-parse", "more"]);
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(said.contains(&format!("PASS at head {}", head.trim())), "{said}");
+    assert!(said.contains("Reviewed and passed by fake"), "{said}");
+}
+
+#[test]
+fn a_try_that_succeeds_despite_the_reviewers_finding() {
+    let fail = r#"{\"verdict\":\"fail\",\"findings\":[{\"file\":\"a.txt\",\"line\":2,\"problem\":\"wrong word\"}]}"#;
+    let (_dir, output) = attempt("fake.sh", Some(":/^more"), fail);
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("wrong word"), "{error}");
+}
+
+#[test]
+fn a_try_that_reviews_a_missing_branch() {
+    let (_dir, output) = attempt("fake.sh", Some("missing-branch"), PASS);
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("missing-branch"), "{error}");
+    assert!(!error.contains("a review begins"), "{error}");
+}
+
+#[test]
+fn a_try_that_passes_without_a_reviewers_verdict() {
+    let (_dir, output) = attempt("fake.sh", Some("more"), "unsure");
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("no reviewer gave a verdict"), "{error}");
 }
 
 #[test]
