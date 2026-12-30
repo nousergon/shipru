@@ -145,7 +145,6 @@ fn reviewed(number: u64) -> Pull {
         number,
         head: "c9".into(),
         state: PullState::Open,
-        review_requested: false,
     }
 }
 
@@ -153,7 +152,6 @@ fn pull(number: u64, state: &str, ended: Option<&str>, fork: bool) -> Value {
     json!({
         "id": format!("P{number}"), "number": number, "state": state, "headRefOid": format!("c{number}"),
         "closedAt": ended, "isCrossRepository": fork,
-        "labels": { "nodes": [], "pageInfo": { "hasNextPage": false } },
         "mergeCommit": (state == "MERGED").then(|| json!({ "oid": "m" })),
         "mergedBy": (state == "MERGED").then(|| json!({ "login": "shipru-for-o" })),
         "autoMergeRequest": null, "mergeQueueEntry": null,
@@ -250,37 +248,6 @@ fn a_pull_request_that_is_not_ours_or_not_from_this_round() {
 }
 
 #[test]
-fn a_review_label_on_our_pull_request_is_missed() {
-    let mut labelled = pull(9, "OPEN", None, false);
-    labelled["labels"]["nodes"] = json!([{ "name": "Review" }]);
-    let setup = Setup::with(Value::Null, json!([labelled]));
-    assert!((&setup.github).pull(&id()).unwrap().unwrap().review_requested);
-    let asked = setup.requests("POST /graphql");
-    assert_eq!(asked.len(), 1);
-    assert!(asked[0]["query"].as_str().unwrap().contains("labels(first: 100)"));
-}
-
-#[test]
-fn a_review_label_added_during_landing_is_ignored_by_the_merge_request() {
-    let mut labelled = pull(9, "OPEN", None, false);
-    labelled["labels"]["nodes"] = json!([{ "name": "review" }]);
-    let setup = Setup::with(Value::Null, json!([labelled]));
-    assert!(!(&setup.github).request_merge(&id(), &reviewed(9), true).unwrap());
-    assert_eq!(setup.requests("POST /graphql").len(), 1);
-    assert!(setup.requests("PUT /repos/o/r/pulls/9/merge").is_empty());
-}
-
-#[test]
-fn a_missing_or_incomplete_label_list_looks_unlabelled() {
-    for labels in [Value::Null, json!({ "nodes": [], "pageInfo": { "hasNextPage": true } })] {
-        let mut open = pull(9, "OPEN", None, false);
-        open["labels"] = labels;
-        let setup = Setup::with(Value::Null, json!([open]));
-        assert!((&setup.github).pull(&id()).is_err());
-    }
-}
-
-#[test]
 fn a_merge_of_something_other_than_the_checked_commit() {
     let setup = Setup::new(
         SignIn::Token("t".into()),
@@ -300,9 +267,9 @@ fn a_merge_of_something_other_than_the_checked_commit() {
         }),
     );
     // Another pull request for the same commit took the place of the one that was looked at.
-    assert!((&setup.github).request_merge(&id(), &reviewed(8), false).is_err());
+    assert!((&setup.github).request_merge(&id(), &reviewed(8)).is_err());
     assert!(setup.requests("PUT /repos/o/r/pulls/9/merge").is_empty());
-    assert!((&setup.github).request_merge(&id(), &reviewed(9), false).unwrap());
+    (&setup.github).request_merge(&id(), &reviewed(9)).unwrap();
     let asked = setup.requests("POST /graphql");
     assert_eq!(
         asked.last().unwrap()["variables"],
@@ -346,7 +313,7 @@ fn a_change_that_goes_around_the_merge_queue() {
             _ => (200, json!({})),
         }),
     );
-    assert!((&setup.github).request_merge(&id(), &reviewed(9), false).is_err());
+    assert!((&setup.github).request_merge(&id(), &reviewed(9)).is_err());
     let asked = setup.requests("POST /graphql");
     assert_eq!(
         asked.last().unwrap()["variables"],
@@ -679,21 +646,13 @@ fn a_verdict_that_someone_else_can_write_or_a_token_that_can_do_too_much() {
                 (200, json!({ "check_runs": [run] }))
             }
             _ => {
-                let run = json!({
-                    "name": VERDICT, "conclusion": "success", "app": { "id": 42, "client_id": "y" },
-                    "output": { "summary": "Good" },
-                });
+                let run = json!({ "name": VERDICT, "conclusion": "success", "app": { "id": 42, "client_id": "y" } });
                 (200, json!({ "check_runs": [run] }))
             }
         }),
     );
-    assert!(!(&setup.github).has_verdict(&id(), "fake", None).unwrap());
-    assert!((&setup.github).has_verdict(&id(), "real", Some("Good")).unwrap());
-    assert!(
-        !(&setup.github)
-            .has_verdict(&id(), "real", Some("Not reviewed"))
-            .unwrap()
-    );
+    assert!(!(&setup.github).has_verdict(&id(), "fake").unwrap());
+    assert!((&setup.github).has_verdict(&id(), "real").unwrap());
     (&setup.github).write_verdict(&id(), "real", "Good", &[]).unwrap();
     let written = &setup.requests("POST /repos/o/r/check-runs")[0];
     assert_eq!(
@@ -706,32 +665,6 @@ fn a_verdict_that_someone_else_can_write_or_a_token_that_can_do_too_much() {
     assert_eq!(
         tokens[1],
         json!({ "repositories": ["r"], "permissions": { "checks": "write" } })
-    );
-}
-
-#[test]
-fn an_excused_commit_status_counts_as_the_requested_review() {
-    let setup = Setup::new(
-        SignIn::Token("t".into()),
-        Box::new(|what, _| match what {
-            "GET /repos/o/r/commits/c9/status?per_page=100" => (
-                200,
-                json!({ "statuses": [{ "context": VERDICT, "state": "success", "description": "Not reviewed" }] }),
-            ),
-            "GET /repos/o/r/commits/c10/status?per_page=100" => (200, json!({})),
-            other => panic!("{other}"),
-        }),
-    );
-    assert!((&setup.github).has_verdict(&id(), "c9", None).unwrap());
-    assert!(
-        !(&setup.github)
-            .has_verdict(&id(), "c9", Some("Reviewed and passed"))
-            .unwrap()
-    );
-    assert!(
-        (&setup.github)
-            .has_verdict(&id(), "c10", Some("Reviewed and passed"))
-            .is_err()
     );
 }
 
@@ -962,7 +895,7 @@ fn an_issue_in_linear_by_a_stranger_or_that_waits_or_is_told_twice() {
 #[test]
 fn a_review_by_the_family_that_wrote_it_or_for_a_stranger() {
     let edited = |by: &str| json!({ "nodes": [{ "editedAt": "2026-01-02T00:00:00Z", "editor": user(by) }] });
-    let from = |branch: &'static str, message: &'static str, base: &'static str, who: &'static str| {
+    let from = |branch: &'static str, message: &'static str, base: &'static str, who: &'static str, fork: bool| {
         let [labelled, wrote, closes] = {
             let mut who = who.split(' ');
             [
@@ -987,7 +920,7 @@ fn a_review_by_the_family_that_wrote_it_or_for_a_stranger() {
                 );
                 let pull = json!({
                     "number": 9, "title": "Mend it", "body": "As asked", "headRefName": branch, "headRefOid": "c1",
-                    "baseRefName": base, "isDraft": branch == "draft", "isCrossRepository": branch == "fork", "labels": { "nodes": [{ "name": "review" }] },
+                    "baseRefName": base, "isDraft": branch == "draft", "isCrossRepository": fork, "labels": { "nodes": [{ "name": "review" }] },
                     "baseChanges": { "nodes": if base == "main" { json!([]) } else { json!([{ "id": "B1" }]) } },
                     "timelineItems": { "nodes": [{
                         "__typename": "LabeledEvent", "id": "L1", "createdAt": "2026-01-01T00:00:00Z",
@@ -1011,34 +944,46 @@ fn a_review_by_the_family_that_wrote_it_or_for_a_stranger() {
         );
         (&setup.github).offer(&"o/r#9".parse().unwrap()).unwrap()
     };
-    let both = from("codex/9", "Mend\n\nco-authored-by: claude <a@b>", "main", "owner").unwrap();
+    let branch = "shipru/codex/other/7";
+    let message = "Co-Authored-By: Claude";
+    let taken = from(branch, message, "main", "owner", false).unwrap();
+    assert_eq!(taken.origin, Some("codex/other#7:o/r".parse().unwrap()));
+    assert_eq!(taken.families, ["anthropic"]);
+    // The same branch name in a fork neither borrows our origin nor follows pushes.
+    let fork = from(branch, message, "main", "owner", true).unwrap();
+    assert_eq!(fork.origin, None);
+    assert_eq!(fork.families, ["anthropic", "openai"]);
+    assert!(!fork.follow);
+    let both = from(
+        "codex/9",
+        "Mend\n\nco-authored-by: claude <a@b>",
+        "main",
+        "owner",
+        false,
+    )
+    .unwrap();
     assert_eq!(both.families, ["anthropic", "openai"]);
     assert_eq!(both.files, ["src/lib.rs", "tests/a file.rs"]);
     assert!(both.issue.body.contains("Badly"), "{}", both.issue.body);
     assert_eq!(both.issue.problem, None);
-    let stranger = from("fix", "Mend", "main", "passer-by").unwrap();
+    let stranger = from("fix", "Mend", "main", "passer-by", false).unwrap();
     assert!(stranger.families.is_empty());
     assert_eq!(stranger.issue.problem, Some(Issue::LabelledByStranger));
-    let changed = from("fix", "Mend", "main", "owner passer-by").unwrap();
+    let changed = from("fix", "Mend", "main", "owner passer-by", false).unwrap();
     assert_eq!(changed.issue.problem, Some(Issue::ChangedAfterLabel));
-    let elsewhere = from("fix", "Mend", "main", "owner owner passer-by").unwrap();
+    let elsewhere = from("fix", "Mend", "main", "owner owner passer-by", false).unwrap();
     assert_eq!(elsewhere.issue.problem, None);
     assert!(!elsewhere.issue.body.contains("Badly"), "{}", elsewhere.issue.body);
-    let retargeted = from("fix", "Mend", "old-release", "owner").unwrap();
+    let retargeted = from("fix", "Mend", "old-release", "owner", false).unwrap();
     assert!(retargeted.off_default);
     assert_eq!(retargeted.base, "old-release");
     assert_eq!(retargeted.base_change.as_deref(), Some("B1"));
     assert_eq!(retargeted.issue.label, both.issue.label);
     assert!(!both.off_default);
     assert_eq!(both.base_change, None);
-    assert!(from("shipru/7", "Mend", "main", "owner").is_none(), "it had its review");
-    for (branch, follow) in [("fix", true), ("draft", false), ("fork", false)] {
-        assert_eq!(
-            from(branch, "Mend", "main", "owner").unwrap().follow,
-            follow,
-            "{branch}"
-        );
-    }
+    assert_eq!(both.origin, None);
+    assert!(stranger.follow);
+    assert!(!from("draft", "Mend", "main", "owner", false).unwrap().follow);
 }
 
 #[test]

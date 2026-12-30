@@ -215,7 +215,7 @@ impl Repo {
             return Ok(None);
         };
         let merged = self.join(&tree, commit, default)?;
-        self.git(["update-ref", &draft_ref(key), &merged])?;
+        self.keep(key, &merged)?;
         Ok(Some(merged))
     }
 
@@ -273,7 +273,7 @@ impl Repo {
     }
 
     /// Commits what a folder holds now, on top of `parent`, without the files of `extra` that are still the same.
-    /// `None` if nothing changed.
+    /// `None` if nothing changed. Does not move the draft ref; call `keep` after checking the commit.
     pub fn commit(
         &self,
         key: &str,
@@ -306,13 +306,17 @@ impl Repo {
             return Ok(None);
         }
         let head = self.git(["commit-tree", &tree, "-p", parent, "-m", message])?;
-        self.git(["update-ref", &draft_ref(key), &head])?;
         Ok(Some(head))
+    }
+
+    /// Makes a checked commit the starting point for the next draft.
+    pub fn keep(&self, key: &str, head: &str) -> Result<(), Trouble> {
+        self.git(["update-ref", &draft_ref(key), head]).map(drop)
     }
 
     /// Drops the last draft, history and all. The next one starts at `base` again.
     pub fn forget(&self, key: &str, base: &str) -> Result<(), Trouble> {
-        self.git(["update-ref", &draft_ref(key), base]).map(drop)
+        self.keep(key, base)
     }
 
     /// Whether any of these words is in what a commit adds or removes.
@@ -337,8 +341,24 @@ impl Repo {
 
     /// The size of that same change, for the record.
     pub fn change(&self, default: &str, head: String) -> Result<Change, Trouble> {
+        self.change_without(&[], default, head)
+    }
+
+    /// Its size without the files that match any of these. A file that only moved adds no line.
+    pub fn change_without(&self, places: &[String], default: &str, head: String) -> Result<Change, Trouble> {
         let range = format!("{default}...{head}");
-        let stat = self.git(["diff", "--no-ext-diff", "--no-textconv", "--numstat", &range])?;
+        let args = [
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--find-renames",
+            "--numstat",
+            &range,
+            "--",
+            ".",
+        ];
+        let without: Vec<String> = places.iter().map(|place| format!(":(exclude){place}")).collect();
+        let stat = self.git(args.into_iter().chain(without.iter().map(String::as_str)))?;
         let mut change = Change {
             head,
             files: 0,

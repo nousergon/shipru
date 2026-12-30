@@ -11,7 +11,7 @@ use std::{
 };
 
 use serde::Deserialize;
-use shipru_core::ItemId;
+use shipru_core::{ItemId, spec};
 use thiserror::Error;
 use url::Url;
 
@@ -249,6 +249,12 @@ struct LimitSettings {
     attempts: u32,
     /// This many reviews in a row may turn one version of a change down. Then its author thinks it through first.
     review_rounds: u32,
+    /// A change that adds more lines gets no review, unless its issue or pull request says why it has to.
+    review_lines: Option<u32>,
+    /// Files that don't count there, because nobody writes them by hand.
+    uncounted: Vec<String>,
+    /// Whether somebody else's pull request has to answer the rules in `rules_file` before it is reviewed.
+    rules_answered: bool,
     write_minutes: u64,
     review_minutes: u64,
     check_minutes: u64,
@@ -263,6 +269,11 @@ impl Default for LimitSettings {
             one_check: false,
             attempts: 3,
             review_rounds: 2,
+            review_lines: None,
+            uncounted: ["*.lock", "*package-lock.json", "*pnpm-lock.yaml", "*go.sum"]
+                .map(String::from)
+                .into(),
+            rules_answered: false,
             write_minutes: 60,
             review_minutes: 30,
             check_minutes: 30,
@@ -610,6 +621,12 @@ impl Config {
             Ok::<_, Error>((names, text))
         });
         let (rules_names, rules) = rules.transpose()?.unzip();
+        let none = |rules: &String| spec::unanswered(rules, "").is_empty();
+        if self.limits.rules_answered && rules.as_ref().is_none_or(none) {
+            return Err(wrong(
+                "rules_answered needs a rules_file with numbered rules, such as `- **1a** Do little.`",
+            ));
+        }
         let path = variable("PATH").unwrap_or_default();
         let project = |repo: &Repository| -> Result<_, Error> {
             let install_command = repo.install.iter().map(|install| install.command.as_str());
@@ -671,6 +688,9 @@ impl Config {
                 check: minutes(self.limits.check_minutes),
                 free: u64::from(self.limits.free_gb) << 30,
                 kept_free: u64::from(self.limits.free_gb) << 29,
+                review_lines: self.limits.review_lines,
+                uncounted: self.limits.uncounted.clone(),
+                rules_answered: self.limits.rules_answered,
             },
             stop,
             sound: HashMap::new().into(),

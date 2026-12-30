@@ -187,8 +187,6 @@ pub struct Item {
     pub content_refused: bool,
     /// Who reviewed `head`, or why nobody did. It passed, unless an offered one has `findings`.
     pub review: Option<Review>,
-    /// Someone asked to review this draft and any repairs to it, despite the issue's label.
-    pub review_requested: bool,
     /// Shipru asked GitHub to merge `head`.
     pub asked: bool,
     /// The pull request for which the operator's own program has the verdict on `head`.
@@ -246,15 +244,6 @@ impl Item {
             || self.base_change.as_deref() != change
     }
 
-    /// Whether a label on our pull request can reopen the review at this head.
-    pub fn can_request_review(&self, head: &str) -> bool {
-        self.stage == Stage::Landing
-            && self.offered.is_none()
-            && !self.no_change
-            && self.head.as_deref() == Some(head)
-            && self.review == Some(Review::Skipped(Unreviewed::Label))
-    }
-
     /// What an item becomes. `None` is an issue the ledger has never seen.
     pub fn after(before: Option<&Self>, event: &Event) -> Result<Self, Illegal> {
         let illegal = || Illegal {
@@ -283,7 +272,6 @@ impl Item {
             no_verdict: vec![],
             content_refused: false,
             review: None,
-            review_requested: false,
             asked: false,
             told: None,
             refusals: before.map_or_else(Vec::new, |item| item.refusals.clone()),
@@ -380,20 +368,9 @@ impl Item {
                 turned_down: vec![],
                 ..to(Stage::Landing)
             }),
-            (Stage::Reviewing, Event::ReviewSkipped { head, why })
-                if same_head(head) && (!item.review_requested || *why == Unreviewed::Off) =>
-            {
-                Ok(Self {
-                    review: Some(Review::Skipped(*why)),
-                    ..to(Stage::Landing)
-                })
-            }
-            (Stage::Landing, Event::ReviewRequested { head }) if item.can_request_review(head) => Ok(Self {
-                review: None,
-                review_requested: true,
-                asked: false,
-                pending: None,
-                ..to(Stage::Reviewing)
+            (Stage::Reviewing, Event::ReviewSkipped { head, why }) if same_head(head) => Ok(Self {
+                review: Some(Review::Skipped(*why)),
+                ..to(Stage::Landing)
             }),
             (Stage::Landing, Event::AlreadyDone { head }) if same_head(head) && item.no_change => Ok(Self {
                 pending: None,
@@ -647,33 +624,6 @@ mod tests {
     }
 
     #[test]
-    fn a_request_reopens_the_wrong_commit_or_an_unexcused_review() {
-        let request = Event::ReviewRequested { head: "a".into() };
-        for verdict in [
-            Event::Approved {
-                head: "a".into(),
-                by: "two".into(),
-            },
-            Event::ReviewSkipped {
-                head: "a".into(),
-                why: Unreviewed::Off,
-            },
-        ] {
-            let landing = after(&with(until_reviewing(), [verdict])).unwrap();
-            assert!(Item::after(Some(&landing), &request).is_err());
-        }
-        let skipped = Event::ReviewSkipped {
-            head: "a".into(),
-            why: Unreviewed::Label,
-        };
-        let landing = after(&with(until_reviewing(), [skipped.clone()])).unwrap();
-        assert!(Item::after(Some(&landing), &Event::ReviewRequested { head: "b".into() }).is_err());
-        let reviewing = Item::after(Some(&landing), &request).unwrap();
-        assert!(Item::after(Some(&reviewing), &request).is_err());
-        assert!(Item::after(Some(&reviewing), &skipped).is_err());
-    }
-
-    #[test]
     fn a_retry_keeps_the_verdict_of_the_draft_before_it() {
         let retried = with(
             until_reviewing(),
@@ -828,7 +778,6 @@ mod tests {
             3 => head().prop_map(|head| Event::CheckPassed { head }),
             3 => head().prop_map(|head| Event::Approved { head, by: "two".into() }),
             1 => head().prop_map(|head| Event::ReviewSkipped { head, why: Unreviewed::Label }),
-            1 => head().prop_map(|head| Event::ReviewRequested { head }),
             2 => head().prop_map(|head| Event::Merged { head, commit: "m".into(), by: MergedBy::Shipru }),
             1 => fault.prop_map(failed),
             1 => Just(Event::Stopped { why: StopReason::NoAgent }),
@@ -850,7 +799,6 @@ mod tests {
                     Event::Committed { head, .. } | Event::CaughtUp { head } => (written, checked, passed) = (Some(head.clone()), false, false),
                     Event::CheckPassed { .. } => checked = true,
                     Event::Approved { .. } | Event::ReviewSkipped { .. } => passed = true,
-                    Event::ReviewRequested { .. } => passed = false,
                     Event::Failed { fault: Fault::Draft(_), .. } | Event::Relabelled { .. } => written = None,
                     Event::Merged { head, .. } => prop_assert!(checked && passed && written.as_ref() == Some(head)),
                     _ => {}

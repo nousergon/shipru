@@ -92,9 +92,11 @@ pub struct Issue {
     pub heard: Vec<TurnedDown>,
 }
 
-/// Somebody else's pull request that waits for a review.
+/// A pull request that waits for a review.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Offer {
+    /// The item Shipru named the branch for, distinct from the pull request.
+    pub origin: Option<ItemId>,
     /// What it says it does, and the issues it closes.
     pub issue: Issue,
     pub head: String,
@@ -117,7 +119,6 @@ pub struct Pull {
     pub number: u64,
     pub head: String,
     pub state: PullState,
-    pub review_requested: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,15 +183,13 @@ pub trait Hub: Sync {
     fn tells(&self) -> bool;
     /// Hands it what a review found. It may be told twice if Shipru stops before recording the answer.
     fn tell(&self, id: &ItemId, told: &Told) -> Result<Delivery, Trouble>;
-    /// If `text` is given, an earlier verdict with different words doesn't count.
-    fn has_verdict(&self, id: &ItemId, head: &str, text: Option<&str>) -> Result<bool, Trouble>;
+    fn has_verdict(&self, id: &ItemId, head: &str) -> Result<bool, Trouble>;
     /// Also puts those of the issue's labels on the pull request that the operator wants there.
     fn write_verdict(&self, id: &ItemId, head: &str, text: &str, labels: &[String]) -> Result<(), Trouble>;
 
     fn merge_requested(&self, id: &ItemId, head: &str) -> Result<bool, Trouble>;
     /// For this pull request at this commit, and never for one that took its place.
-    /// Returns `false` if a review was just asked for and can reopen.
-    fn request_merge(&self, id: &ItemId, pull: &Pull, review_can_reopen: bool) -> Result<bool, Trouble>;
+    fn request_merge(&self, id: &ItemId, pull: &Pull) -> Result<(), Trouble>;
 
     /// Takes back our request to merge, if GitHub still has one. Without it, whatever is pushed next could merge.
     fn call_off(&self, id: &ItemId) -> Result<(), Trouble>;
@@ -250,6 +249,8 @@ pub trait Workshop: Sync {
     /// Lets the next draft begin from the default branch, with nothing of the last one. `false` if that would drop what a
     /// person wrote.
     fn start_again(&self, id: &ItemId) -> Result<bool, Trouble>;
+    /// What a change lacks to be worth a review, if anything, and what to do about it.
+    fn unready(&self, id: &ItemId, issue: &Issue, head: &str) -> Result<Option<String>, Failure>;
     /// Whether it changes workflow files. GitHub runs those with the repository's secrets as soon as they are pushed, so
     /// nothing may leave this machine before a review has passed it.
     fn changes_workflows(&self, id: &ItemId, head: &str) -> Result<bool, Failure>;
@@ -515,14 +516,17 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             let (label, labels) = (label, issue.labels);
             let event = match self.item(&id)? {
                 None => Event::Admitted { label, labels },
-                // One that was closed, or named another repository for a while, is wanted again as soon as it is listed.
-                Some(item) if item.stage == Stage::Withdrawn => Event::Relabelled { label, labels },
-                Some(item) if !item.stage.unfinished() && item.label != label => Event::Relabelled { label, labels },
+                Some(item) if wants_round(&item, &label) => Event::Relabelled { label, labels },
                 Some(_) => continue,
             };
             self.record(&id, &event)?;
         }
         for (id, offer) in offers {
+            if let Some(origin) = &offer.origin
+                && self.finished_origin(origin)?.is_none()
+            {
+                continue;
+            }
             let label = offer.issue.label.as_deref();
             let new = match self.item(&id)? {
                 None => label.is_some(),
@@ -662,13 +666,36 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         Ok(self.item(id)?.is_some_and(|item| item.stage == Stage::Landing))
     }
 
-    /// Reviews somebody else's pull request, and says what came out of it.
+    fn finished_origin(&self, origin: &ItemId) -> Result<Option<Item>, ledger::Error> {
+        let ledger = self.ledger();
+        if ledger.newer().contains(origin) {
+            return Ok(None);
+        }
+        Ok(ledger.item(origin)?.filter(|item| {
+            item.offered.is_none() && matches!(item.stage, Stage::Stopped | Stage::Withdrawn | Stage::AlreadyDone)
+        }))
+    }
+
+    /// Reviews an offered pull request, and says what came out of it.
     fn answer(&self, id: &ItemId, item: &Item) -> Result<Next, Interrupted> {
         let Some(offer) = self.hub.offer(id)? else {
             let why = Cancelled::Unlabelled;
             self.record(id, &Event::Withdrawn { why })?;
             return Ok(Next::Finished);
         };
+        if let Some(origin) = &offer.origin {
+            let Some(finished) = self.finished_origin(origin)? else {
+                return Ok(Next::Later);
+            };
+            // The issue may be wanted again before admission records that it is.
+            let issue = self.hub.issue(origin).map_err(|error| Trouble {
+                what: error.what,
+                detail: "Could not read the origin issue in Engine::answer".into(),
+            })?;
+            if issue.open && !issue.blocked && issue.label.is_some_and(|label| wants_round(&finished, &label)) {
+                return Ok(Next::Later);
+            }
+        }
         let head = item.head.as_deref().unwrap_or_default();
         // A review of another commit, author or base does not answer the current request.
         let changed = if offer.off_default {
@@ -769,6 +796,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             if !self.let_go(id, item)? {
                 return Ok(Next::Again);
             }
+            // Its author was faster than the stop that gives this version up.
+            if self.is_turned_down(item) {
+                self.workshop.start_again(id)?;
+            }
             let withdrawn = Event::Withdrawn { why };
             let Some(label) = issue.label.filter(|_| issue.open) else {
                 self.record(id, &withdrawn)?;
@@ -862,17 +893,6 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                     }
                     return self.stop(id, item, StopReason::TakenOver);
                 };
-                let review_can_reopen = self.settings.review_by != ReviewBy::Off && item.can_request_review(head);
-                if review_can_reopen && pull.review_requested {
-                    let cancelled = self.let_go(id, item).map_err(|error| Trouble {
-                        what: error.what,
-                        detail: "Trouble ending a merge in Engine::advance".into(),
-                    })?;
-                    if cancelled {
-                        self.record(id, &Event::ReviewRequested { head: pull.head })?;
-                    }
-                    return Ok(Next::Again);
-                }
                 let held = self.workshop.held(id, head);
                 // The settings may have changed since we asked. What may merge without a person is decided every time,
                 // before anything else that can fail.
@@ -897,23 +917,13 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                         return self.stop_with_refusal(id, item, head, pull.number, &reason);
                     }
                 }
-                let verdict = || Ok::<_, Trouble>(self.reviewed(item, &self.writers(id, item)?));
-                // The success published for a skipped review is not the requested verdict.
-                let expected = item.review_requested.then(verdict).transpose()?;
                 self.once(
                     id,
                     Action::WriteVerdict,
-                    || self.hub.has_verdict(id, head, expected.as_deref()),
+                    || self.hub.has_verdict(id, head),
                     || {
-                        let text;
-                        let summary = match &expected {
-                            Some(expected) => expected,
-                            None => {
-                                text = verdict()?;
-                                &text
-                            }
-                        };
-                        self.hub.write_verdict(id, head, summary, &issue.labels).map(|()| true)
+                        let text = self.reviewed(item, &self.writers(id, item)?);
+                        self.hub.write_verdict(id, head, &text, &issue.labels).map(|()| true)
                     },
                 )?;
                 let held = held.map_err(|failure| Interrupted::Failed(failure, None))?;
@@ -958,15 +968,12 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                         self.hub.comment(id, &mark, &text).map(|()| true)
                     })?;
                 } else if land {
-                    let requested = self.once(
+                    self.once(
                         id,
                         Action::Merge,
                         || self.hub.merge_requested(id, head),
-                        || self.hub.request_merge(id, &pull, review_can_reopen),
+                        || self.hub.request_merge(id, &pull).map(|()| true),
                     )?;
-                    if !requested {
-                        return Ok(Next::Again);
-                    }
                 }
                 Ok(Next::Later)
             }
@@ -992,7 +999,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         let before = self.barred(&wrote);
         let usable = |writer: &&Agent| {
             !writer.not_for.iter().any(|label| issue.labels.contains(label))
-                && (self.skips_review(item, issue).is_some()
+                && (self.skips_review(issue).is_some()
                     || before.as_ref().is_some_and(|before| {
                         let all = [&before[..], std::slice::from_ref(&writer.family)].concat();
                         self.reviewers(&all).next().is_some()
@@ -1062,7 +1069,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
 
     /// `must` says that nothing excuses this change from a review.
     fn review(&self, id: &ItemId, item: &Item, issue: &Issue, head: &str, must: bool) -> Result<Next, Interrupted> {
-        let skips = self.skips_review(item, issue).filter(|_| !must);
+        let skips = self.skips_review(issue).filter(|_| !must);
         // The check says nothing about a claim that no change is needed. So a label alone doesn't excuse it.
         if let Some(why) = skips.filter(|why| !item.no_change || *why == Unreviewed::Off) {
             self.record(
@@ -1073,6 +1080,12 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 },
             )?;
             return Ok(Next::Again);
+        }
+        let unready = self.workshop.unready(id, issue, head);
+        if let Some(lacks) = unready.map_err(|failure| Interrupted::Failed(failure, None))? {
+            let why = StopReason::Unready;
+            let mark = format!("unready-{}-{head}", item.label);
+            return self.say_stop(id, item, why, &mark, &explain(why, &format!(" {lacks}")));
         }
         let families = match &item.offered {
             Some(families) => Some(families.clone()),
@@ -1227,13 +1240,12 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         session.result.map_err(|failure| Interrupted::Failed(failure, agent))
     }
 
-    fn skips_review(&self, item: &Item, issue: &Issue) -> Option<Unreviewed> {
+    fn skips_review(&self, issue: &Issue) -> Option<Unreviewed> {
         if self.settings.review_by == ReviewBy::Off {
             return Some(Unreviewed::Off);
         }
         // A review that somebody asked for is not excused.
         let excused = !issue.offered
-            && !item.review_requested
             && issue
                 .labels
                 .iter()
@@ -1476,7 +1488,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         self.comment_once(id, mark, text)?;
         self.record(id, &Event::Stopped { why })?;
         // Its author is told on the pull request, and nobody else has to act.
-        if item.offered.is_none() || why != StopReason::TurnedDown {
+        if item.offered.is_none() || !matches!(why, StopReason::TurnedDown | StopReason::Unready) {
             self.alerts.stopped(&id.to_string(), why);
         }
         Ok(Next::Finished)
@@ -1582,6 +1594,11 @@ fn refused(reason: &str) -> &str {
     }
 }
 
+fn wants_round(item: &Item, label: &str) -> bool {
+    // One that was closed, or named another repository for a while, is wanted again as soon as it is listed.
+    !item.stage.unfinished() && (item.stage == Stage::Withdrawn || item.label != label)
+}
+
 fn base_changed(offer: &Offer, item: &Item) -> bool {
     item.base_changed(Some(&offer.base), offer.base_change.as_deref(), offer.off_default)
 }
@@ -1646,6 +1663,7 @@ fn explain(why: StopReason, last: &str) -> String {
             "the code changed again before each review of it ended",
             "Turn on GitHub's merge queue, which needs no such race",
         ),
+        StopReason::Unready => ("a review of this change would be wasted", "Correct that"),
         StopReason::Issue(why) => (why.words(), "Correct that"),
     };
     format!("Shipru stopped because {what}.{last}\n\n{next}, or remove the label and add it again to retry.")

@@ -2,7 +2,7 @@
 //! and an agent or the project's own check inside.
 
 use std::{
-    cell::OnceCell,
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt::Write as _,
     fs,
@@ -124,7 +124,7 @@ pub struct Install {
     pub hosts: Vec<Host>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Limits {
     /// How long an agent may take to answer at all.
     pub start: Duration,
@@ -135,6 +135,11 @@ pub struct Limits {
     /// works. What an agent builds may take many times the room of the code.
     pub free: u64,
     pub kept_free: u64,
+    /// The most lines that a change may add if it is to be reviewed, and the files that don't count.
+    pub review_lines: Option<u32>,
+    pub uncounted: Vec<String>,
+    /// Somebody else's pull request has to answer the rules in its text before it is reviewed.
+    pub rules_answered: bool,
 }
 
 /// Where the code comes from.
@@ -233,33 +238,54 @@ impl<S: Source> Workshop for Shop<S> {
             Err(trouble) => return Session::failed(trouble.into()),
         };
         let rules = self.rules.as_deref();
-        let prompt = writing(issue, findings, drafted, rules);
+        let mut prompt = writing(issue, findings, drafted, rules);
+        if let Some(most) = self.limits.review_lines.filter(|_| !spec::may_be_large(&issue.body)) {
+            let _ = writeln!(
+                prompt,
+                "\nA change that adds more than {most} lines, tests included, gets no review and is lost. Write the smallest \
+                 one that does what the issue asks."
+            );
+        }
         // A sign-in may be renewed meanwhile, and the old one may still work.
-        let mut secrets = self.secrets(id, writer, &room);
+        let secrets = RefCell::new(self.secrets(id, writer, &room));
         let (title, name) = (&issue.title, id.issue());
         let message = format!("{title}\n\nFor {name}\n\nWritten-by: {writer}");
-        let take = || {
-            let head = repo.commit(&id.key(), &base, &room.code, &installed, &message)?;
-            // An earlier draft may be in the folder, so what counts is the difference from the default branch.
-            let change = repo.change(&default, head.clone().unwrap_or_else(|| base.clone()))?;
-            Ok::<_, Trouble>((head, change))
+        let says_done = |text: &str| {
+            text.lines()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .is_some_and(|line| line.trim_matches([' ', '*', '.']) == DONE)
         };
-        // Taken before the writer is asked about it, so nothing that it does meanwhile touches its work.
-        let taken = OnceCell::new();
-        let further = |_: &str, answers: &[String]| {
+        let further = |text: &str, answers: &[String]| {
             let rules = rules?;
-            let (_, change) = taken.get_or_init(take).as_ref().ok()?;
-            (change.files > 0).then(|| further(rules, answers)).flatten()
+            if says_done(text) {
+                return None;
+            }
+            let mut secrets = secrets.borrow_mut();
+            secrets.extend(self.secrets(id, writer, &room));
+            further(rules, &Self::answers(answers, &secrets), answers.len())
         };
         let (work, answer) = self.ask(id, writer, &room, prompt, (Role::Writer, &further), budget);
+        let mut secrets = secrets.into_inner();
         secrets.extend(self.secrets(id, writer, &room));
         let result = answer.and_then(|(text, answers)| {
             let answered = |change| Change {
                 answers: Self::answers(&answers, &secrets),
                 ..change
             };
-            let (head, change) = taken.into_inner().unwrap_or_else(take)?;
-            let says_done = text.lines().rev().find(|line| !line.trim().is_empty());
+            let head = repo.commit(&id.key(), &base, &room.code, &installed, &message)?;
+            // An earlier draft may be in the folder, so what counts is the difference from the default branch.
+            let change = repo.change(&default, head.clone().unwrap_or_else(|| base.clone()))?;
+            // A commit that undoes the whole draft still changes where the next attempt starts.
+            if let Some(head) = &head {
+                if let Some(problem) = Self::forbidden(&repo, &secrets, &base, head, self.project(id)?.workflows)? {
+                    return Err(Failure {
+                        fault: Fault::Draft(Draft::Forbidden),
+                        detail: problem,
+                    });
+                }
+                repo.keep(&id.key(), head)?;
+            }
             // The last draft may have lacked only the reason why a listed file stays as it is, or only the newest code.
             // To anything else that was wrong with it, the same draft is no answer.
             let lacked = || findings.is_none_or(|findings| findings.contains(LEFT_ALONE));
@@ -269,22 +295,11 @@ impl<S: Source> Workshop for Shop<S> {
                 && unfinished(&repo, issue, &default, &base, &text)?.is_none();
             match head {
                 _ if ready => Ok(answered(change)),
-                _ if change.files == 0 && says_done.is_some_and(|line| line.trim_matches([' ', '*', '.']) == DONE) => {
-                    Ok(Change {
-                        head: default.clone(),
-                        ..change
-                    })
-                }
+                _ if change.files == 0 && says_done(&text) => Ok(Change {
+                    head: default.clone(),
+                    ..change
+                }),
                 Some(head) if change.files > 0 => {
-                    if let Some(problem) = Self::forbidden(&repo, &secrets, &base, &head, self.project(id)?.workflows)?
-                    {
-                        // The next draft builds on this one, so it must not even be in the history.
-                        repo.forget(&id.key(), &base)?;
-                        return Err(Failure {
-                            fault: Fault::Draft(Draft::Forbidden),
-                            detail: problem,
-                        });
-                    }
                     if let Some(problem) = unfinished(&repo, issue, &default, &head, &text)? {
                         return Err(Failure {
                             fault: Fault::Draft(Draft::CheckFailed),
@@ -363,10 +378,7 @@ impl<S: Source> Workshop for Shop<S> {
 
     fn review(&self, id: &ItemId, issue: &Issue, head: &str, reviewer: &str, budget: Option<u64>) -> Session<Verdict> {
         let start = || -> Result<_, Failure> {
-            let (repo, default) = self.update(id)?;
-            if issue.offered && repo.find(&format!("{head}^{{commit}}"))?.is_none() {
-                repo.fetch_pull(&self.source.remote(id.repo())?, id.number())?;
-            }
+            let (repo, default) = self.with_change(id, issue, head)?;
             let room = self.room(id, "review")?;
             repo.check_out(head, &room.code)?;
             let shown = |name: &str, diff: String| {
@@ -462,6 +474,37 @@ impl<S: Source> Workshop for Shop<S> {
 
     fn writers(&self, id: &ItemId) -> Result<Vec<String>, Trouble> {
         self.repo(id)?.writers(&id.key())
+    }
+
+    fn unready(&self, id: &ItemId, issue: &Issue, head: &str) -> Result<Option<String>, Failure> {
+        if let Some(rules) = self
+            .rules
+            .as_deref()
+            .filter(|_| issue.offered && self.limits.rules_answered)
+        {
+            let own = issue.body.split(spec::CLOSES).next().unwrap_or_default();
+            let left = spec::unanswered(rules, own);
+            if !left.is_empty() {
+                return Ok(Some(format!(
+                    "Its text doesn't answer these of the rules for every change: {}. Go through your change by each, mend what \
+                     doesn't meet it, and add a line such as `1a: why` for each that says where to see it, or why it can't apply.",
+                    left.join(", ")
+                )));
+            }
+        }
+        let Some(most) = self.limits.review_lines.filter(|_| !spec::may_be_large(&issue.body)) else {
+            return Ok(None);
+        };
+        let (repo, default) = self.with_change(id, issue, head)?;
+        let change = repo.change_without(&self.limits.uncounted, &default, head.to_owned())?;
+        Ok((change.added > most).then(|| {
+            format!(
+                "It adds {} lines, and {most} are the most. Split it into parts that each work alone. If that can't be, say \
+                 why in a line that starts with `{}`.",
+                change.added,
+                spec::SIZE
+            )
+        }))
     }
 
     fn changes_workflows(&self, id: &ItemId, head: &str) -> Result<bool, Failure> {
@@ -564,6 +607,15 @@ impl<S: Source> Shop<S> {
         let _one_at_a_time = sound.lock().unwrap_or_else(PoisonError::into_inner);
         let repo = self.repo(id)?;
         let default = repo.fetch(&remote)?;
+        Ok((repo, default))
+    }
+
+    /// The same, and it holds this commit, also one that is only in somebody else's pull request.
+    fn with_change(&self, id: &ItemId, issue: &Issue, head: &str) -> Result<(Repo, String), Trouble> {
+        let (repo, default) = self.update(id)?;
+        if issue.offered && repo.find(&format!("{head}^{{commit}}"))?.is_none() {
+            repo.fetch_pull(&self.source.remote(id.repo())?, id.number())?;
+        }
         Ok((repo, default))
     }
 
@@ -1200,21 +1252,18 @@ fn once_more(text: &str, answers: &[String]) -> Option<String> {
     ))
 }
 
-/// Asks a writer that is done with its change for its answer to every rule that it has not answered yet.
-fn further(rules: &str, answers: &[String]) -> Option<String> {
-    let left = spec::unanswered(rules, &answers.join("\n"));
-    info!(
-        asked = answers.len(),
-        unanswered = left.join(", "),
-        "a writer's answers to the rules"
-    );
-    if left.is_empty() || answers.len() == ASKED {
+/// Asks the writer to mend its change and answer the rules still unanswered.
+fn further(rules: &str, answers: &str, asked: usize) -> Option<String> {
+    let left = spec::unanswered(rules, answers);
+    info!(asked, unanswered = left.join(", "), "a writer's answers to the rules");
+    if left.is_empty() || asked == ASKED {
         return None;
     }
     Some(format!(
-        "Now answer these of the rules for every change, for the reviewer: {}. Your change is taken as it is now, so \
-         change nothing more. Say for each how the change meets it and where to see that, why it can't apply, or what is \
-         missing. Give each one line that begins with its number and a colon, such as `1a: why`, and say nothing else.",
+        "Go through your change by the rules for every change. Mend what doesn't meet them and change nothing else. \
+         Then answer these rules for the reviewer: {}. Say for each how the change meets it and where to see that, \
+         why it can't apply, or what is missing. Give each one line that begins with its number and a colon, such as \
+         `1a: why`, and say nothing else.",
         left.join(", ")
     ))
 }

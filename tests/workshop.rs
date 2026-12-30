@@ -93,6 +93,9 @@ impl Setup {
                 check: minute,
                 free: 0,
                 kept_free: 0,
+                review_lines: None,
+                uncounted: vec![],
+                rules_answered: false,
             },
             stop: Arc::new(AtomicBool::new(false)),
             sound: HashMap::new().into(),
@@ -388,8 +391,8 @@ fn a_writer_or_reviewer_does_not_hear_the_rules_or_an_answer_is_missing() {
     let session = setup.write();
     assert_eq!(session.work.unwrap().tokens.unwrap().output, 30);
     let change = session.result.unwrap();
-    // What it did to its work while it was asked counts no more.
-    assert_eq!(setup.show(&format!("{}:b.txt", change.head)), "b\n");
+    // The reviewer sees the correction the writer made while answering.
+    assert_eq!(setup.show(&format!("{}:b.txt", change.head)), "late\n");
     assert_eq!(change.answers, "- **1a**: one line\n1b: nothing else reads it");
 
     let issue = Issue {
@@ -414,9 +417,28 @@ fn a_writer_or_reviewer_does_not_hear_the_rules_or_an_answer_is_missing() {
 }
 
 #[test]
+fn an_answer_with_a_secret_is_counted_as_given() {
+    let mut setup = Setup::new(
+        r#"case $(cat "$HOME/prompt") in
+        *"reviewer: 1a."*) SAY="1a: $KEY"; KEY=safe ;;
+        *) echo c > c.txt ;;
+        esac"#,
+        "Done",
+    );
+    setup.agent().env.push(("KEY".into(), "only-for-this-test".into()));
+    setup.shop.rules = Some("- **1a Small.** Do little.\n".into());
+    let session = setup.write();
+    assert_eq!(session.work.unwrap().tokens.unwrap().output, 30);
+    assert_eq!(session.result.unwrap().answers, "1a: safe");
+}
+
+#[test]
 fn a_claim_that_nothing_has_to_change_is_lost_or_covers_up_a_draft() {
     let mut setup = Setup::new("", "It is there. \\n\\n**ALREADY DONE**");
-    let change = setup.written();
+    setup.shop.rules = Some("- **1a Small.** Do little.\n".into());
+    let session = setup.write();
+    assert_eq!(session.work.unwrap().tokens.unwrap().output, 10);
+    let change = session.result.unwrap();
     assert_eq!((change.files, change.answers.as_str()), (0, ""));
     assert_eq!(setup.show(&format!("{}:kept.txt", change.head)), "one\ntwo\n");
     // The reviewer has no change to look at, so it must hear what to look for instead.
@@ -431,6 +453,23 @@ fn a_claim_that_nothing_has_to_change_is_lost_or_covers_up_a_draft() {
 
     let silent = Setup::new("", "Done");
     assert_eq!(fault(silent.write()).0, Fault::Draft(Draft::Empty));
+}
+
+#[test]
+fn a_reverted_draft_returns_in_the_next_attempt() {
+    for say in ["Done", "ALREADY DONE"] {
+        let mut setup = Setup::new("echo first > draft.txt", say);
+        setup.written();
+        setup.act("rm draft.txt");
+        let reverted = setup.write();
+        if say == "ALREADY DONE" {
+            assert_eq!(reverted.result.unwrap().files, 0);
+        } else {
+            assert_eq!(fault(reverted).0, Fault::Draft(Draft::Empty));
+        }
+        setup.act("echo next > next.txt");
+        assert_eq!(setup.written().files, 1, "{say}: the reverted file returned");
+    }
 }
 
 #[test]
@@ -539,6 +578,22 @@ fn an_agent_that_reads_or_writes_outside_its_folder() {
 }
 
 #[test]
+fn a_crash_after_commit_keeps_an_unchecked_draft() {
+    let setup = Setup::new("", "");
+    let repo = Repo::open(&setup.shop.dir, "o/r").unwrap();
+    let base = repo.fetch(&setup.shop.source.remote("o/r").unwrap()).unwrap();
+    let key = setup.id.key();
+    let code = setup.dir.path().join("code");
+    fs::create_dir(&code).unwrap();
+    repo.check_out(&base, &code).unwrap();
+    fs::create_dir_all(code.join(".github/workflows")).unwrap();
+    fs::write(code.join(".github/workflows/a.yml"), "only-for-this-test").unwrap();
+    let head = repo.commit(&key, &base, &code, &BTreeMap::new(), "draft").unwrap();
+    assert!(head.is_some());
+    assert_eq!(repo.last(&key).unwrap(), None);
+}
+
+#[test]
 fn a_draft_that_can_not_be_pushed_or_must_not_be() {
     let key = "only-for-this-test";
     for act in [
@@ -559,6 +614,21 @@ fn a_draft_that_can_not_be_pushed_or_must_not_be() {
         let history = git(&repo, &["log", "-p", "--format=%H", &head]);
         assert!(!history.contains(key) && !history.contains("a.yml"), "{act}");
     }
+}
+
+#[test]
+fn a_forbidden_reversion_replaces_the_draft() {
+    let mut setup = Setup::new(
+        "mkdir -p .github/workflows; echo x > .github/workflows/a.yml",
+        "ALREADY DONE",
+    );
+    setup.shop.projects.get_mut("o/r").unwrap().workflows = true;
+    let first = setup.written().head;
+    setup.shop.projects.get_mut("o/r").unwrap().workflows = false;
+    setup.act("rm -r .github");
+    assert_eq!(fault(setup.write()).0, Fault::Draft(Draft::Forbidden));
+    let repo = Repo::open(&setup.shop.dir, "o/r").unwrap();
+    assert_eq!(repo.last(&setup.id.key()).unwrap(), Some(first));
 }
 
 #[test]
@@ -618,6 +688,42 @@ fn a_writer_is_forgotten_whose_lines_the_next_draft_keeps() {
 }
 
 #[test]
+fn a_change_counts_as_too_large_for_what_nobody_wrote_or_its_writer_never_hears_the_limit() {
+    let act = r#"grep -q "more than 2 lines" "$HOME/prompt" && git mv kept.txt moved.txt; seq 9 > sub.lock; seq "$SEQ" > new.txt"#;
+    for (lines, fits) in [(2, true), (3, false)] {
+        let mut setup = Setup::new(&act.replace("$SEQ", &lines.to_string()), "Done");
+        setup.shop.limits.review_lines = Some(2);
+        setup.shop.limits.uncounted = vec!["*.lock".into()];
+        let head = setup.written().head;
+        assert!(!setup.show(&format!("{head}:moved.txt")).is_empty());
+        let mut issue = issue();
+        let unready = setup.shop.unready(&setup.id, &issue, &head).unwrap();
+        assert_eq!(unready.is_none(), fits, "{unready:?}");
+        issue.body.push_str("\nSize: one list");
+        assert_eq!(setup.shop.unready(&setup.id, &issue, &head).unwrap(), None);
+    }
+}
+
+#[test]
+fn a_pull_request_whose_author_never_looked_at_the_rules_is_reviewed() {
+    let mut setup = Setup::new("echo b > b.txt", "");
+    let head = setup.written().head;
+    setup.shop.rules = Some("- **1a Small.** Do little.\n- **1b Whole.** Finish.\n".into());
+    setup.shop.limits.rules_answered = true;
+    let unready = |body: &str, offered| {
+        let (body, issue) = (body.into(), issue());
+        let issue = Issue { body, offered, ..issue };
+        setup.shop.unready(&setup.id, &issue, &head).unwrap()
+    };
+    assert!(unready("1a: one file", true).unwrap().contains("every change: 1b."));
+    assert_eq!(unready("- **1a:** one file\n- 1b: b.txt", true), None);
+    // Whoever wrote the issue didn't look at this change.
+    assert!(unready("1a: d\n\n## The issue it closes: A\n\n1b: d", true).is_some());
+    // The writer of our own is asked in its session, and not in the issue.
+    assert_eq!(unready("", false), None);
+}
+
+#[test]
 fn a_change_that_begins_anew_keeps_the_last_draft_or_its_writer() {
     let mut setup = Setup::new("echo mine > kept.txt; echo new > new.txt", "Done");
     let given_up = setup.written().head;
@@ -664,7 +770,7 @@ fn a_workflow_that_the_newest_code_replaced_is_pushed_unreviewed() {
 
 #[test]
 fn a_pull_request_from_a_fork_that_the_reviewer_never_sees() {
-    let setup = Setup::new(
+    let mut setup = Setup::new(
         r#"grep -q three kept.txt && grep -q "+three" "$HOME/prompt" && SAY='{\"verdict\":\"pass\"}'"#,
         "",
     );
@@ -679,6 +785,9 @@ fn a_pull_request_from_a_fork_that_the_reviewer_never_sees() {
         offered: true,
         ..issue()
     };
+    // Its size is asked for first, and only GitHub has it by then.
+    setup.shop.limits.review_lines = Some(1);
+    assert_eq!(setup.shop.unready(&setup.id, &offered, tree.trim()).unwrap(), None);
     let session = setup.shop.review(&setup.id, &offered, tree.trim(), "fake", None);
     assert_eq!(session.result.unwrap(), Verdict::Pass);
 }

@@ -53,6 +53,7 @@ struct State {
     /// The writer says that there is nothing to change.
     already_done: bool,
     held: Vec<String>,
+    unready: Option<String>,
     /// Whose lines are in the branch.
     wrote: Vec<String>,
     /// Agents whose plan is used up.
@@ -81,6 +82,8 @@ struct State {
     together: usize,
     /// GitHub doesn't answer.
     dark: bool,
+    /// The issue can be listed, but its details cannot be read.
+    no_issue: bool,
     /// The operator's program: what it got, whether there is one, and whether it fails.
     told: Vec<Told>,
     tells: bool,
@@ -158,7 +161,16 @@ impl Hub for &World {
         }))
     }
     fn issue(&self, id: &ItemId) -> Result<Issue, Trouble> {
-        Ok(self.call(|s| s.issues[id].clone()))
+        self.call(|s| {
+            if s.no_issue {
+                Err(Trouble {
+                    what: Ours::Unreachable,
+                    detail: "GitHub did not answer".into(),
+                })
+            } else {
+                Ok(s.issues[id].clone())
+            }
+        })
     }
     fn offers(&self, place: &str) -> Result<Vec<(ItemId, Offer)>, Trouble> {
         Ok(self.call(|s| {
@@ -223,7 +235,6 @@ impl Hub for &World {
                     number: 1,
                     head,
                     state: PullState::Open,
-                    review_requested: false,
                 },
             );
         })
@@ -240,14 +251,12 @@ impl Hub for &World {
             Ok(s.refusal.clone().map_or(Delivery::Delivered, Delivery::Refused))
         })
     }
-    fn has_verdict(&self, _: &ItemId, head: &str, text: Option<&str>) -> Result<bool, Trouble> {
+    fn has_verdict(&self, _: &ItemId, head: &str) -> Result<bool, Trouble> {
         self.call(|s| {
             if s.mute {
                 Err(REFUSED)
             } else {
-                Ok(s.verdicts
-                    .get(head)
-                    .is_some_and(|known| text.is_none_or(|text| known == text)))
+                Ok(s.verdicts.contains_key(head))
             }
         })
     }
@@ -259,18 +268,9 @@ impl Hub for &World {
     fn merge_requested(&self, _: &ItemId, head: &str) -> Result<bool, Trouble> {
         Ok(self.call(|s| s.merging.contains(head)))
     }
-    fn request_merge(&self, id: &ItemId, pull: &Pull, review_can_reopen: bool) -> Result<bool, Trouble> {
-        self.call(|s| {
-            let now = &s.pulls[id];
-            if now.number != pull.number || now.head != pull.head || now.state != PullState::Open {
-                return Err(REFUSED);
-            }
-            if review_can_reopen && now.review_requested {
-                return Ok(false);
-            }
-            s.changes.push(format!("merge {}", pull.head));
-            s.merging.insert(pull.head.clone());
-            Ok(true)
+    fn request_merge(&self, _: &ItemId, Pull { head, .. }: &Pull) -> Result<(), Trouble> {
+        self.change(format!("merge {head}"), |s| {
+            s.merging.insert(head.clone());
         })
     }
     fn call_off(&self, id: &ItemId) -> Result<(), Trouble> {
@@ -334,6 +334,9 @@ impl Workshop for &World {
     }
     fn held(&self, _: &ItemId, _: &str) -> Result<Vec<String>, Failure> {
         Ok(self.call(|s| s.held.clone()))
+    }
+    fn unready(&self, _: &ItemId, _: &Issue, _: &str) -> Result<Option<String>, Failure> {
+        Ok(self.call(|s| s.unready.clone()))
     }
     fn writers(&self, _: &ItemId) -> Result<Vec<String>, Trouble> {
         Ok(self.call(|s| s.wrote.clone()))
@@ -604,6 +607,7 @@ fn a_crash_does_something_twice_or_never() {
 
 fn offer(head: &str, label: &str) -> Offer {
     Offer {
+        origin: None,
         issue: Issue {
             label: Some(label.into()),
             // It excuses an issue's change, not a review that somebody asked for.
@@ -1061,6 +1065,26 @@ fn fail(problem: &str) -> Result<Verdict, Failure> {
 }
 
 #[test]
+fn a_change_that_can_not_pass_costs_a_review_or_nobody_hears_why() {
+    for offered in [false, true] {
+        let setup = Setup::new();
+        if offered {
+            setup.world.state().issues.clear();
+            setup.world.state().offer = Some(offer("p1", "1"));
+        }
+        setup.world.state().unready = Some("It adds 301 lines.".into());
+        setup.drive();
+        let state = setup.world.state();
+        assert!(
+            !state.asked.iter().any(|asked| asked.contains("reviews")),
+            "{:?}",
+            state.asked
+        );
+        assert!(state.comments[0].contains("It adds 301 lines."), "{:?}", state.comments);
+    }
+}
+
+#[test]
 fn a_draft_that_reviews_turned_down_twice_is_paid_for_again_before_anyone_thought_it_through() {
     for calls in 0.. {
         let mut setup = Setup::new();
@@ -1087,6 +1111,28 @@ fn a_draft_that_reviews_turned_down_twice_is_paid_for_again_before_anyone_though
         );
         break;
     }
+}
+
+#[test]
+fn a_new_round_builds_on_the_rejected_draft_because_its_author_was_faster_than_the_stop() {
+    let faster = (0..60).filter(|&calls| {
+        let mut setup = Setup::new();
+        setup.settings.attempts = 3;
+        setup.world.state().reviews = vec![fail("c"), fail("b")];
+        setup.world.state().fuse = Some((calls, true));
+        let crashed = catch_unwind(AssertUnwindSafe(|| setup.drive())).is_err();
+        setup.world.state().fuse = None;
+        // Both reviews were had, and it isn't stopped.
+        if !crashed || setup.world.state().asked.len() < 4 || setup.item().stage != Stage::Ready {
+            return false;
+        }
+        setup.world.state().issues.get_mut(&id()).unwrap().label = Some("2".into());
+        setup.drive();
+        assert_eq!(setup.item().stage, Stage::Landed);
+        assert_eq!(setup.world.state().wrote, ["one"], "crash at call {calls}");
+        true
+    });
+    assert!(faster.count() > 0);
 }
 
 #[test]
@@ -1204,10 +1250,110 @@ fn offer_files(setup: &Setup, number: u64, head: &str, files: &[&str], families:
             number,
             head: head.into(),
             state: PullState::Open,
-            review_requested: false,
         },
     );
     id
+}
+
+fn taken_over(setup: &Setup) -> ItemId {
+    let pull = offer_files(setup, 9, "p1", &[], &["red"]);
+    setup.world.state().offer.as_mut().unwrap().origin = Some(id());
+    pull
+}
+
+#[test]
+fn a_taken_over_pull_request_waits_forever_or_gets_two_answers() {
+    for stage in [Stage::Stopped, Stage::Withdrawn, Stage::AlreadyDone] {
+        let mut setup = Setup::new();
+        setup.engine().admit().unwrap();
+        match stage {
+            Stage::Stopped => setup.settings.reviewers.clear(),
+            Stage::Withdrawn => setup.world.state().issues.get_mut(&id()).unwrap().open = false,
+            Stage::AlreadyDone => setup.world.state().already_done = true,
+            _ => unreachable!(),
+        }
+        setup.drive();
+        assert_eq!(setup.item().stage, stage);
+        setup.settings.reviewers = settings().reviewers;
+        let asked = setup.world.state().asked.len();
+        let pull = taken_over(&setup);
+        setup.drive_item(&pull);
+        setup.drive_item(&pull);
+        assert_eq!(setup.item().stage, stage);
+        assert_eq!(setup.item_at(&pull).stage, Stage::Reviewed);
+        let state = setup.world.state();
+        assert_eq!(state.asked[asked..], ["two reviews p1"]);
+        assert_eq!(
+            state.comments.iter().filter(|c| c.contains("PASS at head p1")).count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn an_unfinished_item_is_mistaken_for_a_taken_over_pull_request() {
+    let setup = Setup::new();
+    let pull = taken_over(&setup);
+    setup.drive_item(&pull);
+    setup.drive();
+    setup.drive_item(&pull);
+    assert_eq!(setup.item().stage, Stage::Landed);
+    assert_eq!(setup.world.state().asked[1..], ["two reviews c1"]);
+    let ledger = Ledger::open(&setup.dir.path().join("shipru.db")).unwrap();
+    assert!(ledger.item(&pull).unwrap().is_none());
+}
+
+#[test]
+fn a_taken_over_offer_overwrites_the_issue_when_it_reopens() {
+    let setup = Setup::new();
+    setup.engine().admit().unwrap();
+    setup.world.state().issues.get_mut(&id()).unwrap().open = false;
+    setup.drive();
+    let pull = taken_over(&setup);
+    setup.engine().admit().unwrap();
+    assert_eq!(setup.item_at(&pull).stage, Stage::Reviewing);
+    assert_eq!(setup.item().stage, Stage::Withdrawn);
+
+    setup.world.state().issues.get_mut(&id()).unwrap().open = true;
+    assert_eq!(setup.engine().step(&pull).unwrap(), Next::Later);
+    assert_eq!(setup.item().stage, Stage::Withdrawn);
+    setup.engine().admit().unwrap();
+    assert_eq!(setup.item().stage, Stage::Ready);
+    assert_eq!(setup.item_at(&pull).stage, Stage::Reviewing);
+    assert!(setup.world.state().asked.is_empty());
+}
+
+#[test]
+fn a_relabelled_issue_gets_an_offer_review_before_admission() {
+    let setup = Setup::new();
+    setup.world.state().already_done = true;
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::AlreadyDone);
+    let pull = taken_over(&setup);
+    let engine = setup.engine();
+    engine.admit().unwrap();
+    let asked = {
+        let mut state = setup.world.state();
+        state.issues.get_mut(&id()).unwrap().label = Some("2".into());
+        state.asked.len()
+    };
+    assert_eq!(engine.step(&pull).unwrap(), Next::Later);
+    assert_eq!(setup.world.state().asked.len(), asked);
+}
+
+#[test]
+fn an_unreadable_origin_is_mistaken_for_a_taken_over_pull_request() {
+    let setup = Setup::new();
+    setup.engine().admit().unwrap();
+    setup.world.state().issues.get_mut(&id()).unwrap().open = false;
+    setup.drive();
+    let pull = taken_over(&setup);
+    let engine = setup.engine();
+    engine.admit().unwrap();
+    setup.world.state().no_issue = true;
+
+    assert_eq!(engine.step(&pull).unwrap(), Next::Later);
+    assert!(setup.world.state().asked.is_empty());
 }
 
 fn two_rejected_offers() -> Setup {
@@ -2350,117 +2496,4 @@ fn a_change_that_needs_no_review_waits_for_one_or_says_that_it_had_one() {
     assert_eq!(state.asked.len(), 1, "{:?}", state.asked);
     assert!(state.verdicts["c1"].contains("Not reviewed"), "{:?}", state.verdicts);
     assert!(state.merging.contains("c1"));
-}
-
-#[test]
-fn a_label_on_our_skipped_draft_never_gets_a_review() {
-    let mut setup = Setup::new();
-    setup.settings.land.clear();
-    setup
-        .world
-        .state()
-        .issues
-        .get_mut(&id())
-        .unwrap()
-        .labels
-        .push("small".into());
-    setup.drive();
-    {
-        let mut state = setup.world.state();
-        assert!(state.verdicts["c1"].contains("Not reviewed"));
-        state.pulls.get_mut(&id()).unwrap().review_requested = true;
-    }
-
-    setup.drive();
-    setup.drive();
-    let state = setup.world.state();
-    assert_eq!(state.asked.len(), 2, "{:?}", state.asked);
-    assert!(state.asked[1].contains("reviews c1"));
-    assert!(state.verdicts["c1"].contains("Reviewed and passed"));
-    assert_eq!(state.changes, ["push c1", "open pull", "verdict c1", "verdict c1"]);
-}
-
-#[test]
-fn a_skipped_draft_with_a_review_requested_merges_before_a_verdict() {
-    let setup = Setup::new();
-    setup
-        .world
-        .state()
-        .issues
-        .get_mut(&id())
-        .unwrap()
-        .labels
-        .push("small".into());
-    let engine = setup.engine();
-    engine.admit().unwrap();
-    while engine.step(&id()).unwrap() == Next::Again {}
-    {
-        let mut state = setup.world.state();
-        assert!(state.merging.contains("c1"));
-        state.pulls.get_mut(&id()).unwrap().review_requested = true;
-        state.reviews = vec![fail("the draft is wrong")];
-    }
-
-    assert_eq!(engine.step(&id()).unwrap(), Next::Again);
-    {
-        let state = setup.world.state();
-        assert!(state.merging.is_empty());
-        assert_eq!(state.asked.len(), 1);
-        assert_eq!(state.pulls[&id()].state, PullState::Open);
-    }
-    drop(engine);
-    assert_eq!(setup.item().stage, Stage::Reviewing);
-    // The request is on record, so taking the label off and restarting doesn't excuse the repair.
-    setup.world.state().pulls.get_mut(&id()).unwrap().review_requested = false;
-    let engine = setup.engine();
-    assert_eq!(engine.step(&id()).unwrap(), Next::Again);
-    {
-        let state = setup.world.state();
-        assert!(state.asked[1].contains("reviews c1"));
-        assert!(state.merging.is_empty());
-        assert_eq!(state.pulls[&id()].state, PullState::Open);
-    }
-    drop(engine);
-
-    setup.drive();
-    assert_eq!(setup.item().stage, Stage::Landed);
-    let state = setup.world.state();
-    assert!(state.asked[2].contains("the draft is wrong"));
-    assert!(state.asked[3].contains("reviews c2"));
-    assert_eq!(
-        state.changes,
-        [
-            "push c1",
-            "open pull",
-            "verdict c1",
-            "merge c1",
-            "call off",
-            "push c2",
-            "verdict c2",
-            "merge c2"
-        ]
-    );
-}
-
-#[test]
-fn a_review_label_overrides_review_being_turned_off() {
-    for (before, after) in [(ReviewBy::Off, ReviewBy::Any), (ReviewBy::Any, ReviewBy::Off)] {
-        let mut setup = Setup::new();
-        setup.settings.land.clear();
-        setup.settings.review_by = before;
-        setup
-            .world
-            .state()
-            .issues
-            .get_mut(&id())
-            .unwrap()
-            .labels
-            .push("small".into());
-        setup.drive();
-        setup.world.state().pulls.get_mut(&id()).unwrap().review_requested = true;
-        setup.settings.review_by = after;
-        setup.drive();
-        assert_eq!(setup.world.state().asked.len(), 1);
-        assert_eq!(setup.item().stage, Stage::Landing);
-    }
 }
