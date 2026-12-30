@@ -164,6 +164,8 @@ pub struct Item {
     pub off_default: bool,
     /// Drafts of this version that failed since the issue was last labelled.
     pub failed_drafts: u32,
+    /// Drafts in a row that changed nothing without claiming the work was done.
+    pub empty_drafts: u32,
     /// What the draft was not at fault for: the code moved on, or a person wants it otherwise. The first of each costs no
     /// attempt.
     pub excused: Vec<Draft>,
@@ -263,6 +265,7 @@ impl Item {
             base_change: None,
             off_default: false,
             failed_drafts: 0,
+            empty_drafts: 0,
             refused_drafts: 0,
             excused: vec![],
             writer: None,
@@ -331,6 +334,7 @@ impl Item {
                 findings: None,
                 content_refused: None,
                 failed_drafts: 0,
+                empty_drafts: 0,
                 refused_drafts: 0,
                 turned_down: vec![],
                 given_up: item.turned_down.iter().map(|one| one.findings.clone()).collect(),
@@ -347,6 +351,7 @@ impl Item {
                 },
             ) => Ok(Self {
                 answers: answers.clone(),
+                empty_drafts: 0,
                 head: Some(head.clone()),
                 no_change: *files == 0,
                 no_verdict: vec![],
@@ -462,6 +467,10 @@ impl Item {
                     });
                     Self {
                         failed_drafts: item.failed_drafts + u32::from(excused.is_none()),
+                        empty_drafts: match what {
+                            Some(Draft::Empty) => item.empty_drafts + 1,
+                            _ => 0,
+                        },
                         excused: item.excused.iter().copied().chain(excused).collect(),
                         writer: None,
                         head: None,

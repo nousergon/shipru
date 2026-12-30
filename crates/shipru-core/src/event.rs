@@ -131,6 +131,8 @@ pub enum Unreviewed {
 pub enum StopReason {
     /// The drafts used every attempt.
     OutOfAttempts,
+    /// Two writers in a row changed nothing.
+    Unwritable,
     /// Too many reviews in a row turned it down, and for Shipru's own work also the version that replaced it.
     TurnedDown,
     /// No configured agent may take it.
