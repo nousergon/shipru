@@ -194,6 +194,28 @@ fn a_setting_replaces_the_writers_job() {
     );
 }
 
+fn with_headers(act: &str) -> Setup {
+    let mut setup = Setup::new(act, "Done");
+    setup
+        .agent()
+        .env
+        .push(("HEADERS".into(), "x-key: made-up-key-123456\nx-job: {job}".into()));
+    setup
+}
+
+#[test]
+fn an_agent_sends_a_literal_job_placeholder() {
+    let setup =
+        with_headers(r#"echo "$HEADERS" | tail -n 1 | grep -qx 'x-job: writer o/r#7' && echo three >> kept.txt"#);
+    setup.written();
+}
+
+#[test]
+fn a_draft_leaks_one_line_of_an_agents_variable() {
+    let setup = with_headers(r#"echo "$HEADERS" | head -n 1 > notes.txt"#);
+    assert_eq!(fault(setup.write()).0, Fault::Draft(Draft::Forbidden));
+}
+
 #[test]
 fn a_reviewer_gets_the_writers_job() {
     let mut setup = Setup::new("echo three >> kept.txt", r#"{\"verdict\":\"pass\"}"#);

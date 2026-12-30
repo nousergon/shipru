@@ -88,6 +88,14 @@ pub struct Program {
     pub is_pi: bool,
 }
 
+impl Program {
+    fn env_for(&self, job: &str) -> impl Iterator<Item = (String, String)> {
+        self.env
+            .iter()
+            .map(move |(name, value)| (name.clone(), value.replace("{job}", job)))
+    }
+}
+
 /// A sign-in the agent keeps in a file. It gets a copy, and what it renews there is kept.
 #[derive(Debug, Clone)]
 pub struct SignInFile {
@@ -254,7 +262,7 @@ impl<S: Source> Workshop for Shop<S> {
             );
         }
         // A sign-in may be renewed meanwhile, and the old one may still work.
-        let secrets = RefCell::new(self.secrets(id, writer, &room));
+        let secrets = RefCell::new(self.secrets(id, writer, Role::Writer, &room));
         let (title, name) = (&issue.title, id.issue());
         let message = format!("{title}\n\nFor {name}\n\nWritten-by: {writer}");
         let says_done = |text: &str| {
@@ -269,12 +277,12 @@ impl<S: Source> Workshop for Shop<S> {
                 return None;
             }
             let mut secrets = secrets.borrow_mut();
-            secrets.extend(self.secrets(id, writer, &room));
+            secrets.extend(self.secrets(id, writer, Role::Writer, &room));
             further(rules, &Self::answers(answers, &secrets), answers.len())
         };
         let (work, answer) = self.ask(id, writer, &room, prompt, (Role::Writer, &further), budget);
         let mut secrets = secrets.into_inner();
-        secrets.extend(self.secrets(id, writer, &room));
+        secrets.extend(self.secrets(id, writer, Role::Writer, &room));
         let answer = answer.map_err(|failure| Self::hide_refusal(failure, &secrets));
         let result = answer.and_then(|(text, answers)| {
             let answered = |change| Change {
@@ -420,9 +428,9 @@ impl<S: Source> Workshop for Shop<S> {
             Err(failure) => return Session::failed(failure),
         };
 
-        let mut secrets = self.secrets(id, reviewer, &room);
+        let mut secrets = self.secrets(id, reviewer, Role::Reviewer, &room);
         let (mut work, answer) = self.ask(id, reviewer, &room, prompt, (Role::Reviewer, &once_more), budget);
-        secrets.extend(self.secrets(id, reviewer, &room));
+        secrets.extend(self.secrets(id, reviewer, Role::Reviewer, &room));
         let safe = |text: &String| !secrets.iter().any(|secret| text.contains(secret));
         let answer = answer.map_err(|failure| Self::hide_refusal(failure, &secrets));
         let result = answer.and_then(|(text, mut answers)| {
@@ -666,13 +674,33 @@ impl<S: Source> Shop<S> {
         Ok(())
     }
 
+    fn agent_job(&self, id: &ItemId, role: Role) -> (String, String) {
+        let label = if self.command_folder("compare") {
+            "compare"
+        } else if role == Role::Writer {
+            "writer"
+        } else {
+            "reviewer"
+        };
+        job(label, &id.to_string())
+    }
+
     /// What an agent is given and nobody else may see: what its model needs, and the project's variables. It can read
     /// these, so it could repeat them.
-    fn secrets(&self, id: &ItemId, agent: &str, room: &Room) -> Vec<String> {
+    fn secrets(&self, id: &ItemId, agent: &str, role: Role, room: &Room) -> Vec<String> {
         let Some(program) = self.programs.get(agent) else {
             return vec![];
         };
-        let mut secrets: Vec<String> = program.env.iter().map(|(_, value)| value.clone()).collect();
+        let mut secrets = Vec::new();
+        for (_, value) in program.env_for(&self.agent_job(id, role).1) {
+            if value.contains('\n') {
+                // Redact the whole value before a line can break up the match.
+                secrets.push(value.clone());
+                secrets.extend(value.lines().map(str::to_owned));
+            } else {
+                secrets.push(value);
+            }
+        }
         // The agent may have renewed its own copy, and ours may have been renewed by another session.
         let copies = program.sign_in.iter();
         for text in copies
@@ -975,16 +1003,10 @@ impl<S: Source> Shop<S> {
             Err(error) => return (None, Err(error.into())),
         };
         let writes = role == Role::Writer;
-        let label = if self.command_folder("compare") {
-            "compare"
-        } else if writes {
-            "writer"
-        } else {
-            "reviewer"
-        };
+        let job = self.agent_job(id, role);
         let mut env = self.env(id);
-        env.extend_from_slice(&program.env);
-        env.push(job(label, &id.to_string()));
+        env.extend(program.env_for(&job.1));
+        env.push(job);
         let tools = [self.tools(id), program.places.clone()].concat();
         let sandbox = Sandbox {
             code: &room.code,
