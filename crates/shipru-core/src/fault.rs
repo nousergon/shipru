@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::spec::section;
+use crate::spec::{heading, section};
 
 /// Whose fault a failure is, which decides what happens next. There is no
 /// "unknown": code that can't say whose fault it is doesn't compile.
@@ -91,6 +91,8 @@ pub enum Draft {
 pub enum Issue {
     /// It does not say how to tell that it is done.
     NoAcceptance,
+    /// A label asks for a section that is missing or empty.
+    NoSection,
     /// Its text changed after someone with write access labelled it.
     ChangedAfterLabel,
     /// Someone without write access labelled it.
@@ -103,6 +105,10 @@ impl Issue {
     pub fn words(self) -> &'static str {
         match self {
             Self::NoAcceptance => "the issue has no \"Acceptance\" section that says how to tell it is done",
+            Self::NoSection => {
+                "one of the issue's labels asks for a section that is missing or empty. \
+                 `sections` in Shipru's settings says which"
+            }
             Self::ChangedAfterLabel => "its words were changed after it was labelled",
             Self::LabelledByStranger => "whoever labelled it may not change this repository",
             Self::FileMissing => {
@@ -114,9 +120,17 @@ impl Issue {
 
     /// What an issue's text has to have before an agent is paid to work on it.
     pub fn missing_from(body: &str) -> Option<Self> {
-        let filled = section(body, |title| title.contains("acceptance"))
-            .is_some_and(|mut lines| lines.any(|line| !line.is_empty()));
-        (!filled).then_some(Self::NoAcceptance)
+        Self::NoAcceptance.missing(body, |title| title.contains("acceptance"))
+    }
+
+    pub fn missing_section(body: &str, name: &str) -> Option<Self> {
+        let name = heading(name);
+        Self::NoSection.missing(body, |title| !name.is_empty() && title == name)
+    }
+
+    fn missing(self, body: &str, fits: impl Fn(&str) -> bool) -> Option<Self> {
+        let filled = section(body, fits).is_some_and(|mut lines| lines.any(|line| !line.is_empty()));
+        (!filled).then_some(self)
     }
 }
 

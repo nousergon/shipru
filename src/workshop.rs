@@ -54,6 +54,8 @@ const NAMED: usize = 20;
 const SECRET: usize = 16;
 /// How a writer says that there is nothing to change.
 const DONE: &str = "ALREADY DONE";
+/// In an agent's home folder. Read before each command that its model runs, so that `env` shows no key to the model.
+pub(crate) const FORGET: &str = ".forget";
 /// The largest report of a check that is read.
 const REPORT: u64 = 64 * 1024 * 1024;
 
@@ -999,6 +1001,11 @@ impl<S: Source> Shop<S> {
                 return (None, Err(error.into()));
             }
         }
+        // Not the project's own: the tests that the model runs need those, and `PATH` may be one.
+        let names: Vec<_> = program.env.iter().map(|(name, _)| name.as_str()).collect();
+        if let Err(error) = room.put(Path::new(FORGET), &format!("unset {}\n", names.join(" "))) {
+            return (None, Err(error.into()));
+        }
         let signed_in = match program.sign_in.as_ref().map(|sign_in| sign_in.lend(room)).transpose() {
             Ok(signed_in) => signed_in,
             Err(error) => return (None, Err(error.into())),
@@ -1008,6 +1015,9 @@ impl<S: Source> Shop<S> {
         let mut env = self.env(id);
         env.extend(program.env_for(&job.1));
         env.push(job);
+        // Claude Code reads the file that this names. Pi's settings name it too, and Codex keeps keys back by itself.
+        let forget = room.home.join(FORGET);
+        env.push(("CLAUDE_ENV_FILE".into(), forget.to_string_lossy().into_owned()));
         let tools = [self.tools(id), program.places.clone()].concat();
         let sandbox = Sandbox {
             code: &room.code,

@@ -8,6 +8,8 @@ folder = "shipru-data"
 # held_label = "for-a-person"
 # These labels go from an issue to its pull request, for rules of yours on GitHub that look for them there.
 # pull_labels = ["easy", "hard"]
+# An issue with one of these labels must have text under the heading named for it.
+# sections = { "hard" = "Why hard" }
 # On a pull request that Shipru didn't open, it asks for one review, which comes as a comment. Put it on again for another.
 # A model never reviews what its own family wrote, and these words in a branch, a text or a commit tell which that is.
 # review_label = "ready-for-review"
