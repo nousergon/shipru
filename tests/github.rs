@@ -263,6 +263,8 @@ fn a_merge_of_something_other_than_the_checked_commit() {
                     json!({ "data": { "repository": { "squashMergeAllowed": true, "pullRequests": pulls } } }),
                 )
             }
+            "GET /repos/o/r" => (200, json!({ "default_branch": "main" })),
+            "GET /repos/o/r/rules/branches/main?per_page=100" => (200, json!([])),
             _ => (200, json!({})),
         }),
     );
@@ -358,6 +360,7 @@ fn a_change_that_goes_around_the_merge_queue() {
                 let about = json!({ "squashMergeAllowed": true, "pullRequests": pulls });
                 (200, json!({ "data": { "repository": about } }))
             }
+            "GET /repos/o/r" => (200, json!({ "default_branch": "main" })),
             "GET /repos/o/r/rules/branches/main?per_page=100" => (200, json!([{ "type": "merge_queue" }])),
             _ => (200, json!({})),
         }),
@@ -386,33 +389,117 @@ fn blocked_on(
     base: [&str; 2],
     reviews: Value,
 ) -> Result<Option<Blocked>, Trouble> {
-    let [then, now] = base.map(|conclusion| {
-        let check = json!({ "name": "lint", "conclusion": conclusion });
-        json!({ "statusCheckRollup": { "contexts": { "nodes": [check] } } })
-    });
     let check = json!({ "name": "lint", "conclusion": "FAILURE", "databaseId": 3, "required": required });
-    let checks = json!({ "contexts": { "nodes": [check] } });
-    let commits = json!({ "nodes": [{ "commit": { "oid": "c9", "statusCheckRollup": checks } }] });
     let node = json!({
-        "mergeable": mergeable, "mergeStateStatus": state, "commits": commits, "timelineItems": { "nodes": [last] },
+        "mergeable": mergeable, "mergeStateStatus": state, "timelineItems": { "nodes": [last] },
         "latestOpinionatedReviews": { "nodes": reviews },
     });
+    with_checks(node, vec![("c9", json!([check]))], base, json!([]))
+}
+
+fn with_checks(
+    mut node: Value,
+    pages: Vec<(&'static str, Value)>,
+    base: [&str; 2],
+    rules: Value,
+) -> Result<Option<Blocked>, Trouble> {
+    let [then, now] = base.map(|conclusion| {
+        let check = json!({ "name": "lint", "conclusion": conclusion });
+        json!({ "statusCheckRollup": { "contexts": { "nodes": [check], "pageInfo": { "hasNextPage": false } } } })
+    });
+    node["baseRefOid"] = json!("base");
     let setup = Setup::new(
         SignIn::Token("t".into()),
         Box::new(move |what, body| match what {
-            "POST /graphql" if body["variables"]["pull"] == "P9" => (
-                200,
-                json!({ "data": { "viewer": { "login": "shipru[bot]" }, "node": node } }),
-            ),
+            "POST /graphql" if body["variables"]["pull"] == "P9" => {
+                let page = match body["variables"]["after"].as_str() {
+                    None => 0,
+                    Some("next") => 1,
+                    Some(other) => panic!("{other}"),
+                };
+                let (oid, checks) = &pages[page];
+                let info = json!({ "hasNextPage": page + 1 < pages.len(), "endCursor": "next" });
+                let rollup = json!({ "contexts": { "nodes": checks, "pageInfo": info } });
+                let mut node = node.clone();
+                node["commits"] = json!({ "nodes": [{ "commit": { "oid": oid, "statusCheckRollup": rollup } }] });
+                (
+                    200,
+                    json!({ "data": { "viewer": { "login": "shipru[bot]" }, "node": node } }),
+                )
+            }
+            "POST /graphql" if body["variables"]["base"] == "base" => {
+                // On the newest code, lint is on the second page.
+                let info = json!({ "hasNextPage": true, "endCursor": "newer" });
+                let first =
+                    json!({ "oid": "new", "statusCheckRollup": { "contexts": { "nodes": [], "pageInfo": info } } });
+                (
+                    200,
+                    json!({ "data": { "repository": { "then": then, "now": { "target": first } } } }),
+                )
+            }
+            "POST /graphql" if body["variables"]["base"] == "new" && body["variables"]["after"] == "newer" => {
+                (200, json!({ "data": { "repository": { "then": now } } }))
+            }
             "POST /graphql" => {
                 let pulls = json!({ "nodes": [pull(9, "OPEN", None, false)] });
-                let about = json!({ "pullRequests": pulls, "then": then, "now": { "target": now } });
-                (200, json!({ "data": { "repository": about } }))
+                (200, json!({ "data": { "repository": { "pullRequests": pulls } } }))
             }
-            _ => (200, json!("unused import")),
+            "GET /repos/o/r" => (200, json!({ "default_branch": "main" })),
+            "GET /repos/o/r/rules/branches/main?per_page=100" => (200, rules.clone()),
+            "GET /repos/o/r/branches/main" => (200, json!({})),
+            "GET /repos/o/r/actions/jobs/3/logs" => (200, json!("unused import")),
+            other => panic!("{other}"),
         }),
     );
     (&setup.github).blocked(&id(), "c9")
+}
+
+fn lint(pages: Vec<(&'static str, Value)>) -> Option<Blocked> {
+    let checks = json!([{ "context": "lint" }, { "context": VERDICT }]);
+    let rules = json!([
+        { "type": "required_status_checks", "parameters": { "required_status_checks": checks } },
+        { "type": "workflows" },
+    ]);
+    with_checks(json!({ "mergeable": "MERGEABLE" }), pages, ["SUCCESS"; 2], rules).unwrap()
+}
+
+#[test]
+fn an_optional_check_stands_in_for_a_required_one_of_the_same_name() {
+    let checks = json!([{ "name": "lint", "required": false, "conclusion": "SUCCESS" }]);
+    assert_eq!(lint(vec![("c9", checks)]), Some(Blocked::Pending));
+}
+
+#[test]
+fn a_required_check_on_the_second_page_is_missed() {
+    let first = json!(vec![
+        json!({ "name": "workflow", "required": false, "conclusion": null });
+        100
+    ]);
+    let after = |conclusion| {
+        let second = json!([
+            { "name": "lint", "required": true, "conclusion": conclusion },
+            { "name": VERDICT, "required": true, "conclusion": null },
+        ]);
+        lint(vec![("c9", first.clone()), ("c9", second)])
+    };
+    for conclusion in ["SUCCESS", "NEUTRAL", "SKIPPED"] {
+        assert_eq!(after(conclusion), None);
+    }
+    assert!(matches!(after("FAILURE"), Some(Blocked::Draft(Draft::CheckFailed, _))));
+}
+
+#[test]
+fn another_commits_checks_or_conflict_count_for_this_one() {
+    for pulls in [json!([]), json!([pull(8, "OPEN", None, false)])] {
+        let setup = Setup::with(Value::Null, pulls);
+        assert_eq!((&setup.github).blocked(&id(), "c9").unwrap(), Some(Blocked::Pending));
+    }
+    let node = json!({ "mergeable": "CONFLICTING" });
+    let pages = vec![("c9", json!([])), ("c8", json!([]))];
+    assert_eq!(
+        with_checks(node, pages, ["SUCCESS"; 2], json!([])).unwrap(),
+        Some(Blocked::Pending)
+    );
 }
 
 #[test]
@@ -429,6 +516,11 @@ fn a_change_that_can_not_merge_looks_like_one_that_waits() {
     assert!(detail.contains("lint") && detail.contains("unused import"), "{detail}");
     assert_eq!(blocked("MERGEABLE", "BEHIND", false), Some(Blocked::Behind));
     assert_eq!(blocked("MERGEABLE", "BLOCKED", false), None);
+    assert_eq!(blocked("UNKNOWN", "BLOCKED", false), Some(Blocked::Pending));
+    assert!(matches!(
+        blocked("UNKNOWN", "BLOCKED", true),
+        Some(Blocked::Draft(Draft::CheckFailed, _))
+    ));
 }
 
 #[test]

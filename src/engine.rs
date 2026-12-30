@@ -196,7 +196,7 @@ pub trait Hub: Sync {
 
     /// Marks the pull request as waiting for a person, if the settings have a label for that.
     fn hand_over(&self, id: &ItemId) -> Result<(), Trouble>;
-    /// What keeps this commit from ever merging, if anything does. A person who asks for changes is such a thing.
+    /// What keeps this commit from merging, if anything does. A person who asks for changes is such a thing.
     fn blocked(&self, id: &ItemId, head: &str) -> Result<Option<Blocked>, Trouble>;
     /// What people who may change the repository asked for on the pull request, oldest first, until they take it back.
     fn wishes(&self, id: &ItemId) -> Result<Vec<String>, Trouble>;
@@ -304,9 +304,11 @@ pub struct Settings {
     pub reviews: usize,
 }
 
-/// Why GitHub will not merge a change, however long we wait.
+/// Why GitHub will not merge a change yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Blocked {
+    /// GitHub has yet to show this commit or finish its checks.
+    Pending,
     Draft(Draft, String),
     /// It lacks the newest code, and the repository's rules ask for that.
     Behind,
@@ -861,8 +863,19 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                     return self.stop(id, item, StopReason::TakenOver);
                 }
                 let workflows = self.changes_workflows(id, head)?;
-                if !workflows && !self.publish(id, &issue, head, false)? {
-                    return self.stop(id, item, StopReason::TakenOver);
+                if !workflows {
+                    if !self.publish(id, &issue, head, false)? {
+                        return self.stop(id, item, StopReason::TakenOver);
+                    }
+                    match self.blocked(id, head)? {
+                        Some(Blocked::Draft(what, detail)) => {
+                            let fault = Fault::Draft(what);
+                            return Err(Interrupted::Failed(Failure { fault, detail }, None));
+                        }
+                        Some(Blocked::Behind) => return self.catch_up(id, item, head),
+                        Some(Blocked::Pending) => return Ok(Next::Later),
+                        Some(Blocked::TakenOver) | None => {}
+                    }
                 }
                 self.review(id, item, &issue, head, workflows)
             }
@@ -927,7 +940,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                     },
                 )?;
                 let held = held.map_err(|failure| Interrupted::Failed(failure, None))?;
-                let blocked = self.hub.blocked(id, head)?;
+                let blocked = self.blocked(id, head)?.filter(|why| *why != Blocked::Pending);
                 // What comes next is another commit, and GitHub would merge that one before anyone reviewed it.
                 if blocked.is_some() && !self.let_go(id, item)? {
                     return Ok(Next::Again);
@@ -938,16 +951,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                         return Err(Interrupted::Failed(Failure { fault, detail }, None));
                     }
                     Some(Blocked::Behind) if land && held.is_empty() => {
-                        if item.caught_up == CATCH_UPS {
-                            return self.stop(id, item, StopReason::Outpaced);
-                        }
-                        let newer = self.workshop.catch_up(id, head);
-                        let newer = newer.map_err(|failure| Interrupted::Failed(failure, None))?;
-                        if newer == head {
-                            return Ok(Next::Later);
-                        }
-                        self.record(id, &Event::CaughtUp { head: newer })?;
-                        return Ok(Next::Again);
+                        return self.catch_up(id, item, head);
                     }
                     Some(Blocked::TakenOver) if land && held.is_empty() => {
                         return self.stop(id, item, StopReason::TakenOver);
@@ -981,6 +985,26 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 Ok(Next::Finished)
             }
         }
+    }
+
+    fn blocked(&self, id: &ItemId, head: &str) -> Result<Option<Blocked>, Trouble> {
+        self.hub.blocked(id, head).map_err(|error| Trouble {
+            what: error.what,
+            detail: "Could not check the pull request in Engine::blocked".into(),
+        })
+    }
+
+    fn catch_up(&self, id: &ItemId, item: &Item, head: &str) -> Result<Next, Interrupted> {
+        if item.caught_up == CATCH_UPS {
+            return self.stop(id, item, StopReason::Outpaced);
+        }
+        let newer = self.workshop.catch_up(id, head);
+        let newer = newer.map_err(|failure| Interrupted::Failed(failure, None))?;
+        if newer == head {
+            return Ok(Next::Later);
+        }
+        self.record(id, &Event::CaughtUp { head: newer })?;
+        Ok(Next::Again)
     }
 
     fn draft(&self, id: &ItemId, item: &Item, issue: &Issue) -> Result<Next, Interrupted> {
@@ -1679,7 +1703,7 @@ fn explain(why: StopReason, last: &str) -> String {
             "Finish it by hand",
         ),
         StopReason::Outpaced => (
-            "the code changed again before each review of it ended",
+            "the code kept changing faster than this draft could catch up",
             "Turn on GitHub's merge queue, which needs no such race",
         ),
         StopReason::Unready => ("a review of this change would be wasted", "Correct that"),
