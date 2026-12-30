@@ -972,15 +972,17 @@ impl<S: Source> Shop<S> {
                 return (None, Err(error.into()));
             }
         }
+        let mut env = self.env(id);
+        env.extend_from_slice(&program.env);
         let mut forget = String::new();
-        for (name, _) in &program.env {
+        for (name, _) in &env {
             // Only shell variable names can go into a command.
             if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
                 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
             {
                 let failure = Failure {
                     fault: Fault::Ours(Ours::AgentStopped),
-                    detail: "invalid shell variable name in the agent's settings".into(),
+                    detail: "invalid shell variable name in the project or agent settings".into(),
                 };
                 return (None, Err(failure));
             }
@@ -1001,8 +1003,6 @@ impl<S: Source> Shop<S> {
         } else {
             "reviewer"
         };
-        let mut env = self.env(id);
-        env.extend_from_slice(&program.env);
         env.push(job(label, &id.to_string()));
         // Claude Code reads this file. Pi's settings name it too, and Codex keeps keys back by itself.
         let forget = room.home.join(FORGET);
@@ -1014,7 +1014,6 @@ impl<S: Source> Shop<S> {
             home: &room.home,
             tools: &tools,
             net: Net::Hosts(&program.hosts),
-            // With the project's own, so that it can run the tests.
             env: &env,
         };
         let digest = Sha256::digest(&prompt);

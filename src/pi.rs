@@ -122,7 +122,8 @@ mod tests {
     #[test]
     fn env_shows_the_routers_key_to_the_model() {
         let [_, (_, settings)] = files("http://router/v1", Some("KEY"), None, "openai", "m", None);
-        assert!(settings.contains(r#""shellCommandPrefix":". ~/.forget""#), "{settings}");
+        let settings: serde_json::Value = serde_json::from_str(&settings).unwrap();
+        assert_eq!(settings["shellCommandPrefix"], format!(". ~/{FORGET}"));
     }
 
     #[test]

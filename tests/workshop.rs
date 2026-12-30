@@ -195,22 +195,31 @@ fn a_setting_replaces_the_writers_job() {
 }
 
 #[test]
-fn a_command_of_the_model_sees_the_agents_key() {
+fn a_command_of_the_model_sees_agent_or_project_keys() {
     let mut setup = Setup::new(
-        r#"( . "$CLAUDE_ENV_FILE" && [ -z "${KEY+x}" ] ) && [ -n "$KEY" ] && . ~/.forget && echo three >> kept.txt"#,
+        r#"( . "$CLAUDE_ENV_FILE" && [ -z "${KEY+x}${PROJECT_KEY+x}" ] ) &&
+            [ -n "$KEY" ] && [ -n "$PROJECT_KEY" ] && echo three >> kept.txt"#,
         "Done",
     );
     setup.agent().env.push(("KEY".into(), "made-up-key-123456".into()));
+    setup.shop.projects.get_mut("o/r").unwrap().env = vec![("PROJECT_KEY".into(), "made-up-key-654321".into())];
     setup.written();
 }
 
 #[test]
 fn a_variable_name_puts_a_command_in_the_agents_home() {
-    let mut setup = Setup::new("echo three >> kept.txt", "Done");
-    setup.agent().env.push(("KEY; echo bad".into(), "value".into()));
-    let (what, detail) = fault(setup.write());
-    assert_eq!(what, Fault::Ours(Ours::AgentStopped));
-    assert!(!detail.contains("echo bad"));
+    for project in [false, true] {
+        let mut setup = Setup::new("echo three >> kept.txt", "Done");
+        let env = if project {
+            &mut setup.shop.projects.get_mut("o/r").unwrap().env
+        } else {
+            &mut setup.agent().env
+        };
+        env.push(("KEY; echo bad".into(), "value".into()));
+        let (what, detail) = fault(setup.write());
+        assert_eq!(what, Fault::Ours(Ours::AgentStopped));
+        assert!(!detail.contains("echo bad"));
+    }
 }
 
 #[test]
