@@ -382,7 +382,7 @@ impl Github {
             return Ok(None);
         };
         let stranger = self.stranger(id, label, &issue.user_content_edits, &issue.timeline_items)?;
-        Ok(stranger.or_else(|| shipru_core::Issue::missing_from(&issue.body)))
+        Ok(stranger.or_else(|| shipru_core::Issue::missing_acceptance(&issue.body)))
     }
 
     /// Whether somebody who may not change the repository labelled it, or changed its words since.

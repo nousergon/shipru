@@ -281,6 +281,8 @@ pub struct Settings {
     pub repos: Vec<String>,
     /// The most urgent first.
     pub priority_labels: Vec<String>,
+    /// The section each label asks for.
+    pub sections: BTreeMap<String, String>,
     /// Tried in order.
     pub writers: Vec<Agent>,
     /// Puts them in another order for each issue.
@@ -816,15 +818,16 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         }
 
         // Once the change is reviewed, new words in the issue no longer matter.
-        if let Some(why) = issue.problem.filter(|_| item.stage != Stage::Landing) {
-            let fault = Fault::Issue(why);
-            return Err(Interrupted::Failed(
-                Failure {
-                    fault,
-                    detail: String::new(),
-                },
-                None,
-            ));
+        if item.stage != Stage::Landing {
+            if let Some(why) = issue.problem {
+                return self.stop(id, item, StopReason::Issue(why));
+            }
+            if let Some(heading) =
+                shipru_core::Issue::missing_section(&issue.body, &issue.labels, &self.settings.sections)
+            {
+                let why = StopReason::Issue(shipru_core::Issue::NoSection);
+                return self.stop_with_advice(id, item, why, Some(&format!("Fill in the \"{heading}\" section")));
+            }
         }
 
         // GitHub keeps them, so no restart, new label or later draft loses one.
@@ -1089,7 +1092,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         if let Some(lacks) = unready.map_err(|failure| Interrupted::Failed(failure, None))? {
             let why = StopReason::Unready;
             let mark = format!("unready-{}-{head}", item.label);
-            return self.say_stop(id, item, why, &mark, &explain(why, &format!(" {lacks}")));
+            return self.say_stop(id, item, why, &mark, &explain(why, &format!(" {lacks}"), None));
         }
         let families = match &item.offered {
             Some(families) => Some(families.clone()),
@@ -1438,7 +1441,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         reason: &str,
     ) -> Result<Next, Interrupted> {
         let why = StopReason::VerdictRefused;
-        let text = explain(why, &format!("\n\n{}", refused(reason)));
+        let text = explain(why, &format!("\n\n{}", refused(reason)), None);
         let mark = format!("verdict-refused-{head}-{pull}");
         self.say_stop(id, item, why, &mark, &text)
     }
@@ -1486,7 +1489,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             };
             format!("This version gets no further review.{last}\n\n{instead}")
         } else {
-            explain(why, &last)
+            explain(why, &last, advice)
         };
         self.say_stop(id, item, why, &format!("stopped-{}", item.label), &text)
     }
@@ -1646,7 +1649,7 @@ const ANEW: &str = "Reviews turned this version down as often as they may, so an
                     think that a finding is wrong, push nothing, remove the label and add it again: then a reviewer who has \
                     not judged this commit does.";
 
-fn explain(why: StopReason, last: &str) -> String {
+fn explain(why: StopReason, last: &str, advice: Option<&str>) -> String {
     let (what, next) = match why {
         StopReason::OutOfAttempts => ("every draft failed", "Make the issue clearer or smaller"),
         StopReason::TurnedDown => (
@@ -1677,7 +1680,7 @@ fn explain(why: StopReason, last: &str) -> String {
             "Turn on GitHub's merge queue, which needs no such race",
         ),
         StopReason::Unready => ("a review of this change would be wasted", "Correct that"),
-        StopReason::Issue(why) => (why.words(), "Correct that"),
+        StopReason::Issue(why) => (why.words(), advice.unwrap_or("Correct that")),
     };
     format!("Shipru stopped because {what}.{last}\n\n{next}, or remove the label and add it again to retry.")
 }

@@ -63,6 +63,8 @@ pub struct Config {
     /// These go from an issue to its pull request.
     #[serde(default)]
     pull_labels: Vec<String>,
+    #[serde(default)]
+    sections: BTreeMap<String, String>,
     /// On a pull request of anybody else, it asks for one review of it, as a comment.
     review_label: Option<String>,
     /// A program and its arguments that gets the verdict on each pull request, as when it has to come from an account of its
@@ -388,6 +390,11 @@ impl Config {
 
     fn checked(self) -> Result<Self, Error> {
         let config = self;
+        for (label, heading) in &config.sections {
+            if label.trim().is_empty() || heading.trim().is_empty() || heading.contains(['\n', '\r']) {
+                return Err(wrong("sections needs a label and a heading on one line"));
+            }
+        }
         for name in config.roles.write.iter().chain(&config.roles.review) {
             config.agent(name)?;
         }
@@ -575,6 +582,7 @@ impl Config {
     pub fn settings(&self) -> Result<Settings, Error> {
         Ok(Settings {
             priority_labels: self.priority_labels.clone(),
+            sections: self.sections.clone(),
             repos: self.works_on().map(str::to_lowercase).collect(),
             writers: self.writers(&[])?,
             reviewers: self.with_limits(&self.roles.review)?,

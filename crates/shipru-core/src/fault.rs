@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::spec::section;
@@ -91,6 +93,8 @@ pub enum Draft {
 pub enum Issue {
     /// It does not say how to tell that it is done.
     NoAcceptance,
+    /// A label asks for a section that is missing or empty.
+    NoSection,
     /// Its text changed after someone with write access labelled it.
     ChangedAfterLabel,
     /// Someone without write access labelled it.
@@ -103,6 +107,7 @@ impl Issue {
     pub fn words(self) -> &'static str {
         match self {
             Self::NoAcceptance => "the issue has no \"Acceptance\" section that says how to tell it is done",
+            Self::NoSection => "the issue lacks a filled section required by a label",
             Self::ChangedAfterLabel => "its words were changed after it was labelled",
             Self::LabelledByStranger => "whoever labelled it may not change this repository",
             Self::FileMissing => {
@@ -112,12 +117,30 @@ impl Issue {
         }
     }
 
-    /// What an issue's text has to have before an agent is paid to work on it.
-    pub fn missing_from(body: &str) -> Option<Self> {
-        let filled = section(body, |title| title.contains("acceptance"))
-            .is_some_and(|mut lines| lines.any(|line| !line.is_empty()));
-        (!filled).then_some(Self::NoAcceptance)
+    /// Every issue needs this section, whatever its labels.
+    pub fn missing_acceptance(body: &str) -> Option<Self> {
+        (!filled(body, |title| title.contains("acceptance"))).then_some(Self::NoAcceptance)
     }
+
+    pub fn missing_section<'a>(
+        body: &str,
+        labels: &[String],
+        sections: &'a BTreeMap<String, String>,
+    ) -> Option<&'a str> {
+        for (label, heading) in sections {
+            if labels.iter().any(|name| name.eq_ignore_ascii_case(label)) {
+                let wanted = heading.to_lowercase();
+                if !filled(body, |title| title == wanted) {
+                    return Some(heading);
+                }
+            }
+        }
+        None
+    }
+}
+
+fn filled(body: &str, fits: impl Fn(&str) -> bool) -> bool {
+    section(body, fits).is_some_and(|mut lines| lines.any(|line| !line.is_empty()))
 }
 
 #[cfg(test)]
@@ -139,10 +162,10 @@ mod tests {
     #[test]
     fn an_issue_that_never_says_when_it_is_done() {
         let missing = Some(Issue::NoAcceptance);
-        assert_eq!(Issue::missing_from("Please fix it"), missing);
-        assert_eq!(Issue::missing_from("## Acceptance\n\n## Notes\nlater"), missing);
+        assert_eq!(Issue::missing_acceptance("Please fix it"), missing);
+        assert_eq!(Issue::missing_acceptance("## Acceptance\n\n## Notes\nlater"), missing);
         assert_eq!(
-            Issue::missing_from("## Why\nx\n### Acceptance criteria\r\n\r\n- it works"),
+            Issue::missing_acceptance("## Why\nx\n### Acceptance criteria\r\n\r\n- it works"),
             None
         );
     }

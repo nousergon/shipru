@@ -13,6 +13,7 @@ use std::{
 
 use shipru::{
     alert::Alerts,
+    config::Config,
     engine::{
         Agent, Blocked, Change, Delivery, Engine, Failure, Hub, Issue, Next, Offer, Pull, PullState, ReviewBy, Session,
         Settings, Told, Trouble, Workshop,
@@ -439,6 +440,7 @@ fn settings() -> Settings {
     let agents = vec![agent("one", "red"), agent("two", "blue"), agent("three", "green")];
     Settings {
         repos: vec!["acme/app".into()],
+        sections: BTreeMap::new(),
         priority_labels: vec!["P0".into(), "P1".into()],
         writers: agents[..2].to_vec(),
         choice: None,
@@ -881,6 +883,39 @@ fn a_verdict_refused_for_good_runs_the_program_once() {
         }
         assert_eq!(setup.item().stage, Stage::Reviewed);
     }
+}
+
+fn hard_issue(reason: &str) -> Setup {
+    let mut setup = Setup::new();
+    let example = include_str!("../shipru.example.toml").replace("# sections =", "sections =");
+    setup.settings.sections = Config::read(&example).unwrap().settings().unwrap().sections;
+    {
+        let mut state = setup.world.state();
+        let issue = state.issues.get_mut(&id()).unwrap();
+        issue.labels.push("Hard".into());
+        issue.body = format!("{reason}\n## Acceptance\nIt works.");
+    }
+    setup.drive();
+    setup
+}
+
+#[test]
+fn a_hard_issue_starts_without_a_reason_or_never_says_what_is_missing() {
+    let setup = hard_issue("## Why hard later\nSomething else.");
+    assert_eq!((setup.item().stage, setup.world.state().drafts), (Stage::Stopped, 0));
+    assert!(setup.world.state().comments[0].contains("Why hard"));
+}
+
+#[test]
+fn an_empty_reason_for_a_hard_issue_borrows_the_next_section() {
+    let setup = hard_issue("## Why hard\n  ");
+    assert_eq!((setup.item().stage, setup.world.state().drafts), (Stage::Stopped, 0));
+}
+
+#[test]
+fn a_hard_issue_with_a_reason_never_starts() {
+    let setup = hard_issue("### Why Hard:\r\nTwo writers can race.");
+    assert_eq!(setup.item().stage, Stage::Landed);
 }
 
 #[test]
