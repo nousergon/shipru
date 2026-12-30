@@ -830,7 +830,7 @@ fn a_workflow_that_an_earlier_draft_left_in_the_history_goes_unseen() {
     // GitHub refuses the push of any commit that touches one, unless it was told.
     setup.act("rm -r .github; echo new > new.txt");
     let second = setup.written().head;
-    assert_eq!(setup.shop.held(&setup.id, &second).unwrap(), [""; 0]);
+    assert_eq!(setup.shop.held(&setup.id, &Issue::default(), &second).unwrap(), [""; 0]);
     assert!(setup.shop.changes_workflows(&setup.id, &second).unwrap());
 }
 
@@ -1317,7 +1317,10 @@ fn a_draft_that_changes_what_every_other_check_uses() {
     );
 
     setup.act("echo more > a.lock");
-    let held = setup.shop.held(&setup.id, &setup.written().head).unwrap();
+    let held = setup
+        .shop
+        .held(&setup.id, &Issue::default(), &setup.written().head)
+        .unwrap();
     assert_eq!(held, ["a.lock"], "it merges by itself");
     // This draft built on the last one, but the install command never saw that.
     let seen = fs::read_to_string(setup.dir.path().join("shipru/installed/o/r/seen")).unwrap();
@@ -1377,14 +1380,20 @@ fn a_change_to_the_rules_that_merges_by_itself() {
         "Done",
     );
     let head = setup.written().head;
-    let held = setup.shop.held(&setup.id, &head).unwrap();
+    let issue = Issue {
+        title: "Fewer alarms".into(),
+        body: "It narrows an alarm.\nSo a person merges it.".into(),
+        labels: vec!["P1".into(), "by-hand".into()],
+        ..Issue::default()
+    };
+    let held = setup.shop.held(&setup.id, &issue, &head).unwrap();
     assert_eq!(held, [".github/dependabot.yml", "a/b.lock"]);
 
     // Left to a program. What decides who may merge isn't, whatever the settings say.
     setup.shop.projects.get_mut("o/r").unwrap().workflows = true;
     setup.act("mkdir .github/workflows; echo x > .github/workflows/ci.yml; echo x > .github/CODEOWNERS");
     let head = setup.written().head;
-    assert_eq!(setup.shop.held(&setup.id, &head).unwrap().len(), 4);
+    assert_eq!(setup.shop.held(&setup.id, &issue, &head).unwrap().len(), 4);
     let project = setup.shop.projects.get_mut("o/r").unwrap();
     let install = Install {
         command: "true".into(),
@@ -1393,12 +1402,12 @@ fn a_change_to_the_rules_that_merges_by_itself() {
     };
     project.install = Some(install);
     project.only_hold_command = vec!["*.yml".into(), ".github/workflows".into()];
-    let held = setup.shop.held(&setup.id, &head).unwrap();
+    let held = setup.shop.held(&setup.id, &issue, &head).unwrap();
     assert_eq!(held, [".github/CODEOWNERS", ".github/dependabot.yml", "a/b.lock"]);
 
     setup.act("rm -r .github a; echo x > new.txt");
     let head = setup.written().head;
-    assert!(setup.shop.held(&setup.id, &head).unwrap().is_empty());
+    assert!(setup.shop.held(&setup.id, &issue, &head).unwrap().is_empty());
 
     // No setting takes out what is always held, nor does another way to write its name.
     setup.act("rm new.txt; mkdir sub; echo x > Models.toml; echo x > sub/models.toml; echo x > other.txt");
@@ -1406,7 +1415,7 @@ fn a_change_to_the_rules_that_merges_by_itself() {
     let project = setup.shop.projects.get_mut("o/r").unwrap();
     project.always_held = vec![":(icase,glob)**/models.toml".into()];
     project.hold = vec![":(exclude,icase)*models.toml".into()];
-    let held = setup.shop.held(&setup.id, &head).unwrap();
+    let held = setup.shop.held(&setup.id, &issue, &head).unwrap();
     assert_eq!(held, ["Models.toml", "sub/models.toml"]);
     let project = setup.shop.projects.get_mut("o/r").unwrap();
     (project.always_held, project.hold) = (vec![], vec![]);
@@ -1417,12 +1426,23 @@ fn a_change_to_the_rules_that_merges_by_itself() {
     let mut command = |command: &[&str]| {
         let command = command.iter().map(ToString::to_string).collect();
         setup.shop.projects.get_mut("o/r").unwrap().hold_command = command;
-        setup.shop.held(&setup.id, &head).unwrap()
+        setup.shop.held(&setup.id, &issue, &head).unwrap()
     };
     let look = r#"files=$(git diff --name-only "$BASE...$HEAD") || exit; case $files in *$1*) echo "$1 in $REPO"; exit 1; esac"#;
     assert_eq!(command(&["/bin/sh", "-c", look, "sh", "new.txt"]), ["new.txt in o/r"]);
     assert!(command(&["/bin/sh", "-c", look, "sh", "other.txt"]).is_empty());
     assert_eq!(command(&["/bin/sh", "no-such-script"]).len(), 1);
+    // The words of the issue get to it too, or a change whose issue asks for a person merges by itself.
+    let asks = r#"grep -E "$1" "$ISSUE" && exit 1 || [ $? -eq 1 ]"#;
+    assert_eq!(
+        command(&["/bin/sh", "-c", asks, "sh", "a person merges"]),
+        ["So a person merges it."]
+    );
+    assert_eq!(
+        command(&["/bin/sh", "-c", asks, "sh", "^Labels:.* by-hand"]),
+        ["Labels: P1, by-hand"]
+    );
+    assert!(command(&["/bin/sh", "-c", asks, "sh", "something else"]).is_empty());
     // It reads what an agent wrote, so it must not be able to change what is merged.
     let write = "if git update-ref refs/heads/x $HEAD || git config a.b c; then exit 1; fi";
     assert!(command(&["/bin/sh", "-c", write]).is_empty());

@@ -62,6 +62,9 @@ pub struct Round {
     /// The reviewer awaiting a verdict.
     #[serde(skip)]
     judge: Option<String>,
+    /// When its last writer began, in milliseconds since 1970.
+    #[serde(skip)]
+    began: Option<u64>,
     /// Every version of its drafts, the one that counts last.
     #[serde(skip)]
     versions: Vec<Version>,
@@ -88,12 +91,18 @@ pub struct Reviewed {
     pub refused: bool,
     /// What a refusal said.
     pub findings: Option<String>,
+    /// When the draft's writer began, in milliseconds since 1970, and what it answered to the rules. Unknown for an
+    /// offered pull request.
+    pub began: Option<u64>,
+    pub answers: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 struct Version {
     head: String,
     model: String,
+    began: Option<u64>,
+    answers: String,
     files: u32,
     added: u32,
     removed: u32,
@@ -317,6 +326,7 @@ impl Round {
             sessions: vec![],
             reviews: vec![],
             judge: None,
+            began: None,
             versions: vec![],
             reviewing_since: None,
             again: false,
@@ -345,6 +355,8 @@ impl Round {
             first: false,
             refused: findings.is_some(),
             findings: findings.cloned(),
+            began: draft.and_then(|draft| draft.began),
+            answers: draft.map(|draft| draft.answers.clone()),
         });
     }
 
@@ -377,19 +389,22 @@ impl Round {
             Event::Started { wishes, anew, .. } => {
                 self.again |= *wishes > 0;
                 self.redone |= *anew;
+                self.began = Some(entry.at);
             }
             Event::Committed {
                 head,
                 files,
                 added,
                 removed,
-                ..
+                answers,
             } => {
                 self.drafts += 1;
                 let mut writers = self.sessions.iter().rev().filter(|work| work.role == Role::Writer);
                 self.counts(Version {
                     head: head.clone(),
                     model: writers.next().map(|work| work.agent.model.clone()).unwrap_or_default(),
+                    began: self.began,
+                    answers: answers.clone(),
                     files: *files,
                     added: *added,
                     removed: *removed,
@@ -1037,6 +1052,9 @@ mod tests {
             .map(|one| one.findings.as_deref())
             .collect();
         assert_eq!(said, [Some("a.rs:1: wrong"), None]);
+        // Which rules a writer had depends on when it began.
+        let began: Vec<_> = metrics.rounds[0].reviews.iter().map(|one| one.began).collect();
+        assert_eq!(began, [Some(1000), Some(9000)]);
     }
 
     #[test]

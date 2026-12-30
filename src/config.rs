@@ -152,7 +152,8 @@ struct Repository {
     hold: Vec<String>,
     /// A program and its arguments. It starts in a bare Git repository that it can only read, where the change is
     /// `$BASE...$HEAD`, and holds it for a person by failing. What it prints says why. `$REPO` is the
-    /// repository's name. It is no shell line, where a failure can go unseen.
+    /// repository's name, and the file `$ISSUE` holds the title, labels and text of the issue as they are now. It is no
+    /// shell line, where a failure can go unseen.
     #[serde(default)]
     hold_command: Vec<String>,
     /// Lets a draft change GitHub's workflow files. Nothing of it is pushed before a review, and a person merges it.
