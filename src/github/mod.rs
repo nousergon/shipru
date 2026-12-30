@@ -987,7 +987,7 @@ impl Hub for &Github {
         if let Some(run) = check["databaseId"].as_u64() {
             let path = format!("/repos/{}/actions/jobs/{run}/logs", id.repo());
             if let Ok(log) = self.http.text(&token, &path) {
-                let _ = write!(detail, " The end of its log:\n\n{}", tail(&log, LOG));
+                let _ = write!(detail, " From its log:\n\n{}", check_log(&log));
             }
         }
         Ok(Some(Blocked::Draft(Draft::CheckFailed, detail)))
@@ -1070,6 +1070,56 @@ fn hidden(mark: &str) -> String {
 
 fn shorten(text: &str, most: usize) -> String {
     text.chars().take(most).collect()
+}
+
+fn without_time(line: &str) -> &str {
+    let Some((time, rest)) = line.split_once("Z ") else {
+        return line;
+    };
+    let (seconds, fraction) = time.split_once('.').unwrap_or((time, "0"));
+    let shape = "0000-00-00T00:00:00";
+    if seconds.len() == shape.len()
+        && seconds
+            .bytes()
+            .zip(shape.bytes())
+            .all(|(c, want)| if want == b'0' { c.is_ascii_digit() } else { c == want })
+        && !fraction.is_empty()
+        && fraction.bytes().all(|c| c.is_ascii_digit())
+    {
+        rest
+    } else {
+        line
+    }
+}
+
+/// Cleanup can bury the failure. Keep the lead-up to each error, earliest first.
+fn check_log(log: &str) -> String {
+    let lines: Vec<_> = log
+        .trim_start_matches('\u{feff}')
+        .split_inclusive('\n')
+        .map(without_time)
+        .collect();
+    let mut excerpt = String::new();
+    let mut end = 0;
+    for (i, line) in lines.iter().enumerate() {
+        if !line.contains("##[error]") {
+            continue;
+        }
+        let start = i.saturating_sub(25);
+        if end != 0 && start > end {
+            excerpt.push_str("...\n");
+        }
+        excerpt.extend(lines[start.max(end)..=i].iter().copied());
+        if excerpt.len() >= LOG {
+            excerpt.truncate(excerpt.floor_char_boundary(LOG));
+            return excerpt;
+        }
+        end = i + 1;
+    }
+    if end == 0 {
+        return tail(&lines.concat(), LOG).to_owned();
+    }
+    excerpt
 }
 
 #[derive(Deserialize)]
@@ -1307,6 +1357,33 @@ fn failed(commit: &Value) -> Vec<&Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn check_log_cleanup_buries_the_error() {
+        let time = "2026-01-02T03:04:05.1234567Z ";
+        let log = format!("{time}bad line\n{time}##[error]failed\n{}", "cleanup\n".repeat(LOG));
+        assert_eq!(check_log(&log), "bad line\n##[error]failed\n");
+    }
+
+    #[test]
+    fn check_log_without_errors_loses_the_end() {
+        let log = format!("{}\n2026-01-02T03:04:05Z done\n", "x".repeat(LOG));
+        assert_eq!(check_log(&log), format!("{}\ndone\n", "x".repeat(LOG - 6)));
+    }
+
+    #[test]
+    fn check_log_repeats_shared_context_or_hides_a_gap() {
+        let context = "line\n".repeat(25);
+        let log = format!("##[error]a\n{context}##[error]b\n##[error]c\nskip\n{context}##[error]d");
+        assert_eq!(check_log(&log), log.replace("skip", "..."));
+    }
+
+    #[test]
+    fn check_log_later_errors_crowd_out_the_first() {
+        let first = format!("##[error]{}", "x".repeat(LOG - "##[error]".len() - 2));
+        let log = format!("{first}\né\n##[error]later");
+        assert_eq!(check_log(&log), format!("{first}\n"));
+    }
 
     #[test]
     fn a_taken_over_pull_request_is_confused_with_its_issue() {
