@@ -1024,19 +1024,43 @@ fn an_empty_account_looks_like_a_broken_agent() {
 }
 
 #[test]
+fn a_generic_turn_error_hides_the_providers_refusal() {
+    let say =
+        r#"{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"secret scan: some-rule\"}}"#;
+    let act = r#"update "{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"$SAY\"}}" >&3
+        reply '"error":{"code":-32603,"message":"Internal error","data":{"message":"Codex turn failed.","codexErrorInfo":"other"}}' >&3
+        continue"#;
+    assert_eq!(
+        fault(Setup::new(act, say).write()),
+        (Fault::Ours(Ours::ContentRefused), "secret scan: some-rule".into())
+    );
+    assert_eq!(
+        fault(Setup::new(act, "It says invalid_request_error").write()).0,
+        Fault::Ours(Ours::AgentStopped)
+    );
+    let mut setup = Setup::new(act, say);
+    setup.agent().env.push(("KEY".into(), "secret scan: some-rule".into()));
+    assert_eq!(fault(setup.write()).1, "***");
+    assert!(Setup::new("echo new > new.txt", say).write().result.is_ok());
+}
+
+#[test]
 fn a_provider_refusal_looks_like_a_broken_agent_or_leaks_its_text() {
-    for (error, what) in [
+    for (error, what, words) in [
         (
             r#"{"code":-32603,"message":"Internal error: 400: conversation too long"}"#,
             Ours::ContentRefused,
+            "conversation too long",
         ),
         (
             r#"{"code":-32603,"message":"Internal error","data":{"response":{"httpStatusCode":400,"message":"refused_content"}}}"#,
             Ours::ContentRefused,
+            "refused_content",
         ),
         (
             r#"{"code":-32603,"message":"Internal error: request took 1400 ms"}"#,
             Ours::AgentStopped,
+            "1400 ms",
         ),
     ] {
         let mut setup = Setup::new("echo new > new.txt", "Done");
@@ -1046,6 +1070,11 @@ fn a_provider_refusal_looks_like_a_broken_agent_or_leaks_its_text() {
             fault(setup.write())
         });
         assert_eq!(result.0, Fault::Ours(what), "{error}");
+        if what == Ours::ContentRefused {
+            assert_eq!(result.1, words);
+        } else {
+            assert!(result.1.contains(words));
+        }
         let log = fs::read_to_string(log).unwrap();
         assert!(log.contains("the agent failed"));
         assert!(!log.contains("conversation too long") && !log.contains("refused_content"));

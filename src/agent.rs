@@ -243,18 +243,16 @@ async fn talk(sandbox: &Sandbox<'_>, ask: &Ask<'_>, heard: &Arc<Mutex<Heard>>) -
         () = listen => return Err(stopped("the agent could not be reached".into())),
     };
     let ended = ended.map_err(|error| {
-        let names = error.data.as_ref().map(named).unwrap_or_default();
-        let what = match error.code {
-            ErrorCode::AUTH_REQUIRED => Ours::Credential,
-            // A plan whose hours or week are used up starts again by itself.
-            _ if i32::from(error.code) == QUOTA_EXCEEDED => Ours::Spent,
-            _ if unpaid(&error.message, &names) => Ours::Unpaid,
-            _ if has_status(&error.message, &names, "400") => Ours::ContentRefused,
-            _ => Ours::AgentStopped,
-        };
-        // Even a short name in the data may repeat part of the job. Keep it only in the ledger detail.
+        let (what, refusal) = classify(&error, &lock(heard).text);
+        // Even a short name in the data may repeat part of the job. Keep it out of the log.
         let program = lock(heard).program.clone();
         warn!(agent = program, code = i32::from(error.code), fault = ?what, "the agent failed");
+        if let Some(detail) = refusal {
+            return Failure {
+                fault: Fault::Ours(what),
+                detail,
+            };
+        }
         let complaints = String::from_utf8_lossy(&complaints);
         Failure {
             fault: Fault::Ours(what),
@@ -281,6 +279,38 @@ async fn talk(sandbox: &Sandbox<'_>, ask: &Ask<'_>, heard: &Arc<Mutex<Heard>>) -
             Err(stopped(format!("the agent {why}")))
         }
     }
+}
+
+fn classify(error: &Error, text: &str) -> (Ours, Option<String>) {
+    let names = error.data.as_ref().map(named).unwrap_or_default();
+    match error.code {
+        ErrorCode::AUTH_REQUIRED => return (Ours::Credential, None),
+        // A plan whose hours or week are used up starts again by itself.
+        _ if i32::from(error.code) == QUOTA_EXCEEDED => return (Ours::Spent, None),
+        _ if unpaid(&error.message, &names) => return (Ours::Unpaid, None),
+        _ => {}
+    }
+    // A failed turn may leave the provider's error in the last message and only a generic error in ACP.
+    if let Ok(reply) = serde_json::from_str::<Value>(text)
+        && reply["type"] == "error"
+        && reply["error"]["type"] == "invalid_request_error"
+        && let Some(words) = reply["error"]["message"].as_str()
+        && !words.trim().is_empty()
+    {
+        return (Ours::ContentRefused, Some(words.to_owned()));
+    }
+    if has_status(&error.message, &names, "400") {
+        let words = error.data.as_ref().and_then(|data| {
+            ["/response/message", "/error/message", "/message"]
+                .into_iter()
+                .filter_map(|path| data.pointer(path)?.as_str())
+                .find(|words| !words.trim().is_empty())
+        });
+        let message = error.message.strip_prefix("Internal error: ").unwrap_or(&error.message);
+        let reason = words.unwrap_or_else(|| message.strip_prefix("400: ").unwrap_or(message));
+        return (Ours::ContentRefused, Some(reason.to_owned()));
+    }
+    (Ours::AgentStopped, None)
 }
 
 impl Heard {

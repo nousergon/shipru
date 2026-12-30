@@ -991,6 +991,9 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             self.workshop.start_again(id)?;
             return self.stop(id, item, StopReason::TurnedDown);
         }
+        if item.refused_drafts >= 2 {
+            return self.stop(id, item, StopReason::ContentRefused);
+        }
         if item.failed_drafts >= self.settings.attempts {
             return self.stop(id, item, StopReason::OutOfAttempts);
         }
@@ -1104,7 +1107,9 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             .filter(|agent| !item.no_verdict.contains(&agent.name) && !judged(agent))
             .peekable();
         if left.peek().is_none() {
-            let why = if item.turned_down.iter().any(|one| one.head == head) {
+            let why = if item.content_refused.is_some() {
+                StopReason::ContentRefused
+            } else if item.turned_down.iter().any(|one| one.head == head) {
                 StopReason::TurnedDown
             } else if item.no_verdict.is_empty() {
                 StopReason::NoAgent
@@ -1452,28 +1457,27 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         if !self.let_go(id, item)? {
             return Ok(Next::Again);
         }
-        let findings = if why == StopReason::TurnedDown {
+        let findings = if why == StopReason::ContentRefused {
+            item.content_refused
+                .as_ref()
+                // Older ledgers kept the whole diagnostic here, including stderr.
+                .filter(|words| !words.starts_with("the agent failed: "))
+                .map(|words| words.chars().take(200).collect())
+        } else if why == StopReason::TurnedDown {
             let all = item.turned_down.iter().map(|one| one.findings.as_str());
             Some(all.collect::<Vec<_>>().join("\n")).filter(|text| !text.is_empty())
         } else {
             item.findings.clone()
         };
-        let mut last = match findings {
+        let last = match findings {
             Some(_) if self.hub.leaks(id)? => {
                 "\n\nNot everyone who reads this may see the code, so the last problem is only in what `shipru log` shows."
                     .to_owned()
             }
+            Some(text) if why == StopReason::ContentRefused => format!("\n\n> {}", text.replace('\n', "\n> ")),
             Some(text) => format!("\n\nThe last problem:\n\n{text}"),
             None => String::new(),
         };
-        if item.content_refused
-            && matches!(
-                why,
-                StopReason::OutOfAttempts | StopReason::NoVerdict | StopReason::TurnedDown
-            )
-        {
-            last.push_str(&format!("\n\nReason: {}.", Ours::ContentRefused.words()));
-        }
         let text = if item.offered.is_some() && why == StopReason::TurnedDown {
             let instead = match advice {
                 Some(advice) => advice,
@@ -1653,6 +1657,12 @@ fn explain(why: StopReason, last: &str) -> String {
             "Change the settings",
         ),
         StopReason::NoVerdict => ("no reviewer gave a usable answer", "Review the pull request yourself"),
+        StopReason::ContentRefused => {
+            return format!(
+                "Shipru stopped because the router or provider refused the text.{last}\n\n\
+                 Change the text or correct the rule that refused it, then remove the label and add it again."
+            );
+        }
         StopReason::VerdictRefused => (
             "the verdict could not be passed on by the operator's program",
             "Finish it by hand",

@@ -137,6 +137,8 @@ pub enum StopReason {
     NoAgent,
     /// Every reviewer was asked and none gave a verdict.
     NoVerdict,
+    /// The router or provider refused a second draft or the last available review.
+    ContentRefused,
     /// The operator's program will never take the verdict.
     VerdictRefused,
     /// Someone else pushed to its pull request, or closed it.

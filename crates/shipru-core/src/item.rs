@@ -183,8 +183,10 @@ pub struct Item {
     pub given_up: Vec<String>,
     /// Reviewers that gave no usable verdict on `head`.
     pub no_verdict: Vec<String>,
-    /// The last draft, or a review on this head, was refused by a model's provider.
-    pub content_refused: bool,
+    /// Drafts refused since the issue was last labelled.
+    pub refused_drafts: u32,
+    /// What the provider said if it refused the last draft or review. Never sent to another agent.
+    pub content_refused: Option<String>,
     /// Who reviewed `head`, or why nobody did. It passed, unless an offered one has `findings`.
     pub review: Option<Review>,
     /// Shipru asked GitHub to merge `head`.
@@ -261,6 +263,7 @@ impl Item {
             base_change: None,
             off_default: false,
             failed_drafts: 0,
+            refused_drafts: 0,
             excused: vec![],
             writer: None,
             head: None,
@@ -270,7 +273,7 @@ impl Item {
             turned_down: vec![],
             given_up: vec![],
             no_verdict: vec![],
-            content_refused: false,
+            content_refused: None,
             review: None,
             asked: false,
             told: None,
@@ -326,8 +329,9 @@ impl Item {
             (Stage::Ready | Stage::Drafting, Event::Started { writer, anew: true, .. }) => Ok(Self {
                 writer: Some(writer.clone()),
                 findings: None,
-                content_refused: false,
+                content_refused: None,
                 failed_drafts: 0,
+                refused_drafts: 0,
                 turned_down: vec![],
                 given_up: item.turned_down.iter().map(|one| one.findings.clone()).collect(),
                 ..to(Stage::Drafting)
@@ -346,7 +350,7 @@ impl Item {
                 head: Some(head.clone()),
                 no_change: *files == 0,
                 no_verdict: vec![],
-                content_refused: false,
+                content_refused: None,
                 review: None,
                 asked: false,
                 told: None,
@@ -355,7 +359,7 @@ impl Item {
             (Stage::Checking | Stage::Landing, Event::CaughtUp { head }) => Ok(Self {
                 head: Some(head.clone()),
                 no_verdict: vec![],
-                content_refused: false,
+                content_refused: None,
                 review: None,
                 asked: false,
                 told: None,
@@ -443,7 +447,7 @@ impl Item {
                     no_verdict.extend(agent.clone());
                     Self {
                         no_verdict,
-                        content_refused: item.content_refused || *fault == Fault::Ours(Ours::ContentRefused),
+                        content_refused: (*fault == Fault::Ours(Ours::ContentRefused)).then(|| detail.clone()),
                         ..item.clone()
                     }
                 }
@@ -472,7 +476,8 @@ impl Item {
                             // The provider may have repeated job content. Keep only earlier findings here.
                             None => item.findings.clone(),
                         },
-                        content_refused: what.is_none(),
+                        refused_drafts: item.refused_drafts + u32::from(what.is_none()),
+                        content_refused: what.is_none().then(|| detail.clone()),
                         ..to(Stage::Ready)
                     }
                 }
