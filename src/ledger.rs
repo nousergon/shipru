@@ -176,9 +176,9 @@ impl Reader {
         Ok(waiting)
     }
 
-    /// Other offers that close the same issue, followed by recent offers in the same repository that share at least
-    /// half of this offer's listed paths, where one of the latest offers names no issue. Same-issue matches use the
-    /// full offer history. The caller checks whether GitHub merged the file-only matches.
+    /// Other offers that close the same issue, using the full offer history. If this offer's latest version names
+    /// no issue, also include recent offers in the same repository that share at least half its listed paths.
+    /// The caller checks whether GitHub merged the file-only matches.
     pub fn rivals(&self, id: &ItemId) -> Result<Vec<Rival>, Error> {
         const RECENT: Duration = Duration::from_secs(14 * 24 * 60 * 60);
         let since = SystemTime::now()
@@ -202,8 +202,7 @@ impl Reader {
                      AND substr(e.item, 1, instr(e.item, '#') - 1) = ?2
                      AND e.seq = (SELECT max(seq) FROM entry WHERE item = e.item AND kind = 'offered')
                      AND NOT EXISTS (SELECT 1 FROM entry WHERE item = e.item AND kind = 'merged')
-                     AND (NOT EXISTS (SELECT 1 FROM json_each((SELECT event FROM latest_offer), '$.closes'))
-                          OR NOT EXISTS (SELECT 1 FROM json_each(e.event, '$.closes')))
+                     AND NOT EXISTS (SELECT 1 FROM json_each((SELECT event FROM latest_offer), '$.closes'))
                      AND EXISTS (SELECT 1 FROM own_files)
                      AND 2 * (SELECT count(*) FROM own_files WHERE value IN (
                          SELECT value FROM json_each(e.event, '$.files')

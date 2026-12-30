@@ -1690,8 +1690,9 @@ fn introduce(id: &ItemId) -> String {
 const VERSIONS: usize = 2;
 
 const RETHINK: &str = "Reviews turned down more than one version of this work, so no other version is reviewed. \
-                       Adding the review label again won't help. Split the work into smaller pull requests that change \
-                       other files, or have a person merge it.";
+                       Adding the review label again won't help on its own. If this is different work, name the issue \
+                       it closes in the pull request description (`Closes #12`) and add the review label again. \
+                       Otherwise, split the work into smaller pull requests that change other files, or have a person merge it.";
 
 /// What the author of a pull request reads once its reviews are used up.
 const ANEW: &str = "Reviews turned this version down as often as they may, so another repair is not reviewed. First find what \

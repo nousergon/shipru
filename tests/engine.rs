@@ -1477,6 +1477,43 @@ fn work_on_another_issue_is_taken_for_one_more_version_because_both_change_the_r
 }
 
 #[test]
+fn rejections_without_an_issue_use_up_the_versions_of_a_named_issue() {
+    let setup = two_rejected_offers();
+    let offer_version = |number, head: &str| {
+        let id = offer_files(&setup, number, head, &["src/a.rs", "src/b.rs"], &["red"]);
+        setup.world.state().offer.as_mut().unwrap().closes = vec!["issue 9".into()];
+        setup.world.state().reviews = vec![fail("wrong")];
+        setup.drive_item(&id);
+        setup.item_at(&id)
+    };
+    for number in [102, 103] {
+        for round in 1..=2 {
+            let item = offer_version(number, &format!("{number}-{round}"));
+            assert_eq!(item.turned_down.len(), round);
+        }
+    }
+    let asked = setup.world.state().asked.len();
+    assert_eq!(offer_version(104, "e1").stage, Stage::Stopped);
+    assert_eq!(setup.world.state().asked.len(), asked);
+}
+
+#[test]
+fn a_stopped_offer_stays_stopped_after_naming_an_issue_and_adding_the_label_again() {
+    let setup = two_rejected_offers();
+    let id = offer_files(&setup, 102, "c1", &["src/a.rs", "src/b.rs"], &["green"]);
+    setup.drive_item(&id);
+    assert_eq!(setup.item_at(&id).stage, Stage::Stopped);
+    let asked = setup.world.state().asked.len();
+    assert!(setup.world.state().comments.last().unwrap().contains("Closes #12"));
+    setup.world.state().offer.as_mut().unwrap().closes = vec!["issue 12".into()];
+    setup.world.state().offer.as_mut().unwrap().issue.label = Some("again".into());
+    setup.world.state().reviews = vec![Ok(Verdict::Pass)];
+    setup.drive_item(&id);
+    assert_eq!(setup.item_at(&id).stage, Stage::Reviewed);
+    assert_eq!(setup.world.state().asked.len(), asked + 1);
+}
+
+#[test]
 fn the_same_files_without_a_closing_issue_get_fresh_rounds_in_every_pull_request() {
     let setup = two_rejected_offers();
     let asked = setup.world.state().asked.len();
