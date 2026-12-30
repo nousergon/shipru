@@ -33,7 +33,7 @@ Shipru sets `SHIPRU_JOB` for each agent to its role and item, such as `writer ow
 
 To let a GitHub App start work by labelling issues, put `trusted = ["name[bot]"]` in each `[[repo]]` where it should count, or use `github.trusted` to trust it in every repository. If an issue in the shared tracker names another repository, the named repository's list applies.
 
-With `review_label` set, that label on anyone else's pull request asks for a review, and new commits for another one, except in a draft or from a fork. It comes as a comment, or through a program of yours (`verdict_command`). A review after a repair also gets what earlier ones found and what changed since. Your `rules_file` can say how much a later review looks at.
+With `review_label` set, that label on anyone else's pull request asks for a review, and new commits for another one, except in a draft or from a fork. If the pull request has a label in `unreviewed_labels`, Shipru says once that it needs no review. To ask for one, change the complexity and remove and reapply the review label. A review comes as a comment, or through a program of yours (`verdict_command`). A review after a repair also gets what earlier ones found and what changed since. Your `rules_file` can say how much a later review looks at.
 Review notes worth fixing later stay in the local ledger and appear with the session in `shipru metrics --json`, without going to GitHub or later agents.
 
 If a router or provider refuses two drafts, the final allowed draft, or the last available review, Shipru stops with `content_refused`. The comment quotes up to 200 characters of the reason when readers may see the code. Change the text or correct the rule, then remove the label and add it again.
