@@ -1,7 +1,7 @@
 //! What only Pi needs. It runs any model behind a router, but it takes its
 //! model from a file, and its adapter leaves out the tokens it used.
 
-use std::{fs, path::Path};
+use std::{collections::BTreeMap, fs, path::Path};
 
 use serde::Deserialize;
 use serde_json::json;
@@ -23,6 +23,7 @@ pub struct Price {
 pub fn files(
     url: &str,
     key_variable: Option<&str>,
+    headers: Option<&BTreeMap<String, String>>,
     family: &str,
     model: &str,
     price: Option<Price>,
@@ -39,7 +40,10 @@ pub fn files(
     } else {
         "openai-completions"
     };
-    let provider = json!({ "baseUrl": url, "api": api, "apiKey": key, "models": [entry] });
+    let mut provider = json!({ "baseUrl": url, "api": api, "apiKey": key, "models": [entry] });
+    if let Some(headers) = headers {
+        provider["headers"] = json!(headers);
+    }
     // Six retries take two minutes, so a session outlives a restart of the router.
     let settings = json!({ "defaultProvider": "router", "defaultModel": model, "retry": { "maxRetries": 6 } });
     [
@@ -102,9 +106,18 @@ mod tests {
     #[test]
     fn an_openai_model_is_called_where_it_takes_no_tools_or_another_where_it_has_no_interface() {
         for (family, api) in [("openai", "openai-responses"), ("deepseek", "openai-completions")] {
-            let [(_, models), _] = files("http://router/v1", None, family, "m", None);
+            let [(_, models), _] = files("http://router/v1", None, None, family, "m", None);
             assert!(models.contains(&format!("\"api\":\"{api}\"")), "{models}");
+            assert!(!models.contains("\"headers\""));
         }
+    }
+
+    #[test]
+    fn the_router_cannot_tell_which_job_called_the_model() {
+        let headers = BTreeMap::from([("x-job".into(), "$SHIPRU_JOB".into()), ("x-source".into(), "pi".into())]);
+        let [(_, models), _] = files("http://router/v1", None, Some(&headers), "openai", "m", None);
+        let models: serde_json::Value = serde_json::from_str(&models).unwrap();
+        assert_eq!(models["providers"]["router"]["headers"], json!(headers));
     }
 
     #[test]
