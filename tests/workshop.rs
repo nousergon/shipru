@@ -135,6 +135,12 @@ impl Setup {
         self.write().result.unwrap_or_else(|failure| panic!("{failure:?}"))
     }
 
+    fn push(&self, head: &str) {
+        let repo = Repo::open(&self.shop.dir, self.id.repo()).unwrap();
+        let remote = self.shop.source.remote(self.id.repo()).unwrap();
+        assert!(repo.push(&remote, &self.id.key(), head).unwrap());
+    }
+
     fn review(&self, head: &str) -> Session<Verdict> {
         self.shop.review(&self.id, &issue(), head, "fake", None)
     }
@@ -659,8 +665,8 @@ fn a_crash_after_commit_keeps_an_unchecked_draft() {
     repo.check_out(&base, &code).unwrap();
     fs::create_dir_all(code.join(".github/workflows")).unwrap();
     fs::write(code.join(".github/workflows/a.yml"), "only-for-this-test").unwrap();
-    let head = repo.commit(&key, &base, &code, &BTreeMap::new(), "draft").unwrap();
-    assert!(head.is_some());
+    let head = repo.commit(&key, &base, &code, &BTreeMap::new(), "draft", "fake");
+    assert!(head.unwrap().is_some());
     assert_eq!(repo.last(&key).unwrap(), None);
 }
 
@@ -669,6 +675,7 @@ fn a_draft_that_can_not_be_pushed_or_must_not_be() {
     let key = "only-for-this-test";
     for act in [
         "echo $KEY > notes.txt",
+        r#"printf '\377%s' "$KEY" > notes.bin"#,
         "echo $TOKEN > notes.txt",
         "mkdir -p .github/workflows; echo x > .github/workflows/a.yml",
     ] {
@@ -677,7 +684,7 @@ fn a_draft_that_can_not_be_pushed_or_must_not_be() {
         setup.shop.projects.get_mut("o/r").unwrap().env = vec![("TOKEN".into(), format!("{key}-too"))];
         let (what, detail) = fault(setup.write());
         assert_eq!(what, Fault::Draft(Draft::Forbidden), "{act}");
-        assert!(!detail.contains(key));
+        assert!(!detail.contains(key) && !detail.contains("a.yml"));
         // The next draft must not carry the last one in its history.
         setup.act("echo fine > new.txt");
         let head = setup.written().head;
@@ -708,23 +715,30 @@ fn a_workflow_that_an_earlier_draft_left_in_the_history_goes_unseen() {
     setup.shop.projects.get_mut("o/r").unwrap().workflows = true;
     let first = setup.written().head;
     assert!(setup.shop.changes_workflows(&setup.id, &first).unwrap());
+    setup.push(&first);
+    let repo = Repo::open(&setup.shop.dir, "o/r").unwrap();
+    // Simulate stopping after the push but before recording it.
+    git(repo.folder(), &["update-ref", "-d", "refs/shipru/sent/7", &first]);
     // GitHub refuses the push of any commit that touches one, unless it was told.
     setup.act("rm -r .github; echo new > new.txt");
     let second = setup.written().head;
+    assert_eq!(repo.find(&format!("{second}^")).unwrap(), Some(first));
     assert_eq!(setup.shop.held(&setup.id, &Issue::default(), &second).unwrap(), [""; 0]);
     assert!(setup.shop.changes_workflows(&setup.id, &second).unwrap());
 }
 
 #[test]
-fn a_writer_is_forgotten_whose_lines_the_next_draft_keeps() {
-    let mut setup = Setup::new("echo one > one.txt", "Done");
+fn a_failed_draft_reaches_the_remote_or_its_writer_is_forgotten() {
+    let mut setup = Setup::new(": > kept.txt; echo rejected > one.txt", "Done");
     let other = setup.shop.programs["fake"].clone();
     setup.shop.programs.insert("other".into(), other);
     let write = |setup: &Setup, who: &str| setup.shop.write(&setup.id, &issue(), who, None, None).result;
     let writers = |setup: &Setup| setup.shop.writers(&setup.id).unwrap();
     assert_eq!(writers(&setup), [""; 0]);
     // The commit is there, even if Shipru stopped before it wrote that down.
-    write(&setup, "fake").unwrap();
+    let first = write(&setup, "fake").unwrap().head;
+    let failure = setup.shop.check(&setup.id, &first).unwrap_err();
+    assert_eq!(failure.fault, Fault::Draft(Draft::CheckFailed));
     assert_eq!(writers(&setup), ["fake"]);
     // What changed nothing, or was thrown away, is nobody's.
     assert!(write(&setup, "other").is_err());
@@ -732,9 +746,17 @@ fn a_writer_is_forgotten_whose_lines_the_next_draft_keeps() {
         "mkdir -p .github/workflows; echo x > .github/workflows/a.yml".into();
     assert!(write(&setup, "other").is_err());
     assert_eq!(writers(&setup), ["fake"]);
-    setup.publish("kept.txt", "newer\n");
-    setup.shop.programs.get_mut("other").unwrap().env[0].1 = "echo two > two.txt".into();
-    write(&setup, "other").unwrap();
+    setup.publish("old.txt", "newer\n");
+    setup.shop.programs.get_mut("other").unwrap().env[0].1 = "echo fixed > kept.txt; rm one.txt".into();
+    let fixed = write(&setup, "other").unwrap().head;
+    setup.shop.check(&setup.id, &fixed).unwrap();
+    setup.push(&fixed);
+    let origin = setup.dir.path().join("origin");
+    let range = "main..shipru/7";
+    assert_eq!(git(&origin, &["rev-list", range]).trim(), fixed);
+    assert!(!git(&origin, &["log", "-p", range]).contains("rejected"));
+    let message = git(&origin, &["log", "--format=%B", range]);
+    assert!(message.trim().ends_with("\n\nWritten-by: fake\nWritten-by: other"));
     assert_eq!(writers(&setup), ["fake", "other"]);
 
     // A commit of an older release doesn't say who wrote it. Nobody may take that for nobody.
@@ -798,6 +820,9 @@ fn a_pull_request_whose_author_never_looked_at_the_rules_is_reviewed() {
 fn a_change_that_begins_anew_keeps_the_last_draft_or_its_writer() {
     let mut setup = Setup::new("echo mine > kept.txt; echo new > new.txt", "Done");
     let given_up = setup.written().head;
+    setup.push(&given_up);
+    setup.act("echo rejected > draft.txt");
+    setup.written();
     assert!(setup.shop.start_again(&setup.id).unwrap());
     // Asked once more after a crash, it adds nothing to the history.
     assert!(setup.shop.start_again(&setup.id).unwrap());
@@ -811,16 +836,17 @@ fn a_change_that_begins_anew_keeps_the_last_draft_or_its_writer() {
     let change = setup.shop.write(&setup.id, &issue, "fake", None, None).result.unwrap();
     assert_eq!((change.files, change.added, change.removed), (1, 1, 0));
     assert_eq!(setup.shop.writers(&setup.id).unwrap(), ["fake"]);
-    // GitHub takes it without force, and the pull request stays the same.
+    setup.push(&change.head);
+    let origin = setup.dir.path().join("origin");
+    assert!(!git(&origin, &["log", "-p", "main..shipru/7"]).contains("rejected"));
     assert_eq!(setup.show(&format!("{}^^:new.txt", change.head)), "new\n");
-    assert_ne!(given_up, change.head);
 }
 
 #[test]
 fn a_workflow_that_the_newest_code_replaced_is_pushed_unreviewed() {
     let mut setup = Setup::new("mkdir -p .github/workflows; echo x > .github/workflows/a.yml", "Done");
     setup.shop.projects.get_mut("o/r").unwrap().workflows = true;
-    setup.written();
+    setup.push(&setup.written().head);
     fs::create_dir_all(setup.dir.path().join("origin/.github/workflows")).unwrap();
     setup.publish(".github/workflows/a.yml", "y");
     // The two conflict, so the next draft starts from the newest code, with the first one still in its history.
@@ -1138,7 +1164,7 @@ fn a_plan_that_starts_again_by_itself_asks_a_person_for_money() {
 #[test]
 fn a_retry_that_loses_the_last_draft_or_the_newest_code() {
     let mut setup = Setup::new("echo first > draft.txt", "Done");
-    let first = setup.written().head;
+    setup.written();
     setup.publish("old.txt", "newer\n");
     setup.act("echo second >> draft.txt");
     let second = setup.written();
@@ -1160,8 +1186,9 @@ fn a_retry_that_loses_the_last_draft_or_the_newest_code() {
     setup.publish("draft.txt", "theirs\n");
     let third = setup.written().head;
     assert_eq!(setup.show(&format!("{third}:draft.txt")), "theirs\nsecond\n");
-    let repo = setup.dir.path().join("shipru/repos/o/r.git");
-    git(&repo, &["merge-base", "--is-ancestor", &first, &third]);
+    setup.push(&third);
+    let origin = setup.dir.path().join("origin");
+    assert_eq!(git(&origin, &["rev-list", "main..shipru/7"]).trim(), third);
 }
 
 #[test]

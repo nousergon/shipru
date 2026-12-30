@@ -373,7 +373,12 @@ impl Workshop for &World {
             let anew = issue.given_up.iter().map(|text| format!(" and {text}"));
             let anew: String = anew.collect();
             s.asked.push(format!("{writer} writes, told {findings:?}{anew}"));
-            if let Some(failure) = s.writes.pop() {
+            if let Some(mut failure) = s.writes.pop() {
+                if failure.fault == Fault::Draft(Draft::Empty)
+                    && let Some(before) = findings
+                {
+                    failure.detail.push_str(&format!("\n\n{before}"));
+                }
                 return Session {
                     work: Some(work(writer, Role::Writer)),
                     result: Err(failure),
@@ -1739,6 +1744,74 @@ fn reopening_an_old_ledger_publishes_the_agents_diagnostics() {
     assert_eq!(state.asked.len(), 2);
     assert!(state.comments[0].contains("refused the text"));
     assert!(!state.comments[0].contains("private stderr"));
+}
+
+fn empty(why: &str) -> Failure {
+    Failure {
+        fault: Fault::Draft(Draft::Empty),
+        detail: why.into(),
+    }
+}
+
+#[test]
+fn a_third_writer_starts_after_two_empty_drafts_or_either_answer_is_lost() {
+    let mut setup = Setup::new();
+    setup.settings.attempts = 4;
+    setup.world.state().writes = vec![empty("needs access"), empty("missing package")];
+    setup.drive();
+    let state = setup.world.state();
+    assert_eq!(state.asked.len(), 2);
+    assert_eq!(state.comments.len(), 1);
+    let comment = &state.comments[0];
+    assert!(comment.contains("two writers in a row changed nothing and said why"));
+    assert!(comment.contains("missing package") && comment.contains("needs access"));
+    let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+    assert!(matches!(
+        reader.entries().unwrap().last().unwrap().event,
+        Event::Stopped {
+            why: StopReason::Unwritable
+        }
+    ));
+}
+
+#[test]
+fn empty_drafts_separated_by_a_failed_check_stop_the_item() {
+    let mut setup = Setup::new();
+    setup.settings.attempts = 4;
+    setup.world.state().writes.push(empty("needs access"));
+    setup.world.state().checks.push(Err(Failure {
+        fault: Fault::Draft(Draft::CheckFailed),
+        detail: "red".into(),
+    }));
+    {
+        let engine = setup.engine();
+        engine.admit().unwrap();
+        engine.step(&id()).unwrap();
+        engine.step(&id()).unwrap();
+    }
+    setup.world.state().writes.push(empty("missing package"));
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Landed);
+}
+
+#[test]
+fn empty_drafts_still_count_after_labelling_again() {
+    let mut setup = Setup::new();
+    setup.settings.attempts = 4;
+    setup.world.state().reviews.push(fail("missing test"));
+    {
+        let engine = setup.engine();
+        engine.admit().unwrap();
+        engine.step(&id()).unwrap();
+    }
+    setup.world.state().writes = vec![empty("needs access"); 2];
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Stopped);
+    assert_eq!(setup.item().failed_drafts, 3);
+    setup.world.state().issues.get_mut(&id()).unwrap().label = Some("2".into());
+    setup.world.state().writes.push(empty("missing package"));
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Landed);
 }
 
 #[test]
