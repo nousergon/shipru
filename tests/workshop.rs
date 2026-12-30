@@ -26,6 +26,7 @@ impl Source for Folder {
         Ok(Remote {
             url: format!("file://{}", self.0.display()),
             token: None,
+            default_ref: None,
         })
     }
 }

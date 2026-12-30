@@ -91,7 +91,7 @@ struct State {
     deaf: bool,
     refusal: Option<String>,
     reject_comment: bool,
-    /// GitHub doesn't say whether a verdict is there.
+    /// GitHub refuses to report checks or verdicts.
     mute: bool,
     /// Crash at this call to the outside, before it or after it.
     fuse: Option<(u32, bool)>,
@@ -294,13 +294,19 @@ impl Hub for &World {
         Ok(())
     }
     fn blocked(&self, _: &ItemId, _: &str) -> Result<Option<Blocked>, Trouble> {
-        Ok(self.call(|s| {
+        self.call(|s| {
+            if s.mute {
+                return Err(Trouble {
+                    detail: "private response".into(),
+                    ..REFUSED
+                });
+            }
             let blocked = s.blocked.pop();
             if let Some(Blocked::Draft(Draft::ChangesAsked, wish)) = &blocked {
                 s.wishes.push(wish.clone());
             }
-            blocked
-        }))
+            Ok(blocked)
+        })
     }
     fn wishes(&self, _: &ItemId) -> Result<Vec<String>, Trouble> {
         Ok(self.call(|s| s.wishes.clone()))
@@ -530,6 +536,14 @@ impl Setup {
     /// Runs until the item needs something from outside, and then lets GitHub merge what it was asked to.
     fn drive(&self) {
         self.drive_item(&id());
+    }
+
+    fn until_reviewed(&self) {
+        let engine = self.engine();
+        engine.admit().unwrap();
+        while !engine.waits_to_land(&id()).unwrap() {
+            assert_eq!(engine.step(&id()).unwrap(), Next::Again);
+        }
     }
 
     fn drive_item(&self, id: &ItemId) {
@@ -1869,6 +1883,7 @@ fn a_review_takes_back_what_a_person_asked_for() {
         }],
     };
     setup.world.state().reviews = vec![Ok(failure), Ok(Verdict::Pass)];
+    setup.until_reviewed();
     setup.world.state().blocked = vec![Blocked::Draft(Draft::ChangesAsked, "no".into())];
     setup.drive();
     assert_eq!(setup.world.state().heard, [0, 0, 1, 1, 1, 1]);
@@ -2058,6 +2073,7 @@ fn a_push_that_github_shows_late_looks_like_someone_elses() {
 #[test]
 fn a_person_who_stops_a_merge_is_overruled() {
     let setup = Setup::new();
+    setup.until_reviewed();
     setup.world.state().blocked = vec![Blocked::TakenOver];
     setup.drive();
     assert_eq!(setup.changes(), ["push c1", "open pull", "verdict c1", "comment"]);
@@ -2289,8 +2305,59 @@ fn an_item_of_a_former_repository_is_worked_on() {
 }
 
 #[test]
+fn a_change_in_conflict_costs_a_review() {
+    let setup = Setup::new();
+    setup.world.state().blocked = vec![Blocked::Draft(Draft::Conflict, "it moved".into())];
+    setup.drive();
+    let state = setup.world.state();
+    assert_eq!(state.asked.len(), 3);
+    assert_eq!(state.asked[2], "two reviews c2");
+}
+
+#[test]
+fn a_change_is_reviewed_before_it_takes_in_the_newest_code() {
+    let setup = Setup::new();
+    setup.world.state().blocked = vec![Blocked::Behind];
+    setup.world.state().moved = 1;
+    setup.drive();
+    assert_eq!(setup.world.state().asked[1..], ["two reviews c1+"]);
+    assert_eq!(setup.item().stage, Stage::Landed);
+}
+
+#[test]
+fn a_failed_check_lookup_puts_githubs_reply_in_the_ledger() {
+    let setup = Setup::new();
+    setup.world.state().mute = true;
+    setup.drive();
+    assert_eq!(setup.world.state().asked.len(), 1);
+    let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+    assert!(matches!(
+        &reader.entries().unwrap().last().unwrap().event,
+        Event::Failed { fault: Fault::Ours(Ours::Refused), detail, .. }
+            if detail.contains("Engine::blocked") && !detail.contains("private response")
+    ));
+}
+
+#[test]
+fn unfinished_checks_cost_a_review_or_call_off_a_merge() {
+    let setup = Setup::new();
+    setup.world.state().blocked = vec![Blocked::Pending];
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Reviewing);
+    assert_eq!(setup.world.state().asked.len(), 1);
+
+    setup.until_reviewed();
+    setup.world.state().blocked = vec![Blocked::Pending; 2];
+    let engine = setup.engine();
+    assert_eq!(engine.step(&id()).unwrap(), Next::Later);
+    assert_eq!(engine.step(&id()).unwrap(), Next::Later);
+    assert_eq!(setup.changes(), ["push c1", "open pull", "verdict c1", "merge c1"]);
+}
+
+#[test]
 fn a_repository_that_wants_the_newest_code_waits_for_ever_or_gets_code_nobody_reviewed() {
     let setup = Setup::new();
+    setup.until_reviewed();
     setup.world.state().blocked = vec![Blocked::Behind];
     setup.world.state().moved = 1;
     setup.drive();
@@ -2317,7 +2384,14 @@ fn a_change_that_never_catches_up_is_reviewed_for_ever() {
     setup.world.state().blocked = vec![Blocked::Behind; 20];
     setup.world.state().moved = 20;
     setup.drive();
-    assert_eq!(setup.item().stage, Stage::Stopped);
+    assert_eq!(setup.world.state().asked.len(), 1);
+    let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+    assert!(matches!(
+        reader.entries().unwrap().last().unwrap().event,
+        Event::Stopped {
+            why: StopReason::Outpaced
+        }
+    ));
 }
 
 #[test]

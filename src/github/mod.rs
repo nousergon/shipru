@@ -147,7 +147,7 @@ query($pull: ID!) {
 }";
 
 const CHECKS: &str = "
-query($pull: ID!) {
+query($pull: ID!, $after: String) {
   viewer { login }
   node(id: $pull) { ... on PullRequest {
     mergeable mergeStateStatus baseRefOid
@@ -162,10 +162,13 @@ query($pull: ID!) {
       ... on AutoMergeDisabledEvent { actor { login } }
       ... on RemovedFromMergeQueueEvent { actor { login } reason }
     } }
-    commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100) { nodes {
-      ... on CheckRun { name conclusion databaseId required: isRequired(pullRequestId: $pull) }
-      ... on StatusContext { name: context conclusion: state required: isRequired(pullRequestId: $pull) }
-    } } } } } }
+    commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100, after: $after) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        ... on CheckRun { name conclusion databaseId required: isRequired(pullRequestId: $pull) }
+        ... on StatusContext { name: context conclusion: state required: isRequired(pullRequestId: $pull) }
+      }
+    } } } } }
   } }
 }";
 
@@ -174,16 +177,19 @@ query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) 
 
 /// How the checks went without the change: on the code that it was tried with, and on the newest.
 const BASE: &str = "
-query($owner: String!, $name: String!, $base: GitObjectID!) {
+query($owner: String!, $name: String!, $base: GitObjectID!, $after: String, $more: Boolean = false) {
   repository(owner: $owner, name: $name) {
     then: object(oid: $base) { ...checks }
-    now: defaultBranchRef { target { ...checks } }
+    now: defaultBranchRef @skip(if: $more) { target { ...checks } }
   }
 }
-fragment checks on Commit { statusCheckRollup { contexts(first: 100) { nodes {
-  ... on CheckRun { name conclusion }
-  ... on StatusContext { name: context conclusion: state }
-} } } }";
+fragment checks on Commit { oid statusCheckRollup { contexts(first: 100, after: $after) {
+  pageInfo { hasNextPage endCursor }
+  nodes {
+    ... on CheckRun { name conclusion }
+    ... on StatusContext { name: context conclusion: state }
+  }
+} } }";
 
 const MERGE: &str = "
 mutation($pull: ID!, $head: GitObjectID!, $method: PullRequestMergeMethod) {
@@ -946,9 +952,29 @@ impl Hub for &Github {
 
     /// Only checks that GitHub's rules require count. Others may fail and it merges all the same.
     fn blocked(&self, id: &ItemId, head: &str) -> Result<Option<Blocked>, Trouble> {
-        let (_, pull) = self.open(id)?;
+        let at = self.look(id)?;
+        let Some(current) = self.current(&at).filter(|pull| pull.head_ref_oid == head) else {
+            return Ok(Some(Blocked::Pending));
+        };
         let token = self.token(id.repo(), Purpose::Read)?;
-        let answer = self.http.graphql(&token, CHECKS, &json!({ "pull": pull.id }))?;
+        let mut checks = vec![];
+        let mut after = None;
+        let answer = loop {
+            let variables = json!({ "pull": current.id, "after": after });
+            let answer = self.http.graphql(&token, CHECKS, &variables)?;
+            let commit = &answer["node"]["commits"]["nodes"][0]["commit"];
+            if commit["oid"] != head {
+                return Ok(Some(Blocked::Pending));
+            }
+            for check in check_page(commit, &mut after)? {
+                if check.required.ok_or_else(incomplete_checks)? && check.name != VERDICT {
+                    checks.push(check);
+                }
+            }
+            if after.is_none() {
+                break answer;
+            }
+        };
         let pull = &answer["node"];
         if let Some(asked) = changes_asked(pull, head) {
             return Ok(Some(Blocked::Draft(Draft::ChangesAsked, asked)));
@@ -974,31 +1000,54 @@ impl Hub for &Github {
             }
             _ => {}
         }
-        let commit = &pull["commits"]["nodes"][0]["commit"];
-        let mut red = failed(commit);
-        red.retain(|check| commit["oid"] == head && check["required"] == true);
+        let red: Vec<_> = checks.iter().filter(|check| check.failed()).collect();
         if red.is_empty() {
+            if pull["mergeable"] != "MERGEABLE" {
+                return Ok(Some(Blocked::Pending));
+            }
+            let (_, rules) = self.rules(id.repo())?;
+            if !rules.passed(&checks) {
+                return Ok(Some(Blocked::Pending));
+            }
             return Ok((pull["mergeStateStatus"] == "BEHIND").then_some(Blocked::Behind));
         }
         let (owner, name) = id.repo().split_once('/').unwrap_or_default();
         let asked = json!({ "owner": owner, "name": name, "base": pull["baseRefOid"] });
         let base = self.http.graphql(&token, BASE, &asked)?;
-        let without = |base: &Value, check: &Value| failed(base).iter().any(|other| other["name"] == check["name"]);
-        let (then, now) = (&base["repository"]["then"], &base["repository"]["now"]["target"]);
-        let ours = red.iter().find(|check| !without(then, check) && !without(now, check));
+        let failed = |commit: &Value| -> Result<Vec<String>, Trouble> {
+            let mut after = None;
+            let mut checks = check_page(commit, &mut after)?;
+            // Follow each base commit by oid, even if the default branch moves again.
+            while after.is_some() {
+                let oid = commit["oid"].as_str().ok_or_else(incomplete_checks)?;
+                let asked = json!({ "owner": owner, "name": name, "base": oid, "after": after, "more": true });
+                let page = self.http.graphql(&token, BASE, &asked)?;
+                checks.extend(check_page(&page["repository"]["then"], &mut after)?);
+            }
+            Ok(checks
+                .into_iter()
+                .filter(Check::failed)
+                .map(|check| check.name)
+                .collect())
+        };
+        let then = failed(&base["repository"]["then"])?;
+        let now = failed(&base["repository"]["now"]["target"])?;
+        let ours = red
+            .iter()
+            .find(|check| !then.contains(&check.name) && !now.contains(&check.name));
         let Some(check) = ours else {
             // The newest code may have mended it since.
-            let Some(check) = red.iter().find(|check| without(now, check)) else {
+            let Some(check) = red.iter().find(|check| now.contains(&check.name)) else {
                 return Ok(Some(Blocked::Behind));
             };
             return Err(Trouble {
                 what: Ours::BrokenBase,
-                detail: format!("The check {} fails on GitHub without the change too.", check["name"]),
+                detail: format!("The check {} fails on GitHub without the change too.", check.name),
             });
         };
-        let mut detail = format!("The check {} failed on GitHub.", check["name"]);
+        let mut detail = format!("The check {} failed on GitHub.", check.name);
         // GitHub's own checks keep a log. Others may not, and their name has to do.
-        if let Some(run) = check["databaseId"].as_u64() {
+        if let Some(run) = check.database_id {
             let path = format!("/repos/{}/actions/jobs/{run}/logs", id.repo());
             if let Ok(log) = self.http.text(&token, &path) {
                 let _ = write!(detail, " From its log:\n\n{}", check_log(&log));
@@ -1075,6 +1124,7 @@ fn address(repo: &str) -> Remote {
     Remote {
         url: format!("https://github.com/{repo}.git"),
         token: None,
+        default_ref: None,
     }
 }
 
@@ -1361,16 +1411,57 @@ fn wish(review: &Value) -> String {
     asked
 }
 
-/// The checks of a commit that failed.
-fn failed(commit: &Value) -> Vec<&Value> {
-    let checks = commit["statusCheckRollup"]["contexts"]["nodes"].as_array();
-    let failed = |check: &&Value| matches!(check["conclusion"].as_str(), Some("FAILURE" | "ERROR" | "TIMED_OUT"));
-    checks.into_iter().flatten().filter(failed).collect()
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Check {
+    name: String,
+    required: Option<bool>,
+    conclusion: Option<String>,
+    database_id: Option<u64>,
+}
+
+impl Check {
+    fn passed(&self) -> bool {
+        matches!(self.conclusion.as_deref(), Some("SUCCESS" | "NEUTRAL" | "SKIPPED"))
+    }
+
+    fn failed(&self) -> bool {
+        matches!(self.conclusion.as_deref(), Some("FAILURE" | "ERROR" | "TIMED_OUT"))
+    }
+}
+
+fn incomplete_checks() -> Trouble {
+    trouble(Ours::Unreachable, "GitHub returned incomplete checks".into())
+}
+
+fn check_page(commit: &Value, after: &mut Option<String>) -> Result<Vec<Check>, Trouble> {
+    let rollup = commit.get("statusCheckRollup").ok_or_else(incomplete_checks)?;
+    if rollup.is_null() && after.is_none() {
+        return Ok(vec![]);
+    }
+    let page = Page::<Check>::deserialize(&rollup["contexts"]).map_err(|_| incomplete_checks())?;
+    *after = if page.page_info.has_next_page {
+        let cursor = page
+            .page_info
+            .end_cursor
+            .filter(|cursor| Some(cursor) != after.as_ref());
+        Some(cursor.ok_or_else(incomplete_checks)?)
+    } else {
+        None
+    };
+    Ok(page.nodes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_cursor_hides_the_remaining_checks() {
+        let contexts = json!({ "nodes": [], "pageInfo": { "hasNextPage": true, "endCursor": null } });
+        let commit = json!({ "statusCheckRollup": { "contexts": contexts } });
+        assert!(check_page(&commit, &mut None).is_err());
+    }
 
     #[test]
     fn a_label_needs_a_reason() {

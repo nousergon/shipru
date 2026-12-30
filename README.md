@@ -47,7 +47,7 @@ Your issues can be in Linear too: see `[linear]` in [shipru.example.toml](shipru
 | Command         | What it does                                                                    |
 | --------------- | ------------------------------------------------------------------------------- |
 | `shipru init` | Write the first settings and an example issue for the repository you are in |
-| `shipru try`    | Work on one issue from a file, without GitHub                                   |
+| `shipru try`    | Work from an issue file without GitHub, or use `--review BRANCH` to review an existing revision against the default branch |
 | `shipru doctor` | Check that everything is there and safe, and say how to fix what isn't |
 | `shipru check` | Run each repository's own check in the sandbox, on its newest code, before any issue depends on it |
 | `shipru app` | Make the GitHub App that Shipru works as, with one click in your browser |

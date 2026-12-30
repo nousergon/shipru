@@ -16,7 +16,7 @@ use shipru::{
     compare::{self, Book, Comparison, Past, Task},
     config::Config,
     dashboard::Dashboard,
-    engine::{Engine, Hub, Next},
+    engine::{Engine, Hub, Next, ReviewBy},
     git::{branch, free_number},
     github::{self, Registration},
     init,
@@ -27,7 +27,7 @@ use shipru::{
     offers::{Offer, Router},
     sandbox::{Net, Sandbox},
 };
-use shipru_core::{Event, Stage};
+use shipru_core::{Event, Review, Stage};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use tracing::{error, info, info_span, warn};
 use uuid::Uuid;
@@ -77,6 +77,9 @@ enum Command {
         /// A git repository. The finished change becomes a branch there
         #[arg(long, default_value = ".")]
         code: PathBuf,
+        /// Review this revision against the default branch instead of writing a change
+        #[arg(long, value_name = "BRANCH")]
+        review: Option<String>,
     },
     /// Say what Shipru is doing. It fails if Shipru is down or stuck, and only warns of an agent that keeps failing
     Status,
@@ -140,7 +143,7 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
     let config = Config::open(&cli.config)?;
     let ledger = config.folder.join("ledger.db");
     match &cli.command {
-        Command::Try { issue, code } => attempt(&config, issue, code)?,
+        Command::Try { issue, code, review } => attempt(&config, issue, code, review.as_deref())?,
         Command::Doctor => doctor(&config)?,
         Command::Check { repos } => check(&config, repos)?,
         Command::App => app(&config)?,
@@ -532,26 +535,39 @@ fn compare(
         .map_err(|failure| failure.detail.into())
 }
 
-fn attempt(config: &Config, issue: &Path, code: &Path) -> Result<(), Box<dyn Error>> {
+fn attempt(config: &Config, issue: &Path, code: &Path, review: Option<&str>) -> Result<(), Box<dyn Error>> {
     let text = fs::read_to_string(issue).map_err(|error| format!("{} can't be read: {error}", issue.display()))?;
     let stop = Arc::new(AtomicBool::new(false));
     let folder = config.folder.join("try");
-    // Every try starts from nothing, whatever the last one left.
-    if folder.exists() {
-        fs::remove_dir_all(&folder)?;
-    }
-    fs::create_dir_all(&folder)?;
-    let local = &Local::new(code.canonicalize()?, folder.clone(), &text);
-    let mut shop = config.shop(&config.with_a_role(), local, Arc::clone(&stop), variable)?;
+    // The ledger's own lock lives inside the folder that each try replaces.
+    fs::create_dir_all(&config.folder)?;
+    let lock = fs::File::open(&config.folder)?;
+    lock.lock()?;
+    let id = config.first(free_number(code).map_err(|trouble| trouble.detail)?)?;
+    let mut local = Local::new(code.canonicalize()?, folder.clone(), &text);
+    local.prepare(&id, review)?;
+    let mut settings = config.settings()?;
+    let agents = if review.is_some() {
+        settings.review_by = ReviewBy::Any;
+        settings.reviewers.iter().map(|agent| agent.name.clone()).collect()
+    } else {
+        config.with_a_role()
+    };
+    let local = &local;
+    let mut shop = config.shop(&agents, local, Arc::clone(&stop), variable)?;
     shop.dir.clone_from(&folder);
     // Nobody has reviewed the code here, so nothing else may run what it installs.
     shop.installed = folder.join("installed");
     let records = folder.join("ledger.db");
     let mut ledger = Ledger::open(&records)?;
-    let id = config.first(free_number(code).map_err(|trouble| trouble.detail)?)?;
-    let label = local.issue.label.clone().unwrap_or_default();
-    ledger.record(&id, &Event::Admitted { label, labels: vec![] })?;
-    let engine = Engine::new(ledger, local, shop, config.settings()?, Alerts::default());
+    if review.is_none() {
+        let label = local.issue.label.clone().unwrap_or_default();
+        ledger.record(&id, &Event::Admitted { label, labels: vec![] })?;
+    }
+    let engine = Engine::new(ledger, local, shop, settings, Alerts::default());
+    if review.is_some() {
+        engine.admit()?;
+    }
     loop {
         match engine.step(&id)? {
             Next::Again => {}
@@ -561,7 +577,19 @@ fn attempt(config: &Config, issue: &Path, code: &Path) -> Result<(), Box<dyn Err
         }
     }
     let reader = Reader::open(&records)?;
-    if reader.item(&id)?.is_some_and(|item| item.stage == Stage::AlreadyDone) {
+    let item = reader.item(&id)?;
+    if review.is_some() {
+        let Some(item) =
+            item.filter(|item| item.stage == Stage::Reviewed && matches!(item.review, Some(Review::By(_))))
+        else {
+            return Err("no reviewer gave a verdict".into());
+        };
+        return match item.findings {
+            Some(findings) => Err(findings.into()),
+            None => Ok(()),
+        };
+    }
+    if item.is_some_and(|item| item.stage == Stage::AlreadyDone) {
         return Ok(());
     }
     if !engine.waits_to_land(&id)? {
