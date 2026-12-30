@@ -184,6 +184,7 @@ pub struct Item {
     /// What reviews found when the issue was last worked on. The next writer hears it, however that round ended.
     pub given_up: Vec<String>,
     /// For each reviewer without a usable verdict on `head`, the last failure in milliseconds and the count.
+    /// The first failure delays a retry. The second rules the reviewer out for this version.
     pub no_verdict: BTreeMap<String, (u64, u32)>,
     /// When a reviewer last ran on this version, including sessions that failed for other reasons.
     pub last_review: Option<u64>,

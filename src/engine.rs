@@ -1149,10 +1149,12 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         let since = |at| now.saturating_sub(Duration::from_millis(at));
         let mut waiting = false;
+        let mut ruled_out = false;
         let mut left = self.reviewers(&families).filter(|agent| !judged(agent));
         let Some((reviewer, allowance)) = left.find_map(|agent| {
             let failure = item.no_verdict.get(&agent.name);
             if failure.is_some_and(|&(_, count)| count >= 2) {
+                ruled_out = true;
                 return None;
             }
             waiting = true;
@@ -1161,8 +1163,8 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             }
             Some((agent, self.allow(agent, id.repo())?))
         }) else {
-            // Limits alone never stop a review. After a missing verdict, give the others a day to begin.
-            if waiting && (item.no_verdict.is_empty() || item.last_review.is_none_or(|at| since(at) < DAY)) {
+            // Limits alone never stop a review. Once a reviewer is ruled out, give the others a day to begin.
+            if waiting && (!ruled_out || item.last_review.is_none_or(|at| since(at) < DAY)) {
                 return Ok(Next::Later);
             }
             let why = if item.content_refused.is_some() {

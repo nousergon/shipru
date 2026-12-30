@@ -1612,6 +1612,19 @@ fn a_second_refusal_leaves_the_item_waiting_forever_for_the_other_reviewer() {
 }
 
 #[test]
+fn a_single_refusal_stops_the_item_when_both_reviewers_reach_their_limits() {
+    let setup = Setup::new();
+    setup.world.state().resting = vec!["three".into()];
+    setup.world.state().reviews = vec![Err(ours(Ours::ContentRefused))];
+    setup.drive();
+    setup.world.state().resting.push("two".into());
+    setup.age(&id(), 24);
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Reviewing);
+    assert!(setup.world.state().comments.is_empty());
+}
+
+#[test]
 fn a_wait_for_reviewers_at_their_limits_stops_the_item() {
     let setup = Setup::new();
     setup.world.state().resting = vec!["two".into(), "three".into()];
