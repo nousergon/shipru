@@ -24,6 +24,8 @@ This changes nothing but one new branch, and nothing on GitHub. You need Linux o
 
 You get a branch that passed your check, with the review printed above it, or the reason there is none.
 
+Shipru sets `SHIPRU_JOB` for each agent to its role and item, such as `writer owner/name#12`, so you can track model costs by job.
+
 ## Run it on GitHub
 
 1. Sign in with GitHub's own `gh auth login`, or put a token in `GITHUB_TOKEN`.
