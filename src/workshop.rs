@@ -932,25 +932,15 @@ impl<S: Source> Shop<S> {
             what: Ours::Git,
             detail: "Draft parent missing in Shop::forbidden".into(),
         })?;
-        let diff_failed = |error: Trouble| Trouble {
-            detail: "git diff failed in Shop::forbidden".into(),
-            ..error
-        };
         // Check both what the writer changed (including removals) and what the replacement would publish.
         for from in std::iter::once(base).chain((parent != base).then_some(parent.as_str())) {
-            if repo.mentions(from, head, secrets).map_err(diff_failed)? {
+            if repo.mentions(from, head, secrets)? {
                 let why = "The last draft held a sign-in or key. Never write one into a file.";
                 return Ok(Some(why.into()));
             }
-            if !workflows {
-                let touched = repo
-                    .changed(&format!("{from}..{head}"), &[WORKFLOWS.into()])
-                    .map_err(diff_failed)?;
-                if !touched.is_empty() {
-                    return Ok(Some(
-                        "The last draft changed GitHub workflow files. Only a person may do that.".into(),
-                    ));
-                }
+            if !workflows && repo.changes_workflows(from, head)? {
+                let why = "The last draft changed GitHub workflow files. Only a person may do that.";
+                return Ok(Some(why.into()));
             }
         }
         Ok(None)
