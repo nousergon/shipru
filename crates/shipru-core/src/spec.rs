@@ -116,10 +116,14 @@ pub fn tests(body: &str) -> Vec<(&str, &str)> {
         .collect()
 }
 
+pub(crate) fn heading(line: &str) -> String {
+    line.trim().trim_matches(['#', ' ', ':']).to_lowercase()
+}
+
 /// The lines after the first heading that fits, up to the next one.
 pub(crate) fn section(body: &str, fits: impl Fn(&str) -> bool) -> Option<impl Iterator<Item = &str>> {
     let mut lines = body.lines().map(str::trim);
-    lines.find(|line| line.starts_with('#') && fits(line.trim_matches(['#', ' ', ':']).to_lowercase().as_str()))?;
+    lines.find(|line| line.starts_with('#') && fits(&heading(line)))?;
     Some(lines.take_while(|line| !line.starts_with('#')))
 }
 

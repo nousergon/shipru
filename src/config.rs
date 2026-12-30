@@ -64,6 +64,9 @@ pub struct Config {
     /// These go from an issue to its pull request.
     #[serde(default)]
     pull_labels: Vec<String>,
+    /// The section each of these labels asks for in an issue.
+    #[serde(default)]
+    sections: BTreeMap<String, String>,
     /// On a pull request of anybody else, it asks for one review of it, as a comment.
     review_label: Option<String>,
     /// A program and its arguments that gets the verdict on each pull request, as when it has to come from an account of its
@@ -489,6 +492,7 @@ impl Config {
             &settings.trusted,
             self.folder.clone(),
         );
+        github.require_sections(self.sections.clone());
         github.tell_verdicts_to(self.verdict_command.clone());
         if let Some(linear) = &self.linear {
             let key = variable(&linear.key_env).filter(|key| !key.is_empty());
