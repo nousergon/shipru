@@ -219,6 +219,7 @@ pub struct Github {
     /// A repository whose issues may ask for a change in any of `repos`.
     tracker: Option<String>,
     labels: Labels,
+    sections: BTreeMap<String, String>,
     linear: Option<Linear>,
     /// The same for people in Linear, by the address of their account.
     people: Vec<String>,
@@ -249,6 +250,7 @@ impl Github {
             repos,
             tracker: tracker.map(str::to_lowercase),
             labels,
+            sections: BTreeMap::new(),
             linear: None,
             people: vec![],
             folder,
@@ -265,6 +267,10 @@ impl Github {
     pub fn listen_to(&mut self, linear: Linear, people: Vec<String>) {
         self.linear = Some(linear);
         self.people = people;
+    }
+
+    pub(crate) fn require_sections(&mut self, sections: BTreeMap<String, String>) {
+        self.sections = sections;
     }
 
     /// A program of the operator's gets every verdict too.
@@ -382,7 +388,15 @@ impl Github {
             return Ok(None);
         };
         let stranger = self.stranger(id, label, &issue.user_content_edits, &issue.timeline_items)?;
-        Ok(stranger.or_else(|| shipru_core::Issue::missing_from(&issue.body)))
+        Ok(stranger
+            .or_else(|| shipru_core::Issue::missing_from(&issue.body))
+            .or_else(|| {
+                let labels = &issue.labels.nodes;
+                self.sections
+                    .iter()
+                    .filter(|(name, _)| labels.iter().any(|label| label.name.eq_ignore_ascii_case(name)))
+                    .find_map(|(_, heading)| shipru_core::Issue::missing_section(&issue.body, heading))
+            }))
     }
 
     /// Whether somebody who may not change the repository labelled it, or changed its words since.
@@ -1357,6 +1371,36 @@ fn failed(commit: &Value) -> Vec<&Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_label_needs_a_reason() {
+        let example = include_str!("../../shipru.example.toml");
+        let settings = format!("sections = {{ hard = ' Why HARD: ' }}\n{example}\n[github]\ntrusted = ['writer']");
+        let github = crate::config::Config::read(&settings)
+            .unwrap()
+            .github(|_| Some("unused".into()))
+            .unwrap();
+        let id = "owner/name#1".parse().unwrap();
+        let mut issue: IssueNode = serde_json::from_value(json!({
+            "number": 1, "title": "Fix it", "body": "## Acceptance\nIt works", "state": "OPEN",
+            "issueDependenciesSummary": {"blockedBy": 0},
+            "labels": {"nodes": [{"name": "ready"}, {"name": "easy"}]},
+            "userContentEdits": {"nodes": []},
+            "timelineItems": {"nodes": [{
+                "__typename": "LabeledEvent", "createdAt": "2026-01-01T00:00:00Z",
+                "label": {"name": "ready"}, "actor": {"__typename": "User", "login": "writer"}
+            }]}
+        }))
+        .unwrap();
+        assert_eq!(github.problem(&id, &issue).unwrap(), None);
+        issue.labels.nodes[1].name = "Hard".into();
+        let missing = Some(shipru_core::Issue::NoSection);
+        assert_eq!(github.problem(&id, &issue).unwrap(), missing);
+        issue.body.push_str("\n## Why hard\n  \n## Notes\nLater");
+        assert_eq!(github.problem(&id, &issue).unwrap(), missing);
+        issue.body = "## Acceptance\nIt works\n## Why hard\nTwo systems disagree.".into();
+        assert_eq!(github.problem(&id, &issue).unwrap(), None);
+    }
 
     #[test]
     fn check_log_cleanup_buries_the_error() {
