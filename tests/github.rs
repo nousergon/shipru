@@ -420,6 +420,14 @@ fn blocked_by(
                 let about = json!({ "pullRequests": pulls, "then": then, "now": { "target": now } });
                 (200, json!({ "data": { "repository": about } }))
             }
+            "GET /repos/o/r/rules/branches/main?per_page=100" => {
+                let checks = json!([{ "context": "lint" }, { "context": VERDICT }]);
+                let parameters = json!({ "required_status_checks": checks });
+                (
+                    200,
+                    json!([{ "type": "required_status_checks", "parameters": parameters }]),
+                )
+            }
             _ => (200, json!("unused import")),
         }),
     );
@@ -445,15 +453,20 @@ fn a_change_that_can_not_merge_looks_like_one_that_waits() {
 
 #[test]
 fn a_required_check_that_still_runs_looks_green() {
-    let after = |conclusion: Value, required| {
-        let check = json!({ "name": "lint", "conclusion": conclusion, "required": required });
+    let after = |name: &str, conclusion: Value, required| {
+        let check = json!({ "name": name, "conclusion": conclusion, "required": required });
         blocked_by("MERGEABLE", "BLOCKED", check, &Value::Null, ["SUCCESS"; 2], json!([])).unwrap()
     };
-    for open in [Value::Null, "PENDING".into(), "EXPECTED".into()] {
-        assert_eq!(after(open.clone(), true), Some(Blocked::Pending));
-        assert_eq!(after(open, false), None, "GitHub doesn't wait for it either");
+    for open in [Value::Null, "PENDING".into(), "EXPECTED".into(), "CANCELLED".into()] {
+        assert_eq!(after("lint", open.clone(), true), Some(Blocked::Pending));
+        assert_eq!(after("lint", open, false), None, "GitHub doesn't wait for it either");
     }
-    assert_eq!(after("SUCCESS".into(), true), None);
+    assert_eq!(after("lint", "SUCCESS".into(), true), None);
+    assert_eq!(
+        after("docs", "SUCCESS".into(), false),
+        Some(Blocked::Pending),
+        "lint isn't there yet"
+    );
 }
 
 #[test]

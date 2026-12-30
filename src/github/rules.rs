@@ -91,6 +91,11 @@ fn own_rule(repo: &str, app: u64) -> String {
 }
 
 impl Rules {
+    /// The names of the checks that it requires.
+    pub(super) fn required(&self) -> impl Iterator<Item = &str> {
+        self.checks.iter().map(|(name, _)| name.as_str())
+    }
+
     fn read(rules: &Value, older: &Value) -> Self {
         let rules = rules.as_array().map(Vec::as_slice).unwrap_or_default();
         let has = |kind: &str| rules.iter().any(|rule| rule["type"] == kind);

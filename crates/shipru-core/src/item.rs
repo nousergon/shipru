@@ -356,7 +356,7 @@ impl Item {
                 told: None,
                 ..to(Stage::Checking)
             }),
-            (Stage::Checking | Stage::Landing, Event::CaughtUp { head }) => Ok(Self {
+            (Stage::Checking | Stage::Reviewing | Stage::Landing, Event::CaughtUp { head }) => Ok(Self {
                 head: Some(head.clone()),
                 no_verdict: vec![],
                 content_refused: None,

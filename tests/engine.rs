@@ -1997,7 +1997,8 @@ fn a_change_that_can_never_merge_waits_forever() {
 fn a_change_that_github_will_refuse_is_reviewed() {
     let setup = Setup::new();
     let conflict = Blocked::Draft(Draft::Conflict, "it moved".into());
-    setup.world.state().early = vec![Blocked::Pending, conflict];
+    setup.world.state().early = vec![Blocked::Pending, Blocked::Behind, conflict];
+    setup.world.state().moved = 1;
     setup.drive();
     let asked = |setup: &Setup| setup.world.state().asked.clone();
     assert_eq!(

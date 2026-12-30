@@ -877,6 +877,15 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                         Err(Interrupted::Failed(Failure { fault, detail }, None))
                     }
                     Some(Blocked::Pending) => Ok(Next::Later),
+                    Some(Blocked::Behind) if item.caught_up < CATCH_UPS => {
+                        let newer = self.workshop.catch_up(id, head);
+                        let newer = newer.map_err(|failure| Interrupted::Failed(failure, None))?;
+                        if newer == head {
+                            return Ok(Next::Later);
+                        }
+                        self.record(id, &Event::CaughtUp { head: newer })?;
+                        Ok(Next::Again)
+                    }
                     _ => self.review(id, item, &issue, head, workflows),
                 }
             }

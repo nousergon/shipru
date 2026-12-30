@@ -162,7 +162,7 @@ query($pull: ID!) {
       ... on AutoMergeDisabledEvent { actor { login } }
       ... on RemovedFromMergeQueueEvent { actor { login } reason }
     } }
-    commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100) { nodes {
+    commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100) { pageInfo { hasNextPage } nodes {
       ... on CheckRun { name conclusion databaseId required: isRequired(pullRequestId: $pull) }
       ... on StatusContext { name: context conclusion: state required: isRequired(pullRequestId: $pull) }
     } } } } } }
@@ -954,6 +954,11 @@ impl Hub for &Github {
         let token = self.token(id.repo(), Purpose::Read)?;
         let answer = self.http.graphql(&token, CHECKS, &json!({ "pull": pull.id }))?;
         let pull = &answer["node"];
+        let commit = &pull["commits"]["nodes"][0]["commit"];
+        // Right after a push, GitHub still answers for the commit before it.
+        if commit["oid"] != head {
+            return Ok(Some(Blocked::Pending));
+        }
         if let Some(asked) = changes_asked(pull, head) {
             return Ok(Some(Blocked::Draft(Draft::ChangesAsked, asked)));
         }
@@ -978,11 +983,10 @@ impl Hub for &Github {
             }
             _ => {}
         }
-        let commit = &pull["commits"]["nodes"][0]["commit"];
         let mut red = failed(commit);
-        red.retain(|check| commit["oid"] == head && check["required"] == true);
+        red.retain(|check| check["required"] == true);
         if red.is_empty() {
-            if commit["oid"] != head || pull["mergeable"] == "UNKNOWN" || pending(commit) {
+            if pull["mergeable"] == "UNKNOWN" || pending(commit, &self.rules(id.repo())?.1) {
                 return Ok(Some(Blocked::Pending));
             }
             return Ok((pull["mergeStateStatus"] == "BEHIND").then_some(Blocked::Behind));
@@ -1368,14 +1372,19 @@ fn wish(review: &Value) -> String {
     asked
 }
 
-/// Whether a required check has not ended.
-fn pending(commit: &Value) -> bool {
-    let checks = commit["statusCheckRollup"]["contexts"]["nodes"].as_array();
-    let open = |check: &Value| matches!(check["conclusion"].as_str(), None | Some("PENDING" | "EXPECTED"));
-    checks
-        .into_iter()
-        .flatten()
-        .any(|check| check["required"] == true && open(check))
+/// Whether GitHub still wants to hear of a required check. One that was cancelled has to run again. Our own verdict
+/// comes only after the review, and so may a required workflow, which GitHub doesn't mark as required here.
+fn pending(commit: &Value, rules: &rules::Rules) -> bool {
+    let contexts = &commit["statusCheckRollup"]["contexts"];
+    let checks = contexts["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let fine = |check: &Value| matches!(check["conclusion"].as_str(), Some("SUCCESS" | "NEUTRAL" | "SKIPPED"));
+    let passed = |name: &Value| checks.iter().any(|check| check["name"] == *name && fine(check));
+    let open = |check: &Value| check["required"] == true && check["name"] != VERDICT && !passed(&check["name"]);
+    // GitHub lists a check only once it knows of it. With more than one page, a missing one may be on the next.
+    let whole = contexts["pageInfo"]["hasNextPage"] != true;
+    let listed = |name: &str| checks.iter().any(|check| check["name"] == name);
+    let missing = |name: &str| name != VERDICT && whole && !listed(name);
+    checks.iter().any(open) || rules.required().any(missing)
 }
 
 /// The checks of a commit that failed.
