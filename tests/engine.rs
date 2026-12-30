@@ -1265,6 +1265,28 @@ fn two_rejected_offers() -> Setup {
 }
 
 #[test]
+fn work_on_another_issue_is_taken_for_one_more_version_because_both_change_the_readme() {
+    for (closes, verdicts) in [(vec!["issue 9".to_owned()], 1), (vec![], 0)] {
+        let setup = Setup::new();
+        setup.world.state().issues.clear();
+        for (number, issue) in [(100, "issue 7"), (101, "issue 8")] {
+            for round in 1..=2 {
+                let id = offer_files(&setup, number, &format!("{number}-{round}"), &["README.md"], &["red"]);
+                setup.world.state().offer.as_mut().unwrap().closes = vec![issue.into()];
+                setup.world.state().reviews = vec![fail("wrong")];
+                setup.drive_item(&id);
+            }
+        }
+        let asked = setup.world.state().asked.len();
+        let id = offer_files(&setup, 102, "c1", &["README.md", "src/a.rs"], &["red"]);
+        setup.world.state().offer.as_mut().unwrap().closes = closes;
+        setup.world.state().reviews = vec![Ok(Verdict::Pass)];
+        setup.drive_item(&id);
+        assert_eq!(setup.world.state().asked.len() - asked, verdicts);
+    }
+}
+
+#[test]
 fn the_same_files_without_a_closing_issue_get_fresh_rounds_in_every_pull_request() {
     let setup = two_rejected_offers();
     let asked = setup.world.state().asked.len();
