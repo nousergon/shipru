@@ -48,6 +48,8 @@ hold = ["migrations"]
 # workflows = true
 # A program that holds a change for a person by failing. It starts in a bare Git repository that it can only read, where
 # the change is `$BASE...$HEAD`, and what it prints says why. `$REPO` is the repository's name.
+# The file `$ISSUE` holds the title, labels and text of the issue, so it can also hold what an issue asks a person to merge.
+# What it prints stands on the pull request, so it should print none of an issue that not everybody there may read.
 # hold_command = ["./hold.sh"]
 # Files that say what to install, in `lists` below, and `.github/workflows` always wait for a person. Those you name here
 # wait only if `hold_command` says so. It decides what merges, and no more: GitHub runs a changed workflow with your

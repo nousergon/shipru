@@ -242,8 +242,8 @@ pub trait Workshop: Sync {
     fn catch_up(&self, id: &ItemId, head: &str) -> Result<String, Failure>;
     /// How many lines a landed change added, and how many were still there at `then`, in seconds since 1970.
     fn kept(&self, id: &ItemId, commit: &str, then: u64) -> Result<(u32, u32), Trouble>;
-    /// The files in a change that only a person may merge.
-    fn held(&self, id: &ItemId, head: &str) -> Result<Vec<String>, Failure>;
+    /// What only a person may merge: files in the change, and what a program finds in it or in its issue.
+    fn held(&self, id: &ItemId, issue: &Issue, head: &str) -> Result<Vec<String>, Failure>;
     /// Every agent that wrote into the branch of this item. A new draft builds on the last one.
     fn writers(&self, id: &ItemId) -> Result<Vec<String>, Trouble>;
     /// Lets the next draft begin from the default branch, with nothing of the last one. `false` if that would drop what a
@@ -817,7 +817,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             return Ok(Next::Again);
         }
 
-        // Once the change is reviewed, new words in the issue no longer matter.
+        // Once the change is reviewed, new words in the issue only matter for who merges it.
         if let Some(why) = issue.problem.filter(|_| item.stage != Stage::Landing) {
             let fault = Fault::Issue(why);
             return Err(Interrupted::Failed(
@@ -906,7 +906,15 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                     }
                     return self.stop(id, item, StopReason::TakenOver);
                 };
-                let held = self.workshop.held(id, head);
+                let held = self.workshop.held(id, &issue, head).map(|mut held| {
+                    // A stranger may have taken out what asked for a person.
+                    use shipru_core::Issue::{ChangedAfterLabel, LabelledByStranger};
+                    let stranger = issue
+                        .problem
+                        .filter(|why| matches!(why, ChangedAfterLabel | LabelledByStranger));
+                    held.extend(stranger.map(|why| why.words().to_owned()));
+                    held
+                });
                 // The settings may have changed since we asked. What may merge without a person is decided every time,
                 // before anything else that can fail.
                 if (!land || !held.as_ref().is_ok_and(Vec::is_empty)) && !self.let_go(id, item)? {
