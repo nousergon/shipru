@@ -134,6 +134,12 @@ impl Setup {
         self.write().result.unwrap_or_else(|failure| panic!("{failure:?}"))
     }
 
+    fn push(&self, head: &str) {
+        let repo = Repo::open(&self.shop.dir, self.id.repo()).unwrap();
+        let remote = self.shop.source.remote(self.id.repo()).unwrap();
+        assert!(repo.push(&remote, &self.id.key(), head).unwrap());
+    }
+
     fn review(&self, head: &str) -> Session<Verdict> {
         self.shop.review(&self.id, &issue(), head, "fake", None)
     }
@@ -615,7 +621,9 @@ fn a_crash_after_commit_keeps_an_unchecked_draft() {
     repo.check_out(&base, &code).unwrap();
     fs::create_dir_all(code.join(".github/workflows")).unwrap();
     fs::write(code.join(".github/workflows/a.yml"), "only-for-this-test").unwrap();
-    let head = repo.commit(&key, &base, &code, &BTreeMap::new(), "draft").unwrap();
+    let head = repo
+        .commit(&key, &base, &code, &BTreeMap::new(), "draft", "fake")
+        .unwrap();
     assert!(head.is_some());
     assert_eq!(repo.last(&key).unwrap(), None);
 }
@@ -659,11 +667,88 @@ fn a_forbidden_reversion_replaces_the_draft() {
 }
 
 #[test]
+fn a_failed_draft_reaches_the_remote_or_its_writer_is_forgotten() {
+    let mut setup = Setup::new(": > kept.txt; echo rejected > draft.txt", "Done");
+    let failed = setup.written().head;
+    let failure = setup.shop.check(&setup.id, &failed).unwrap_err();
+    assert_eq!(failure.fault, Fault::Draft(Draft::CheckFailed));
+
+    setup.act("echo fixed > kept.txt; rm draft.txt");
+    let other = setup.shop.programs["fake"].clone();
+    setup.shop.programs.insert("other".into(), other);
+    let repair = setup.shop.write(&setup.id, &issue(), "other", None, None);
+    let fixed = repair.result.unwrap().head;
+    setup.shop.check(&setup.id, &fixed).unwrap();
+    setup.push(&fixed);
+
+    let origin = setup.dir.path().join("origin");
+    let range = "main..shipru/7";
+    assert_eq!(git(&origin, &["rev-list", range]).trim(), fixed);
+    assert!(!git(&origin, &["log", "-p", range]).contains("rejected"));
+    let message = git(&origin, &["log", "--format=%B", range]);
+    let trailers = message.trim().rsplit("\n\n").next().unwrap();
+    assert_eq!(trailers, "Written-by: fake\nWritten-by: other");
+    assert_eq!(setup.shop.writers(&setup.id).unwrap(), ["fake", "other"]);
+}
+
+#[test]
+fn a_broken_push_record_makes_a_draft_look_unpublished() {
+    let setup = Setup::new("echo first > draft.txt", "Done");
+    let first = setup.written().head;
+    setup.push(&first);
+    let repo = Repo::open(&setup.shop.dir, "o/r").unwrap();
+    fs::write(repo.folder().join("refs/shipru/sent/7"), "rejected").unwrap();
+    let code = setup.dir.path().join("origin");
+    let failure = repo
+        .commit("7", &first, &code, &BTreeMap::new(), "draft", "fake")
+        .unwrap_err();
+    assert_eq!(failure.what, Ours::Git);
+    assert!(!failure.detail.contains("rejected"));
+    assert_eq!(repo.last("7").unwrap(), Some(first));
+}
+
+#[test]
+fn a_repair_replaces_a_pushed_draft() {
+    let setup = Setup::new("", "");
+    let repo = Repo::open(&setup.shop.dir, "o/r").unwrap();
+    let remote = setup.shop.source.remote("o/r").unwrap();
+    let base = repo.fetch(&remote).unwrap();
+    let code = setup.dir.path().join("code");
+    fs::create_dir(&code).unwrap();
+    repo.check_out(&base, &code).unwrap();
+    let write = |parent: &str, text: &str| {
+        fs::write(code.join("kept.txt"), text).unwrap();
+        let head = repo
+            .commit("7", parent, &code, &BTreeMap::new(), "draft", "fake")
+            .unwrap()
+            .unwrap();
+        repo.keep("7", &head).unwrap();
+        head
+    };
+    let first = write(&base, "first");
+    setup.push(&first);
+    // No fetch since the push. Only our own record knows it succeeded.
+    let second = write(&first, "second");
+    assert_eq!(repo.find(&format!("{second}^")).unwrap(), Some(first));
+
+    // A crash after the push leaves only the fetched branch to tell us.
+    git(
+        repo.folder(),
+        &["push", &remote.url, &format!("{second}:refs/heads/shipru/7")],
+    );
+    repo.fetch(&remote).unwrap();
+    let third = write(&second, "third");
+    assert_eq!(repo.find(&format!("{third}^")).unwrap(), Some(second));
+    setup.push(&third);
+}
+
+#[test]
 fn a_workflow_that_an_earlier_draft_left_in_the_history_goes_unseen() {
     let mut setup = Setup::new("mkdir -p .github/workflows; echo x > .github/workflows/a.yml", "Done");
     setup.shop.projects.get_mut("o/r").unwrap().workflows = true;
     let first = setup.written().head;
     assert!(setup.shop.changes_workflows(&setup.id, &first).unwrap());
+    setup.push(&first);
     // GitHub refuses the push of any commit that touches one, unless it was told.
     setup.act("rm -r .github; echo new > new.txt");
     let second = setup.written().head;

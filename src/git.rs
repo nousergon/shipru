@@ -24,6 +24,8 @@ use crate::engine::{Change, Trouble};
 
 /// How much history an agent gets to read.
 const HISTORY: &str = "50";
+/// The author of drafts made here.
+const AUTHOR: &str = "shipru@localhost";
 /// Who wrote a commit that doesn't say it, such as a person's.
 const UNKNOWN: &str = "?";
 /// Git's own name for a folder with nothing in it.
@@ -101,6 +103,7 @@ impl Repo {
         sign_in(&mut command, remote);
         let pushed = command.output().map_err(broken)?;
         if pushed.status.success() {
+            self.draft_git(["update-ref", &sent_ref(key), commit])?;
             return Ok(true);
         }
         // The form that programs may rely on: a line that starts with "!" and ends with the reason.
@@ -175,21 +178,26 @@ impl Repo {
             }
         }
         let since = format!("^{since}");
-        let names = self.git([
+        self.written_by(&range, &since)
+    }
+
+    fn written_by(&self, range: &str, limit: &str) -> Result<Vec<String>, Trouble> {
+        let names = self.draft_git([
             "log",
             "--reverse",
             "--no-merges",
-            "--format=by %(trailers:key=Written-by,valueonly,separator=%x20)",
-            &range,
-            &since,
+            "--format=by %(trailers:key=Written-by,valueonly,separator=%x00)",
+            limit,
+            range,
         ])?;
         let mut writers: Vec<String> = Vec::new();
         for line in names.lines() {
-            let name = Some(line.trim_start_matches("by").trim())
-                .filter(|name| !name.is_empty())
-                .unwrap_or(UNKNOWN);
-            if !writers.iter().any(|known| known == name) {
-                writers.push(name.to_owned());
+            for name in line.trim_start_matches("by").split('\0') {
+                let name = name.trim();
+                let name = if name.is_empty() { UNKNOWN } else { name };
+                if !writers.iter().any(|known| known == name) {
+                    writers.push(name.to_owned());
+                }
             }
         }
         Ok(writers)
@@ -197,7 +205,7 @@ impl Repo {
 
     /// The last draft of an issue.
     pub fn last(&self, key: &str) -> Result<Option<String>, Trouble> {
-        let pushed = self.find(&format!("refs/shipru/pushed/{key}"))?;
+        let pushed = self.find(&pushed_ref(key))?;
         let ours = self.find(&draft_ref(key))?;
         Ok(match (pushed, ours) {
             (Some(pushed), Some(ours)) if self.contains(&ours, &pushed)? => Some(ours),
@@ -272,19 +280,62 @@ impl Repo {
         files.collect::<io::Result<_>>().map_err(broken)
     }
 
-    /// Commits what a folder holds now, on top of `parent`, without the files of `extra` that are still the same.
+    /// Git can skip a broken ref with only a warning. Never decide what to publish from a partial answer.
+    fn draft_git<const N: usize>(&self, args: [&str; N]) -> Result<String, Trouble> {
+        let failed = || Trouble {
+            what: Ours::Git,
+            detail: format!("git {} failed in Repo::draft_git", args[0]),
+        };
+        let result = self.command(args).output().map_err(|_| failed())?;
+        if !result.status.success() || !result.stderr.is_empty() {
+            return Err(failed());
+        }
+        let text = String::from_utf8(result.stdout).map_err(|_| failed())?;
+        Ok(text.trim_end().to_owned())
+    }
+
+    /// Like git commit --amend, but only for our own unpublished draft. The fetched branch also
+    /// covers a crash between a successful push and recording it here.
+    fn replace(&self, key: &str, base: &str) -> Result<Option<(String, Vec<String>)>, Trouble> {
+        let draft = draft_ref(key);
+        let refs = self.draft_git([
+            "for-each-ref",
+            "--contains",
+            base,
+            "--format=%(refname) %(objectname)",
+            &draft,
+            &sent_ref(key),
+            &pushed_ref(key),
+            "refs/shipru/default",
+        ])?;
+        if refs != format!("{draft} {base}") {
+            return Ok(None);
+        }
+        let about = self.draft_git(["show", "-s", "--format=%ae %P", base])?;
+        let [AUTHOR, parent] = about.split(' ').collect::<Vec<_>>()[..] else {
+            return Ok(None);
+        };
+        let writers = self.written_by(base, "--no-walk")?;
+        if writers.is_empty() || writers.iter().any(|name| name == UNKNOWN) {
+            return Ok(None);
+        }
+        Ok(Some((parent.to_owned(), writers)))
+    }
+
+    /// Commits what a folder holds now, without the files of `extra` that are still the same.
     /// `None` if nothing changed. Does not move the draft ref; call `keep` after checking the commit.
     pub fn commit(
         &self,
         key: &str,
-        parent: &str,
+        base: &str,
         from: &Path,
         extra: &Extra,
         message: &str,
+        writer: &str,
     ) -> Result<Option<String>, Trouble> {
         let index = self.dir.join(format!("index-{}", key.replace('/', "-")));
         let at = |args: &[&str]| output(self.on(from, &index, args));
-        at(&["read-tree", parent])?;
+        at(&["read-tree", base])?;
         at(&["add", "--all", "."])?;
         let same = extra
             .iter()
@@ -302,10 +353,18 @@ impl Repo {
         }
         let tree = at(&["write-tree"])?;
         fs::remove_file(&index).map_err(broken)?;
-        if tree == self.git(["rev-parse", &format!("{parent}^{{tree}}")])? {
+        if tree == self.git(["rev-parse", &format!("{base}^{{tree}}")])? {
             return Ok(None);
         }
-        let head = self.git(["commit-tree", &tree, "-p", parent, "-m", message])?;
+        let (parent, mut writers) = self.replace(key, base)?.unwrap_or_else(|| (base.to_owned(), vec![]));
+        if !writers.iter().any(|name| name == writer) {
+            writers.push(writer.to_owned());
+        }
+        let mut message = format!("{message}\n");
+        for name in writers {
+            let _ = write!(message, "\nWritten-by: {name}");
+        }
+        let head = self.draft_git(["commit-tree", &tree, "-p", &parent, "-m", &message])?;
         Ok(Some(head))
     }
 
@@ -384,12 +443,16 @@ impl Repo {
 
     /// The changed files that match any of these. Git reads each as a folder, a file or a pattern.
     pub fn touched(&self, default: &str, head: &str, places: &[String]) -> Result<Vec<String>, Trouble> {
-        let range = format!("{default}...{head}");
+        self.changed(&format!("{default}...{head}"), places)
+    }
+
+    /// The files changed between two trees, even when one draft replaces another.
+    pub(crate) fn changed(&self, range: &str, places: &[String]) -> Result<Vec<String>, Trouble> {
         // Without a place to look for, git would list every file.
         if places.is_empty() {
             return Ok(vec![]);
         }
-        let args = ["diff", "--no-ext-diff", "--no-renames", "--name-only", &range, "--"];
+        let args = ["diff", "--no-ext-diff", "--no-renames", "--name-only", range, "--"];
         let names = self.git(args.into_iter().chain(places.iter().map(String::as_str)))?;
         Ok(names.lines().map(str::to_owned).collect())
     }
@@ -606,6 +669,14 @@ pub fn free_number(code: &Path) -> Result<u64, Trouble> {
     Ok(taken.max().unwrap_or(0) + 1)
 }
 
+fn pushed_ref(key: &str) -> String {
+    format!("refs/shipru/pushed/{key}")
+}
+
+fn sent_ref(key: &str) -> String {
+    format!("refs/shipru/sent/{key}")
+}
+
 fn draft_ref(key: &str) -> String {
     format!("refs/shipru/draft/{key}")
 }
@@ -626,9 +697,9 @@ fn git() -> Command {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_AUTHOR_NAME", "Shipru")
-        .env("GIT_AUTHOR_EMAIL", "shipru@localhost")
+        .env("GIT_AUTHOR_EMAIL", AUTHOR)
         .env("GIT_COMMITTER_NAME", "Shipru")
-        .env("GIT_COMMITTER_EMAIL", "shipru@localhost")
+        .env("GIT_COMMITTER_EMAIL", AUTHOR)
         .stdin(Stdio::null());
     command
 }

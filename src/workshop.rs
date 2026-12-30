@@ -256,7 +256,7 @@ impl<S: Source> Workshop for Shop<S> {
         // A sign-in may be renewed meanwhile, and the old one may still work.
         let secrets = RefCell::new(self.secrets(id, writer, &room));
         let (title, name) = (&issue.title, id.issue());
-        let message = format!("{title}\n\nFor {name}\n\nWritten-by: {writer}");
+        let message = format!("{title}\n\nFor {name}");
         let says_done = |text: &str| {
             text.lines()
                 .rev()
@@ -281,7 +281,7 @@ impl<S: Source> Workshop for Shop<S> {
                 answers: Self::answers(&answers, &secrets),
                 ..change
             };
-            let head = repo.commit(&id.key(), &base, &room.code, &installed, &message)?;
+            let head = repo.commit(&id.key(), &base, &room.code, &installed, &message, writer)?;
             // An earlier draft may be in the folder, so what counts is the difference from the default branch.
             let change = repo.change(&default, head.clone().unwrap_or_else(|| base.clone()))?;
             // A commit that undoes the whole draft still changes where the next attempt starts.
@@ -900,7 +900,7 @@ impl<S: Source> Shop<S> {
         if workflows {
             return Ok(None);
         }
-        let touched = repo.workflows(base, head)?;
+        let touched = repo.changed(&format!("{base}..{head}"), &[WORKFLOWS.into()])?;
         Ok((!touched.is_empty()).then(|| {
             format!(
                 "The last draft changed {}. Only a person may do that. Leave those files as they are.",
