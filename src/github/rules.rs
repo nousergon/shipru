@@ -111,16 +111,15 @@ impl Rules {
 
     fn read(rules: &Value, older: &Value) -> Result<Self, Trouble> {
         let rules = rules.as_array().ok_or_else(incomplete_checks)?;
-        if !older.is_object() || rules.iter().any(|rule| !rule["type"].is_string()) {
+        if rules.iter().any(|rule| !rule["type"].is_string()) {
             return Err(incomplete_checks());
         }
         let has = |kind: &str| rules.iter().any(|rule| rule["type"] == kind);
         let newer = rules.iter().filter(|rule| rule["type"] == "required_status_checks");
         let newer = newer.map(|rule| (&rule["parameters"]["required_status_checks"], "integration_id"));
-        let older = older["protection"]["required_status_checks"].get("checks");
-        let older = older.map(|list| (list, "app_id"));
+        let older = &older["protection"]["required_status_checks"]["checks"];
         let mut checks = vec![];
-        for (list, app) in newer.chain(older) {
+        for (list, app) in newer.chain([(older, "app_id")]) {
             for check in list.as_array().ok_or_else(incomplete_checks)? {
                 let name = check["context"]
                     .as_str()
@@ -141,11 +140,29 @@ impl Rules {
 mod tests {
     use super::*;
 
+    fn no_branch_checks() -> Value {
+        json!({ "protection": { "required_status_checks": { "checks": [] } } })
+    }
+
     #[test]
     fn incomplete_rules_look_like_a_branch_that_requires_nothing() {
         let partial = json!([{ "type": "required_status_checks", "parameters": {} }]);
         for rules in [json!({}), partial] {
-            assert!(Rules::read(&rules, &json!({})).is_err());
+            assert!(Rules::read(&rules, &no_branch_checks()).is_err());
+        }
+    }
+
+    #[test]
+    fn incomplete_branch_protection_looks_like_no_required_checks() {
+        for older in [
+            json!({}),
+            json!({ "protection": false }),
+            json!({ "protection": {} }),
+            json!({ "protection": { "required_status_checks": null } }),
+            json!({ "protection": { "required_status_checks": { "contexts": ["lint"] } } }),
+            json!({ "protection": { "required_status_checks": { "checks": {} } } }),
+        ] {
+            assert!(Rules::read(&json!([]), &older).is_err());
         }
     }
 
@@ -160,7 +177,8 @@ mod tests {
         for conclusion in [None, Some("CANCELLED")] {
             assert!(!rules.passed(&[check(conclusion)]));
         }
-        let no_rules = Rules::read(&json!([]), &json!({})).unwrap();
+        let no_rules = Rules::read(&json!([]), &no_branch_checks()).unwrap();
+        assert!(no_rules.passed(&[]));
         assert!(!no_rules.passed(&[check(None)]));
         assert!(rules.passed(&[check(None), check(Some("SUCCESS"))]));
     }

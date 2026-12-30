@@ -115,6 +115,16 @@ impl Drop for Setup {
     }
 }
 
+fn no_branch_protection() -> Value {
+    json!({
+        "protected": false,
+        "protection": {
+            "enabled": false,
+            "required_status_checks": { "enforcement_level": "off", "contexts": [], "checks": [] },
+        },
+    })
+}
+
 fn id() -> ItemId {
     "o/r#7".parse().unwrap()
 }
@@ -265,6 +275,7 @@ fn a_merge_of_something_other_than_the_checked_commit() {
             }
             "GET /repos/o/r" => (200, json!({ "default_branch": "main" })),
             "GET /repos/o/r/rules/branches/main?per_page=100" => (200, json!([])),
+            "GET /repos/o/r/branches/main" => (200, no_branch_protection()),
             _ => (200, json!({})),
         }),
     );
@@ -362,6 +373,7 @@ fn a_change_that_goes_around_the_merge_queue() {
             }
             "GET /repos/o/r" => (200, json!({ "default_branch": "main" })),
             "GET /repos/o/r/rules/branches/main?per_page=100" => (200, json!([{ "type": "merge_queue" }])),
+            "GET /repos/o/r/branches/main" => (200, no_branch_protection()),
             _ => (200, json!({})),
         }),
     );
@@ -446,7 +458,7 @@ fn with_checks(
             }
             "GET /repos/o/r" => (200, json!({ "default_branch": "main" })),
             "GET /repos/o/r/rules/branches/main?per_page=100" => (200, rules.clone()),
-            "GET /repos/o/r/branches/main" => (200, json!({})),
+            "GET /repos/o/r/branches/main" => (200, no_branch_protection()),
             "GET /repos/o/r/actions/jobs/3/logs" => (200, json!("unused import")),
             other => panic!("{other}"),
         }),
@@ -744,12 +756,13 @@ fn a_repository_where_github_would_not_stop_a_bad_merge() {
     let test = json!({ "context": "test" });
     let review = |app: u64| json!({ "context": VERDICT, "integration_id": app });
 
-    assert!(problems(rules(json!([test, review(42)])), json!({})).is_empty());
-    assert_eq!(problems(json!([]), json!({})).len(), 2);
-    assert!(problems(rules(json!([review(42)])), json!({}))[0].contains("no check of your own"));
+    let modern = |rules| problems(rules, no_branch_protection());
+    assert!(modern(rules(json!([test, review(42)]))).is_empty());
+    assert_eq!(modern(json!([])).len(), 2);
+    assert!(modern(rules(json!([review(42)])))[0].contains("no check of your own"));
     // Anyone's check of that name would do, or another app's.
-    assert!(problems(rules(json!([test, { "context": VERDICT }])), json!({}))[0].contains("app only"));
-    let how = &problems(rules(json!([test, review(41)])), json!({}))[0];
+    assert!(modern(rules(json!([test, { "context": VERDICT }])))[0].contains("app only"));
+    let how = &modern(rules(json!([test, review(41)])))[0];
     assert!(how.contains("app only"));
     let rule = how.split('\'').nth(1).unwrap();
     let rule: Value = serde_json::from_str(rule).unwrap();
