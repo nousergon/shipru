@@ -86,6 +86,8 @@ pub struct Reviewed {
     /// The first verdict on this item across all rounds.
     pub first: bool,
     pub refused: bool,
+    /// What a refusal said.
+    pub findings: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -323,7 +325,7 @@ impl Round {
         self.versions.push(version);
     }
 
-    fn verdict(&mut self, entry: &Entry, refused: bool) {
+    fn verdict(&mut self, entry: &Entry, findings: Option<&String>) {
         let Some(reviewer) = self.judge.take() else {
             return;
         };
@@ -338,7 +340,8 @@ impl Round {
             reviewer,
             added: draft.map(|draft| draft.added),
             first: false,
-            refused,
+            refused: findings.is_some(),
+            findings: findings.cloned(),
         });
     }
 
@@ -400,10 +403,10 @@ impl Round {
                 self.sessions.push(work.clone());
             }
             Event::Offered { .. } => self.judge = None,
-            Event::Approved { .. } => self.verdict(entry, false),
-            Event::Failed { fault, agent, .. } => {
+            Event::Approved { .. } => self.verdict(entry, None),
+            Event::Failed { fault, detail, agent } => {
                 if *fault == Fault::Draft(Draft::ReviewFindings) {
-                    self.verdict(entry, true);
+                    self.verdict(entry, Some(detail));
                 } else {
                     self.judge = None;
                 }
@@ -994,7 +997,7 @@ mod tests {
         };
         let failed = |fault| Event::Failed {
             fault,
-            detail: String::new(),
+            detail: "a.rs:1: wrong".into(),
             agent: None,
         };
         let events = [
@@ -1024,6 +1027,12 @@ mod tests {
             .map(|one| (one.writer.as_str(), one.reviewer.as_str(), one.first, one.refused))
             .collect();
         assert_eq!(pairs, [("one", "strict", true, true), ("two", "strict", false, false)]);
+        let said: Vec<_> = metrics.rounds[0]
+            .reviews
+            .iter()
+            .map(|one| one.findings.as_deref())
+            .collect();
+        assert_eq!(said, [Some("a.rs:1: wrong"), None]);
     }
 
     #[test]
