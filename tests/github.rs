@@ -386,11 +386,22 @@ fn blocked_on(
     base: [&str; 2],
     reviews: Value,
 ) -> Result<Option<Blocked>, Trouble> {
+    let check = json!({ "name": "lint", "conclusion": "FAILURE", "databaseId": 3, "required": required });
+    blocked_by(mergeable, state, check, last, base, reviews)
+}
+
+fn blocked_by(
+    mergeable: &str,
+    state: &str,
+    check: Value,
+    last: &Value,
+    base: [&str; 2],
+    reviews: Value,
+) -> Result<Option<Blocked>, Trouble> {
     let [then, now] = base.map(|conclusion| {
         let check = json!({ "name": "lint", "conclusion": conclusion });
         json!({ "statusCheckRollup": { "contexts": { "nodes": [check] } } })
     });
-    let check = json!({ "name": "lint", "conclusion": "FAILURE", "databaseId": 3, "required": required });
     let checks = json!({ "contexts": { "nodes": [check] } });
     let commits = json!({ "nodes": [{ "commit": { "oid": "c9", "statusCheckRollup": checks } }] });
     let node = json!({
@@ -429,6 +440,20 @@ fn a_change_that_can_not_merge_looks_like_one_that_waits() {
     assert!(detail.contains("lint") && detail.contains("unused import"), "{detail}");
     assert_eq!(blocked("MERGEABLE", "BEHIND", false), Some(Blocked::Behind));
     assert_eq!(blocked("MERGEABLE", "BLOCKED", false), None);
+    assert_eq!(blocked("UNKNOWN", "UNKNOWN", false), Some(Blocked::Pending));
+}
+
+#[test]
+fn a_required_check_that_still_runs_looks_green() {
+    let after = |conclusion: Value, required| {
+        let check = json!({ "name": "lint", "conclusion": conclusion, "required": required });
+        blocked_by("MERGEABLE", "BLOCKED", check, &Value::Null, ["SUCCESS"; 2], json!([])).unwrap()
+    };
+    for open in [Value::Null, "PENDING".into(), "EXPECTED".into()] {
+        assert_eq!(after(open.clone(), true), Some(Blocked::Pending));
+        assert_eq!(after(open, false), None, "GitHub doesn't wait for it either");
+    }
+    assert_eq!(after("SUCCESS".into(), true), None);
 }
 
 #[test]

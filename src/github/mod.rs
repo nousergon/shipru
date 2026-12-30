@@ -946,7 +946,11 @@ impl Hub for &Github {
 
     /// Only checks that GitHub's rules require count. Others may fail and it merges all the same.
     fn blocked(&self, id: &ItemId, head: &str) -> Result<Option<Blocked>, Trouble> {
-        let (_, pull) = self.open(id)?;
+        let at = self.look(id)?;
+        // GitHub may list a new pull request late.
+        let Some(pull) = self.current(&at) else {
+            return Ok(Some(Blocked::Pending));
+        };
         let token = self.token(id.repo(), Purpose::Read)?;
         let answer = self.http.graphql(&token, CHECKS, &json!({ "pull": pull.id }))?;
         let pull = &answer["node"];
@@ -978,6 +982,9 @@ impl Hub for &Github {
         let mut red = failed(commit);
         red.retain(|check| commit["oid"] == head && check["required"] == true);
         if red.is_empty() {
+            if commit["oid"] != head || pull["mergeable"] == "UNKNOWN" || pending(commit) {
+                return Ok(Some(Blocked::Pending));
+            }
             return Ok((pull["mergeStateStatus"] == "BEHIND").then_some(Blocked::Behind));
         }
         let (owner, name) = id.repo().split_once('/').unwrap_or_default();
@@ -1359,6 +1366,16 @@ fn wish(review: &Value) -> String {
         );
     }
     asked
+}
+
+/// Whether a required check has not ended.
+fn pending(commit: &Value) -> bool {
+    let checks = commit["statusCheckRollup"]["contexts"]["nodes"].as_array();
+    let open = |check: &Value| matches!(check["conclusion"].as_str(), None | Some("PENDING" | "EXPECTED"));
+    checks
+        .into_iter()
+        .flatten()
+        .any(|check| check["required"] == true && open(check))
 }
 
 /// The checks of a commit that failed.

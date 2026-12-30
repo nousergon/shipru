@@ -60,6 +60,8 @@ struct State {
     /// Agents whose plan is used up.
     resting: Vec<String>,
     blocked: Vec<Blocked>,
+    /// The same, while a commit has no verdict yet.
+    early: Vec<Blocked>,
     /// What people asked for, and how much of that each session heard.
     wishes: Vec<String>,
     heard: Vec<usize>,
@@ -293,8 +295,11 @@ impl Hub for &World {
     fn hand_over(&self, _: &ItemId) -> Result<(), Trouble> {
         Ok(())
     }
-    fn blocked(&self, _: &ItemId, _: &str) -> Result<Option<Blocked>, Trouble> {
+    fn blocked(&self, _: &ItemId, head: &str) -> Result<Option<Blocked>, Trouble> {
         Ok(self.call(|s| {
+            if s.pulls.values().any(|pull| pull.head == head) && !s.verdicts.contains_key(head) {
+                return s.early.pop();
+            }
             let blocked = s.blocked.pop();
             if let Some(Blocked::Draft(Draft::ChangesAsked, wish)) = &blocked {
                 s.wishes.push(wish.clone());
@@ -1986,6 +1991,25 @@ fn a_change_that_can_never_merge_waits_forever() {
         state.asked
     );
     assert_eq!(state.merging.iter().next_back().unwrap(), "c2");
+}
+
+#[test]
+fn a_change_that_github_will_refuse_is_reviewed() {
+    let setup = Setup::new();
+    let conflict = Blocked::Draft(Draft::Conflict, "it moved".into());
+    setup.world.state().early = vec![Blocked::Pending, conflict];
+    setup.drive();
+    let asked = |setup: &Setup| setup.world.state().asked.clone();
+    assert_eq!(
+        asked(&setup).len(),
+        2,
+        "two writers and no review yet: {:?}",
+        asked(&setup)
+    );
+    assert_eq!(setup.item().stage, Stage::Reviewing, "a check still runs");
+    setup.drive();
+    assert_eq!(asked(&setup).len(), 3, "{:?}", asked(&setup));
+    assert_eq!(setup.item().stage, Stage::Landed);
 }
 
 #[test]

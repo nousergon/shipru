@@ -304,7 +304,7 @@ pub struct Settings {
     pub reviews: usize,
 }
 
-/// Why GitHub will not merge a change, however long we wait.
+/// Why GitHub does not merge a change now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Blocked {
     Draft(Draft, String),
@@ -312,6 +312,8 @@ pub enum Blocked {
     Behind,
     /// Someone else told GitHub not to merge it.
     TakenOver,
+    /// GitHub hasn't finished a required check, or doesn't know yet whether the change merges.
+    Pending,
 }
 
 /// What to do with an item after a step.
@@ -864,7 +866,19 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 if !workflows && !self.publish(id, &issue, head, false)? {
                     return self.stop(id, item, StopReason::TakenOver);
                 }
-                self.review(id, item, &issue, head, workflows)
+                // What GitHub refuses comes back as another commit, and that needs a review of its own.
+                match self
+                    .hub
+                    .blocked(id, head)
+                    .map(|blocked| blocked.filter(|_| !workflows))?
+                {
+                    Some(Blocked::Draft(what, detail)) => {
+                        let fault = Fault::Draft(what);
+                        Err(Interrupted::Failed(Failure { fault, detail }, None))
+                    }
+                    Some(Blocked::Pending) => Ok(Next::Later),
+                    _ => self.review(id, item, &issue, head, workflows),
+                }
             }
             Stage::Landing if item.no_change => self.already_done(id, item, head),
             Stage::Landing => {
@@ -929,7 +943,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 let held = held.map_err(|failure| Interrupted::Failed(failure, None))?;
                 let blocked = self.hub.blocked(id, head)?;
                 // What comes next is another commit, and GitHub would merge that one before anyone reviewed it.
-                if blocked.is_some() && !self.let_go(id, item)? {
+                if !matches!(blocked, None | Some(Blocked::Pending)) && !self.let_go(id, item)? {
                     return Ok(Next::Again);
                 }
                 match blocked {
