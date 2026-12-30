@@ -7,6 +7,8 @@ use serde::Deserialize;
 use serde_json::json;
 use shipru_core::Tokens;
 
+use crate::workshop::FORGET;
+
 const LOGS: &str = ".pi/agent/sessions";
 
 /// US dollars for a million tokens.
@@ -45,7 +47,12 @@ pub fn files(
         provider["headers"] = json!(headers);
     }
     // Six retries take two minutes, so a session outlives a restart of the router.
-    let settings = json!({ "defaultProvider": "router", "defaultModel": model, "retry": { "maxRetries": 6 } });
+    let settings = json!({
+        "defaultProvider": "router",
+        "defaultModel": model,
+        "retry": { "maxRetries": 6 },
+        "shellCommandPrefix": format!(". ~/{FORGET}"),
+    });
     [
         (
             ".pi/agent/models.json",
@@ -110,6 +117,12 @@ mod tests {
             assert!(models.contains(&format!("\"api\":\"{api}\"")), "{models}");
             assert!(!models.contains("\"headers\""));
         }
+    }
+
+    #[test]
+    fn env_shows_the_routers_key_to_the_model() {
+        let [_, (_, settings)] = files("http://router/v1", Some("KEY"), None, "openai", "m", None);
+        assert!(settings.contains(r#""shellCommandPrefix":". ~/.forget""#), "{settings}");
     }
 
     #[test]
