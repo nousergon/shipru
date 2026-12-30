@@ -20,14 +20,26 @@ pub struct Price {
 }
 
 /// Pi's own settings files, with the router as its only provider.
-pub fn files(url: &str, key_variable: Option<&str>, model: &str, price: Option<Price>) -> [(&'static str, String); 2] {
+pub fn files(
+    url: &str,
+    key_variable: Option<&str>,
+    family: &str,
+    model: &str,
+    price: Option<Price>,
+) -> [(&'static str, String); 2] {
     // Pi's own default, 16384, ends a session in the middle of a long thought.
     let mut entry = json!({ "id": model, "maxTokens": 65536 });
     if let Some(Price { input, output, cached }) = price {
         entry["cost"] = json!({ "input": input, "output": output, "cacheRead": cached, "cacheWrite": input });
     }
     let key = key_variable.map_or("none".into(), |name| format!("${name}"));
-    let provider = json!({ "baseUrl": url, "api": "openai-completions", "apiKey": key, "models": [entry] });
+    // OpenAI refuses tools for its models that think, except in its newer interface.
+    let api = if family == "openai" {
+        "openai-responses"
+    } else {
+        "openai-completions"
+    };
+    let provider = json!({ "baseUrl": url, "api": api, "apiKey": key, "models": [entry] });
     // Six retries take two minutes, so a session outlives a restart of the router.
     let settings = json!({ "defaultProvider": "router", "defaultModel": model, "retry": { "maxRetries": 6 } });
     [
@@ -86,6 +98,14 @@ struct Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_openai_model_is_called_where_it_takes_no_tools_or_another_where_it_has_no_interface() {
+        for (family, api) in [("openai", "openai-responses"), ("deepseek", "openai-completions")] {
+            let [(_, models), _] = files("http://router/v1", None, family, "m", None);
+            assert!(models.contains(&format!("\"api\":\"{api}\"")), "{models}");
+        }
+    }
 
     #[test]
     fn tokens_left_out_or_said_to_be_zero() {

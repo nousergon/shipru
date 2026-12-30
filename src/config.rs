@@ -779,9 +779,15 @@ impl Config {
                 also = Some("pi".to_owned());
                 program.hosts = vec![self.router_host()?];
                 program.knows_cost = agent.price.is_some();
-                program.files = pi::files(&router.url, router.key_env.as_deref(), model, agent.price)
-                    .map(|(path, text)| (path.into(), text))
-                    .into();
+                program.files = pi::files(
+                    &router.url,
+                    router.key_env.as_deref(),
+                    &agent.family,
+                    model,
+                    agent.price,
+                )
+                .map(|(path, text)| (path.into(), text))
+                .into();
                 program.is_pi = true;
                 variables.extend(router.key_env.clone());
             }
