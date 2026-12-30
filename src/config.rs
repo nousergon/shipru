@@ -214,6 +214,10 @@ struct AgentSettings {
     /// Variables it needs, by name. Their values come from Shipru's own environment.
     #[serde(default)]
     env: Vec<String>,
+    /// More variables, with their values. `{router}` in one stands for the scheme, host and port of `[router]`, and
+    /// `{router_key}` for its key. They don't replace the agent's own sign-in.
+    #[serde(default)]
+    set: BTreeMap<String, String>,
     /// More hosts it may reach, such as `example.com` or `example.com:8443`. `router` is the one in `[router]`.
     #[serde(default)]
     hosts: Vec<String>,
@@ -301,6 +305,10 @@ impl AgentSettings {
         model.unwrap_or_else(|| format!("{}'s default", self.runs(name)))
     }
 }
+
+/// What a value in an agent's `set` may hold.
+const ROUTER: &str = "{router}";
+const ROUTER_KEY: &str = "{router_key}";
 
 /// What `models_file` may hold, besides tables for other programs, whose names begin with `x-`.
 const MODELS: [&str; 3] = ["router", "agents", "roles"];
@@ -703,15 +711,45 @@ impl Config {
         agent.ok_or_else(|| wrong(format!("roles names {name}, but there is no [agents.{name}]")))
     }
 
-    fn router_host(&self) -> Result<Host, Error> {
+    /// The router's host, and its address without a path.
+    fn router_host(&self) -> Result<(Host, String), Error> {
         let router = self.router.as_ref().ok_or_else(|| wrong("there is no [router]"))?;
         // Told without the address, because it may hold a secret.
         let unread = || wrong("the url of [router] can't be read");
         let url = Url::parse(&router.url).map_err(|_| unread())?;
-        Ok(Host {
+        let host = Host {
             name: url.host_str().ok_or_else(unread)?.to_lowercase(),
             port: url.port_or_known_default().ok_or_else(unread)?,
-        })
+        };
+        let address = format!("{}://{}:{}", url.scheme(), host.name, host.port);
+        Ok((host, address))
+    }
+
+    /// The value of a variable in an agent's `set`, with what stands in braces filled in.
+    fn filled(&self, name: &str, value: &str, variable: &impl Fn(&str) -> Option<String>) -> Result<String, Error> {
+        let word = |text: &&str| !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        let words = value
+            .split('{')
+            .skip(1)
+            .filter_map(|text| Some(text.split_once('}')?.0))
+            .filter(word);
+        for word in words.map(|word| format!("{{{word}}}")) {
+            if word != ROUTER && word != ROUTER_KEY {
+                return Err(wrong(format!("{name} sets {word}, which Shipru doesn't know")));
+            }
+        }
+        let mut value = value.to_owned();
+        if value.contains(ROUTER) {
+            value = value.replace(ROUTER, &self.router_host()?.1);
+        }
+        if value.contains(ROUTER_KEY) {
+            let key = self.router.as_ref().and_then(|router| router.key_env.as_deref());
+            let key = key.ok_or_else(|| wrong(format!("{name} sets {ROUTER_KEY}, but [router] has no key_env")))?;
+            let given = variable(key).filter(|key| !key.is_empty());
+            let key = given.ok_or_else(|| wrong(format!("{name} needs the variable {key}")))?;
+            value = value.replace(ROUTER_KEY, &key);
+        }
+        Ok(value)
     }
 
     fn program(&self, name: &str, variable: &impl Fn(&str) -> Option<String>) -> Result<Program, Error> {
@@ -733,6 +771,10 @@ impl Config {
             is_pi: false,
         };
         let mut variables = agent.env.clone();
+        if agent.set.values().any(|value| value.contains(ROUTER_KEY)) {
+            // On its own too, so it is taken out of what the agent says, as every other value of its variables.
+            variables.extend(self.router.iter().filter_map(|router| router.key_env.clone()));
+        }
         // What to install when a program is missing.
         let mut from = None;
         let mut also = None;
@@ -777,7 +819,7 @@ impl Config {
                 program.command = vec!["pi-acp".into()];
                 from = Some("pi-acp @earendil-works/pi-coding-agent");
                 also = Some("pi".to_owned());
-                program.hosts = vec![self.router_host()?];
+                program.hosts = vec![self.router_host()?.0];
                 program.knows_cost = agent.price.is_some();
                 program.files = pi::files(
                     &router.url,
@@ -821,13 +863,16 @@ impl Config {
         }
         for name in &agent.hosts {
             program.hosts.push(match name.as_str() {
-                "router" => self.router_host()?,
+                "router" => self.router_host()?.0,
                 _ => host(name)?,
             });
         }
         for wanted in variables {
             let value = variable(&wanted).ok_or_else(|| wrong(format!("{name} needs the variable {wanted}")))?;
             program.env.push((wanted, value));
+        }
+        for (wanted, value) in &agent.set {
+            program.env.push((wanted.clone(), self.filled(name, value, variable)?));
         }
         Ok(program)
     }

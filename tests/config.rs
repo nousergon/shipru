@@ -24,6 +24,7 @@ fn shop_of(config: &Config, has: impl Fn(&str) -> bool) -> Result<Shop<()>, Erro
     }
     let variable = |name: &str| match name {
         "PATH" => Some(bin.path().display().to_string()),
+        "EMPTY" => Some(String::new()),
         _ if !has(name) => None,
         _ => Some(format!("the {name}")),
     };
@@ -122,6 +123,34 @@ fn an_agent_that_uses_the_router_too_can_not_reach_it_or_every_agent_can() {
         let said = refusal(&router(wrong));
         assert!(said.contains("url of [router]") && !said.contains("secret"), "{said}");
     }
+}
+
+#[test]
+fn an_agent_sent_to_another_address_than_the_router_or_with_its_key_left_in_what_it_says() {
+    let set =
+        r#"set = { URL = "{router}/anthropic", HEADERS = "x: {router_key}", CONFIG = '{"a":{},"url":"{router}"}' }"#;
+    let text = WHOLE.replace("[agents.codex]", &format!("[agents.codex]\n{set}"));
+    let env = |text: &str| shop(text).unwrap().programs["codex"].env.clone();
+    let is = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+    assert_eq!(
+        env(&text),
+        [
+            is("ROUTER_KEY", "the ROUTER_KEY"),
+            is("CONFIG", r#"{"a":{},"url":"http://localhost:4000"}"#),
+            is("HEADERS", "x: the ROUTER_KEY"),
+            is("URL", "http://localhost:4000/anthropic"),
+        ]
+    );
+    let moved = text.replace("http://localhost:4000/v1", "https://me:secret@Example.com/a/v1/");
+    assert_eq!(env(&moved)[3], is("URL", "https://example.com:443/anthropic"));
+    let said = refusal(&text.replace("key_env = \"ROUTER_KEY\"", ""));
+    assert!(said.contains("[router] has no key_env"), "{said}");
+    for word in ["{ruoter}", "{Router}", "{router_key2}"] {
+        let said = refusal(&text.replace("{router}/anthropic", word));
+        assert!(said.contains(word), "{said}");
+    }
+    let said = refusal(&text.replace("key_env = \"ROUTER_KEY\"", "key_env = \"EMPTY\""));
+    assert!(said.contains("needs the variable EMPTY"), "{said}");
 }
 
 #[test]
