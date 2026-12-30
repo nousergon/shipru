@@ -863,6 +863,19 @@ fn a_whole_review_is_lost_because_of_one_quotation_mark() {
 }
 
 #[test]
+fn a_secret_that_json_writes_in_another_way_gets_out_with_a_review() {
+    let mut setup = Setup::new("echo three >> kept.txt", "Done");
+    let head = setup.written().head;
+    let key = "only \"for\" this test";
+    setup.agent().env.push(("KEY".into(), key.into()));
+    let finding = serde_json::json!({"file": "kept.txt", "line": 1, "problem": key});
+    let answer = serde_json::json!({"verdict": "fail", "findings": [finding]}).to_string();
+    let answer = serde_json::to_string(&answer).unwrap();
+    setup.act(&format!("SAY='{}'", answer.trim_matches('"')));
+    assert_eq!(fault(setup.review(&head)).0, Fault::Ours(Ours::NoVerdict));
+}
+
+#[test]
 fn a_defect_in_code_that_does_not_exist_taken_seriously() {
     let say = r#"{\"verdict\":\"fail\",\"findings\":[
         {\"file\":\"kept.txt\",\"line\":3,\"problem\":\"real\"},

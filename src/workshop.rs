@@ -416,34 +416,35 @@ impl<S: Source> Workshop for Shop<S> {
         let (mut work, answer) = self.ask(id, reviewer, &room, prompt, (Role::Reviewer, &once_more), budget);
         secrets.extend(self.secrets(id, reviewer, &room));
         let safe = |text: &String| !secrets.iter().any(|secret| text.contains(secret));
-        // What it found may be shown on GitHub. An answer with a secret in it counts as none.
-        let result = answer
-            .map(|(text, mut answers)| {
-                answers
-                    .pop()
-                    .filter(|text| Verdict::find(text).is_some())
-                    .unwrap_or(text)
-            })
-            .map(|text| Some(text).filter(safe).unwrap_or_default())
-            .and_then(|text| match Verdict::find(&text) {
-                Some(Verdict::Fail { mut findings }) => {
-                    // A defect in a file or line that doesn't exist is no help to anyone.
-                    let mut real = Vec::new();
-                    for finding in findings.drain(..) {
-                        let lines = repo.lines(head, &finding.file)?;
-                        let there = lines.is_some_and(|lines| (1..=lines.max(1)).contains(&(finding.line as usize)));
-                        if there && !finding.problem.trim().is_empty() {
-                            real.push(finding);
-                        }
-                    }
-                    Ok(Verdict::Fail { findings: real })
-                }
-                Some(Verdict::Pass) => Ok(Verdict::Pass),
-                None => Err(Failure {
+        let result = answer.and_then(|(text, mut answers)| {
+            let verdict = Verdict::read(&answers.pop().unwrap_or(text)).map_err(|_| Failure {
+                fault: Fault::Ours(Ours::NoVerdict),
+                detail: "The review gave no verdict in the form asked for.".into(),
+            })?;
+            let Verdict::Fail { findings } = verdict else {
+                return Ok(Verdict::Pass);
+            };
+            // GitHub sees the decoded strings. JSON escaping can hide a secret in the answer.
+            if findings
+                .iter()
+                .any(|finding| !safe(&finding.file) || !safe(&finding.problem))
+            {
+                return Err(Failure {
                     fault: Fault::Ours(Ours::NoVerdict),
-                    detail: "The review gave no verdict in the form asked for.".into(),
-                }),
-            });
+                    detail: "The review repeats a secret, so its verdict doesn't count.".into(),
+                });
+            }
+            // A defect in a file or line that doesn't exist is no help to anyone.
+            let mut real = Vec::new();
+            for finding in findings {
+                let lines = repo.lines(head, &finding.file)?;
+                let there = lines.is_some_and(|lines| (1..=lines.max(1)).contains(&(finding.line as usize)));
+                if there && !finding.problem.trim().is_empty() {
+                    real.push(finding);
+                }
+            }
+            Ok(Verdict::Fail { findings: real })
+        });
         if let (Some(work), Ok(verdict)) = (&mut work, &result) {
             work.findings = Some(match verdict {
                 Verdict::Pass => 0,
@@ -1230,18 +1231,13 @@ type Said = (String, Vec<String>);
 /// Asks a reviewer once more when nobody can read its verdict. One quotation mark too many is enough for that, and another
 /// review would cost far more.
 fn once_more(text: &str, answers: &[String]) -> Option<String> {
-    if !answers.is_empty() || Verdict::find(text).is_some() {
+    if !answers.is_empty() {
         return None;
     }
+    let mistake = Verdict::read(text).err()?;
     // The log gets only the kind of mistake, because the answer may repeat a key.
-    let read = text
-        .rfind(r#"{"verdict""#)
-        .map(|at| serde_json::from_str::<Verdict>(&text[at..]));
-    let why = read
-        .and_then(Result::err)
-        .map(|error| format!("{:?}", error.classify()));
     warn!(
-        why,
+        why = ?mistake.classify(),
         length = text.len(),
         "a review without a verdict, so its reviewer is asked once more"
     );
