@@ -5,6 +5,9 @@ import http.server
 import json
 
 
+HANDOVER = "Acceptance 1: wrote hello.txt successfully\nConsumers: no interface changed because only a greeting was added"
+
+
 class Model(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         asked = self.rfile.read(int(self.headers["Content-Length"])).decode()
@@ -18,7 +21,8 @@ class Model(http.server.BaseHTTPRequestHandler):
             call = {"name": "write", "arguments": json.dumps({"path": "hello.txt", "content": "hello\n"})}
             delta, why = {"tool_calls": [{"index": 0, "id": "1", "type": "function", "function": call}]}, "tool_calls"
         else:
-            delta, why = {"content": 'Done.\n{"verdict":"pass"}'}, "stop"
+            answer = '{"verdict":"pass"}' if '\\"verdict\\"' in asked else HANDOVER
+            delta, why = {"content": answer}, "stop"
         usage = {"prompt_tokens": 1000, "completion_tokens": 10, "total_tokens": 1010}
         chunk = {"id": "1", "object": "chat.completion.chunk", "created": 0, "model": "stand-in"}
         parts = [
@@ -35,7 +39,8 @@ class Model(http.server.BaseHTTPRequestHandler):
             item = {"type": "custom_tool_call", "id": "1", "call_id": "1", "name": "exec", "input": script}
         else:
             verdict = "pass" if "hello" in said[-1] else "none"
-            content = [{"type": "output_text", "text": json.dumps({"verdict": verdict})}]
+            answer = json.dumps({"verdict": verdict}) if '\\"verdict\\"' in json.dumps(talk) else HANDOVER
+            content = [{"type": "output_text", "text": answer}]
             item = {"type": "message", "id": "1", "role": "assistant", "content": content}
         usage = {"input_tokens": 1000, "output_tokens": 10, "total_tokens": 1010}
         parts = [

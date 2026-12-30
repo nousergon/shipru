@@ -86,4 +86,37 @@ Missing reports are excluded. Even a zero sum cannot tell you what unreported wo
 - `faults` counts failures as above.
 - `failures` records each failure’s time (`at`), `stage`, responsibility (`whose`), cause (`what`) and `agent`. `said` holds the words of a writer that changed nothing.
 - `sessions` lists each `role`, `agent` (`name`, `program`, `model`, `family`), `instructions` hash and reported `tokens` and `cost` as above. `took` measures session duration in seconds. `findings` counts defects. Optional `notes` give `file`, `line` number, `problem` and `rule`.
-- `reviews` lists verdict times (`at`), `writer` or outside families, `reviewer` and the verdict. `added` counts lines inserted in the reviewed draft (unknown for outside requests). `first` flags the item’s first verdict across rounds. `refused` flags rejection, and `findings` then holds what the review said: one line each, with file, line and problem. `began` is when the draft's writer began, and `answers` what it answered to your rules, both unknown for outside requests.
+- `reviews` lists verdict times (`at`), `writer` or outside families, `reviewer` and the verdict. `added` counts lines inserted in the reviewed draft (unknown for outside requests). `first` flags the item’s first verdict across rounds. `refused` flags rejection, and `findings` then holds what the review said: one line each, with file, line and problem. `began` is when the draft's writer began, and `answers` its sanitized handover, including any rule answers, both unknown for outside requests.
+
+## Writer handover rollout
+
+Record the UTC time the new writer starts serving work as `activation` in epoch milliseconds.
+Keep the rollout record private. Save one `shipru metrics --json` snapshot as `metrics.json`.
+From that snapshot record a real post-activation draft's `answers`, `began`, writer, reviewer and first
+verdict. Use the same snapshot for the counts below. Format 2 puts ownership on the round as
+`offered`. Where review rows carry `whose`, retain it so thread authors stay separate.
+
+```sh
+jq -e --argjson activation "$activation" '
+  def timestamp: type == "number" and . >= 0 and . == floor;
+  def named: type == "string" and test("\\S");
+  def counts: {passes: map(select(.refused == false)) | length, total: length};
+  if ($activation | timestamp | not) then error("Invalid activation time") else . end
+  | [.rounds[] as $round | $round.reviews[]
+     | if (.first | type) != "boolean" then error("Missing first verdict flag") else select(.first) end
+     | if has("whose") then .
+       elif ($round.offered | type) == "boolean" then .whose = (if $round.offered then "thread" else "shipru" end)
+       else error("Missing review ownership") end
+     | if (.whose | named) and (.writer | named) and (.reviewer | named)
+          and (.refused | type == "boolean") and (.began == null or (.began | timestamp))
+       then . else error("Invalid first verdict") end]
+  | group_by(.whose, .writer, .reviewer)[]
+  | .[0] as $row
+  | {whose: $row.whose, writer: $row.writer, reviewer: $row.reviewer} +
+    (if $row.whose == "shipru" then
+       {before: (map(select(.began != null and .began < $activation)) | counts),
+        after: (map(select(.began != null and .began >= $activation)) | counts),
+        unknown: (map(select(.began == null)) | counts)}
+     else counts end)
+' metrics.json
+```
