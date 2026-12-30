@@ -1388,12 +1388,13 @@ fn handover(entries: &[(usize, &str)], answers: &str) -> Result<(), Failure> {
         .filter_map(|line| line.trim().strip_prefix(CONSUMERS))
         .peekable();
     let complete = |report: &str| {
-        let report = report.to_lowercase();
+        let report = report.trim().to_lowercase();
         let mut words = terms(&report);
-        if report.trim().starts_with('<') {
+        let absent = ["none", "no", "nothing", "not", "nobody", "zero", "0", "unchanged"];
+        if report.starts_with('<') {
             return false;
         }
-        if report.trim_start().starts_with("n/a") || words.clone().any(|word| matches!(word, "none" | "no")) {
+        if report.starts_with("n/a") || words.clone().any(|word| absent.contains(&word)) {
             return words.any(|word| word == "because") && words.next().is_some();
         }
         words.nth(1).is_some()
@@ -1564,10 +1565,8 @@ mod tests {
         assert!(!question.contains("Acceptance 1:") && !question.contains(CONSUMERS));
         let answers = format!("{first}\n1a: checked");
         assert!(further(rules, &entries, &answers, 1).is_none());
-        assert_eq!(
-            handover(&entries, &answers).unwrap_err().fault,
-            Fault::Draft(Draft::CheckFailed)
-        );
+        let failure = handover(&entries, &answers).unwrap_err();
+        assert_eq!(failure.fault, Fault::Draft(Draft::CheckFailed));
         assert!(handover(&entries, &format!("{answers}\nAcceptance 2: check passed")).is_ok());
     }
 
@@ -1578,6 +1577,10 @@ mod tests {
             "Consumers: ",
             "Consumers: none",
             "Consumers: N/A",
+            "Consumers: nothing changed",
+            "Consumers: not applicable",
+            "Consumers: nobody else calls it",
+            "Consumers: zero callers",
             "Consumers: no changed interface",
             "Consumers: parse has no other callers because",
             "Consumers: read used by load\nConsumers: parse has no other callers",

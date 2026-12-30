@@ -107,7 +107,8 @@ jq -e --argjson activation "$activation" '
      | if has("whose") then .
        elif ($round.offered | type) == "boolean" then .whose = (if $round.offered then "thread" else "shipru" end)
        else error("Missing review ownership") end
-     | if (.whose | named) and (.writer | named) and (.reviewer | named)
+     | if (.whose | named) and (.reviewer | named)
+          and ((.writer | named) or (.whose == "thread" and .writer == ""))
           and (.refused | type == "boolean") and (.began == null or (.began | timestamp))
        then . else error("Invalid first verdict") end]
   | group_by(.whose, .writer, .reviewer)[]

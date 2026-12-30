@@ -166,8 +166,8 @@ mod tests {
 
     #[test]
     fn a_nested_example_or_another_section_gets_an_acceptance_number() {
-        let body = "## Acceptance criteria\n  - one\n    * example\n    continued\n  1) two\n## Notes\n- three";
-        assert_eq!(acceptance(body), [(1, "- one"), (2, "1) two")]);
+        let body = "## Acceptance criteria\n  1) one\n    * example\n    more\n  1) two\n  - last\n## Notes\n- three";
+        assert_eq!(acceptance(body), [(1, "1) one"), (2, "1) two"), (3, "- last")]);
         assert_eq!(acceptance(ISSUE).len(), 1);
         assert_eq!(acceptance("## Acceptance\nIt works\non two lines."), [(1, "It works")]);
         assert!(acceptance("## Files\n- one").is_empty());
