@@ -1,7 +1,7 @@
 use std::{
     error::Error,
     fs,
-    io::{self, IsTerminal, Write},
+    io::{self, IsTerminal},
     net::TcpListener,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -48,7 +48,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Write the first settings for the repository you are in
+    /// Write the first settings and an example issue for the repository you are in
     Init {
         /// Where to buy models: openrouter or deepinfra. Without `--model`, it lists them with their prices
         #[arg(long)]
@@ -314,13 +314,20 @@ fn init(file: &Path, router: Option<&str>, models: &[String]) -> Result<(), Box<
     }
     offers.retain(|offer| models.contains(&offer.model));
     let text = init::settings(Path::new("."), variable, router.map(|router| (router, &offers[..])))?;
-    let mut new =
-        fs::File::create_new(file).map_err(|error| format!("{} can't be written: {error}", file.display()))?;
-    new.write_all(text.as_bytes())?;
+    let issue = file.with_file_name("issue.md");
+    if file == issue || file.try_exists().map_err(|_| "could not check the settings path")? || file.is_symlink() {
+        return Err("choose a new settings file distinct from issue.md".into());
+    }
+    // A failed example must leave init free to try again.
+    let new = init::stage(file, &text).map_err(|_| "could not write the settings")?;
+    init::example(&issue).map_err(|_| "could not write the example issue")?;
+    new.persist_noclobber(file)
+        .map_err(|_| "could not write the settings")?;
     println!("{text}");
     println!(
-        "This is in {}. Correct what is wrong, then run `shipru doctor` and `shipru check`.",
-        file.display()
+        "Correct the settings in {}, then run `shipru doctor`, `shipru check` and `shipru try {}`.",
+        file.display(),
+        issue.display()
     );
     Ok(())
 }

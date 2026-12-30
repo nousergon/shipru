@@ -194,6 +194,38 @@ fn a_setting_replaces_the_writers_job() {
     );
 }
 
+fn with_headers(act: &str) -> Setup {
+    let mut setup = Setup::new(act, "Done");
+    setup
+        .agent()
+        .env
+        .push(("HEADERS".into(), "x-key: made-up-key-123456\nx-job: {job}".into()));
+    setup
+}
+
+#[test]
+fn an_agent_sends_a_literal_job_placeholder() {
+    let setup = with_headers(
+        r#"printf '%s\n' "$HEADERS" | tail -n 1 | grep -Fxq 'x-job: writer o/r#7' && echo three >> kept.txt"#,
+    );
+    setup.written();
+}
+
+#[test]
+fn a_draft_leaks_one_line_of_an_agents_variable() {
+    let setup = with_headers(r#"printf '%s\n' "$HEADERS" | head -n 1 > notes.txt"#);
+    let (what, detail) = fault(setup.write());
+    assert_eq!(what, Fault::Draft(Draft::Forbidden));
+    assert!(!detail.contains("x-key:"));
+}
+
+#[test]
+fn a_short_non_ascii_header_line_blocks_a_draft() {
+    let mut setup = with_headers(r#"printf '%s\n' "$HEADERS" | tail -n 1 > notes.txt"#);
+    setup.agent().env.last_mut().unwrap().1.push_str("\nx-note: été sûr");
+    setup.written();
+}
+
 #[test]
 fn a_reviewer_gets_the_writers_job() {
     let mut setup = Setup::new("echo three >> kept.txt", r#"{\"verdict\":\"pass\"}"#);
@@ -1046,6 +1078,8 @@ fn a_generic_turn_error_hides_the_providers_refusal() {
 
 #[test]
 fn a_provider_refusal_looks_like_a_broken_agent_or_leaks_its_text() {
+    // While tracing knows only one subscriber, a line that another test's thread reaches first stays off for all threads.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     for (error, what, words) in [
         (
             r#"{"code":-32603,"message":"Internal error: 400: conversation too long"}"#,
