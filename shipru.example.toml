@@ -89,6 +89,8 @@ key_env = "ROUTER_KEY"
 # To tell the router which job made each call, Pi can send headers whose values may name an agent environment variable.
 # headers = { "x-job" = "$SHIPRU_JOB" }
 
+# For any agent, list environment variable names in env; Shipru replaces every {job} in their values with the session's SHIPRU_JOB.
+
 # Uses your own Codex sign-in.
 [agents.codex]
 family = "openai"

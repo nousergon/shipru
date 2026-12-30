@@ -194,14 +194,35 @@ fn a_setting_replaces_the_writers_job() {
     );
 }
 
+fn with_headers(act: &str) -> Setup {
+    let mut setup = Setup::new(act, "Done");
+    setup
+        .agent()
+        .env
+        .push(("HEADERS".into(), "x-key: made-up-key-123456\nx-job: {job}".into()));
+    setup
+}
+
 #[test]
-fn a_command_of_the_model_sees_the_agents_key() {
-    let mut setup = Setup::new(
-        r#"[ -n "$KEY" ] && . "$CLAUDE_ENV_FILE" && [ -z "$KEY" ] && [ "$TOOLS" = here ] && . ~/.forget && echo three >> kept.txt"#,
-        "Done",
+fn an_agent_sends_a_literal_job_placeholder() {
+    let setup = with_headers(
+        r#"printf '%s\n' "$HEADERS" | tail -n 1 | grep -Fxq 'x-job: writer o/r#7' && echo three >> kept.txt"#,
     );
-    setup.agent().env.push(("KEY".into(), "made-up-key-123456".into()));
-    setup.shop.projects.get_mut("o/r").unwrap().env = vec![("TOOLS".into(), "here".into())];
+    setup.written();
+}
+
+#[test]
+fn a_draft_leaks_one_line_of_an_agents_variable() {
+    let setup = with_headers(r#"printf '%s\n' "$HEADERS" | head -n 1 > notes.txt"#);
+    let (what, detail) = fault(setup.write());
+    assert_eq!(what, Fault::Draft(Draft::Forbidden));
+    assert!(!detail.contains("x-key:"));
+}
+
+#[test]
+fn a_short_non_ascii_header_line_blocks_a_draft() {
+    let mut setup = with_headers(r#"printf '%s\n' "$HEADERS" | tail -n 1 > notes.txt"#);
+    setup.agent().env.last_mut().unwrap().1.push_str("\nx-note: été sûr");
     setup.written();
 }
 
