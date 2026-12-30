@@ -895,7 +895,7 @@ fn an_issue_in_linear_by_a_stranger_or_that_waits_or_is_told_twice() {
 #[test]
 fn a_review_by_the_family_that_wrote_it_or_for_a_stranger() {
     let edited = |by: &str| json!({ "nodes": [{ "editedAt": "2026-01-02T00:00:00Z", "editor": user(by) }] });
-    let from = |branch: &'static str, message: &'static str, base: &'static str, who: &'static str| {
+    let from = |branch: &'static str, message: &'static str, base: &'static str, who: &'static str, fork: bool| {
         let [labelled, wrote, closes] = {
             let mut who = who.split(' ');
             [
@@ -920,7 +920,7 @@ fn a_review_by_the_family_that_wrote_it_or_for_a_stranger() {
                 );
                 let pull = json!({
                     "number": 9, "title": "Mend it", "body": "As asked", "headRefName": branch, "headRefOid": "c1",
-                    "baseRefName": base, "isDraft": branch == "draft", "isCrossRepository": branch == "fork", "labels": { "nodes": [{ "name": "review" }] },
+                    "baseRefName": base, "isDraft": branch == "draft", "isCrossRepository": fork, "labels": { "nodes": [{ "name": "review" }] },
                     "baseChanges": { "nodes": if base == "main" { json!([]) } else { json!([{ "id": "B1" }]) } },
                     "timelineItems": { "nodes": [{
                         "__typename": "LabeledEvent", "id": "L1", "createdAt": "2026-01-01T00:00:00Z",
@@ -944,34 +944,46 @@ fn a_review_by_the_family_that_wrote_it_or_for_a_stranger() {
         );
         (&setup.github).offer(&"o/r#9".parse().unwrap()).unwrap()
     };
-    let both = from("codex/9", "Mend\n\nco-authored-by: claude <a@b>", "main", "owner").unwrap();
+    let branch = "shipru/codex/other/7";
+    let message = "Co-Authored-By: Claude";
+    let taken = from(branch, message, "main", "owner", false).unwrap();
+    assert_eq!(taken.origin, Some("codex/other#7:o/r".parse().unwrap()));
+    assert_eq!(taken.families, ["anthropic"]);
+    // The same branch name in a fork neither borrows our origin nor follows pushes.
+    let fork = from(branch, message, "main", "owner", true).unwrap();
+    assert_eq!(fork.origin, None);
+    assert_eq!(fork.families, ["anthropic", "openai"]);
+    assert!(!fork.follow);
+    let both = from(
+        "codex/9",
+        "Mend\n\nco-authored-by: claude <a@b>",
+        "main",
+        "owner",
+        false,
+    )
+    .unwrap();
     assert_eq!(both.families, ["anthropic", "openai"]);
     assert_eq!(both.files, ["src/lib.rs", "tests/a file.rs"]);
     assert!(both.issue.body.contains("Badly"), "{}", both.issue.body);
     assert_eq!(both.issue.problem, None);
-    let stranger = from("fix", "Mend", "main", "passer-by").unwrap();
+    let stranger = from("fix", "Mend", "main", "passer-by", false).unwrap();
     assert!(stranger.families.is_empty());
     assert_eq!(stranger.issue.problem, Some(Issue::LabelledByStranger));
-    let changed = from("fix", "Mend", "main", "owner passer-by").unwrap();
+    let changed = from("fix", "Mend", "main", "owner passer-by", false).unwrap();
     assert_eq!(changed.issue.problem, Some(Issue::ChangedAfterLabel));
-    let elsewhere = from("fix", "Mend", "main", "owner owner passer-by").unwrap();
+    let elsewhere = from("fix", "Mend", "main", "owner owner passer-by", false).unwrap();
     assert_eq!(elsewhere.issue.problem, None);
     assert!(!elsewhere.issue.body.contains("Badly"), "{}", elsewhere.issue.body);
-    let retargeted = from("fix", "Mend", "old-release", "owner").unwrap();
+    let retargeted = from("fix", "Mend", "old-release", "owner", false).unwrap();
     assert!(retargeted.off_default);
     assert_eq!(retargeted.base, "old-release");
     assert_eq!(retargeted.base_change.as_deref(), Some("B1"));
     assert_eq!(retargeted.issue.label, both.issue.label);
     assert!(!both.off_default);
     assert_eq!(both.base_change, None);
-    assert!(from("shipru/7", "Mend", "main", "owner").is_none(), "it had its review");
-    for (branch, follow) in [("fix", true), ("draft", false), ("fork", false)] {
-        assert_eq!(
-            from(branch, "Mend", "main", "owner").unwrap().follow,
-            follow,
-            "{branch}"
-        );
-    }
+    assert_eq!(both.origin, None);
+    assert!(stranger.follow);
+    assert!(!from("draft", "Mend", "main", "owner", false).unwrap().follow);
 }
 
 #[test]

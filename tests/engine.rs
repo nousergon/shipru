@@ -82,6 +82,8 @@ struct State {
     together: usize,
     /// GitHub doesn't answer.
     dark: bool,
+    /// The issue can be listed, but its details cannot be read.
+    no_issue: bool,
     /// The operator's program: what it got, whether there is one, and whether it fails.
     told: Vec<Told>,
     tells: bool,
@@ -159,7 +161,16 @@ impl Hub for &World {
         }))
     }
     fn issue(&self, id: &ItemId) -> Result<Issue, Trouble> {
-        Ok(self.call(|s| s.issues[id].clone()))
+        self.call(|s| {
+            if s.no_issue {
+                Err(Trouble {
+                    what: Ours::Unreachable,
+                    detail: "GitHub did not answer".into(),
+                })
+            } else {
+                Ok(s.issues[id].clone())
+            }
+        })
     }
     fn offers(&self, place: &str) -> Result<Vec<(ItemId, Offer)>, Trouble> {
         Ok(self.call(|s| {
@@ -596,6 +607,7 @@ fn a_crash_does_something_twice_or_never() {
 
 fn offer(head: &str, label: &str) -> Offer {
     Offer {
+        origin: None,
         issue: Issue {
             label: Some(label.into()),
             // It excuses an issue's change, not a review that somebody asked for.
@@ -1241,6 +1253,107 @@ fn offer_files(setup: &Setup, number: u64, head: &str, files: &[&str], families:
         },
     );
     id
+}
+
+fn taken_over(setup: &Setup) -> ItemId {
+    let pull = offer_files(setup, 9, "p1", &[], &["red"]);
+    setup.world.state().offer.as_mut().unwrap().origin = Some(id());
+    pull
+}
+
+#[test]
+fn a_taken_over_pull_request_waits_forever_or_gets_two_answers() {
+    for stage in [Stage::Stopped, Stage::Withdrawn, Stage::AlreadyDone] {
+        let mut setup = Setup::new();
+        setup.engine().admit().unwrap();
+        match stage {
+            Stage::Stopped => setup.settings.reviewers.clear(),
+            Stage::Withdrawn => setup.world.state().issues.get_mut(&id()).unwrap().open = false,
+            Stage::AlreadyDone => setup.world.state().already_done = true,
+            _ => unreachable!(),
+        }
+        setup.drive();
+        assert_eq!(setup.item().stage, stage);
+        setup.settings.reviewers = settings().reviewers;
+        let asked = setup.world.state().asked.len();
+        let pull = taken_over(&setup);
+        setup.drive_item(&pull);
+        setup.drive_item(&pull);
+        assert_eq!(setup.item().stage, stage);
+        assert_eq!(setup.item_at(&pull).stage, Stage::Reviewed);
+        let state = setup.world.state();
+        assert_eq!(state.asked[asked..], ["two reviews p1"]);
+        assert_eq!(
+            state.comments.iter().filter(|c| c.contains("PASS at head p1")).count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn an_unfinished_item_is_mistaken_for_a_taken_over_pull_request() {
+    let setup = Setup::new();
+    let pull = taken_over(&setup);
+    setup.drive_item(&pull);
+    setup.drive();
+    setup.drive_item(&pull);
+    assert_eq!(setup.item().stage, Stage::Landed);
+    assert_eq!(setup.world.state().asked[1..], ["two reviews c1"]);
+    let ledger = Ledger::open(&setup.dir.path().join("shipru.db")).unwrap();
+    assert!(ledger.item(&pull).unwrap().is_none());
+}
+
+#[test]
+fn a_taken_over_offer_overwrites_the_issue_when_it_reopens() {
+    let setup = Setup::new();
+    setup.engine().admit().unwrap();
+    setup.world.state().issues.get_mut(&id()).unwrap().open = false;
+    setup.drive();
+    let pull = taken_over(&setup);
+    setup.engine().admit().unwrap();
+    assert_eq!(setup.item_at(&pull).stage, Stage::Reviewing);
+    assert_eq!(setup.item().stage, Stage::Withdrawn);
+
+    setup.world.state().issues.get_mut(&id()).unwrap().open = true;
+    assert_eq!(setup.engine().step(&pull).unwrap(), Next::Later);
+    assert_eq!(setup.item().stage, Stage::Withdrawn);
+    setup.engine().admit().unwrap();
+    assert_eq!(setup.item().stage, Stage::Ready);
+    assert_eq!(setup.item_at(&pull).stage, Stage::Reviewing);
+    assert!(setup.world.state().asked.is_empty());
+}
+
+#[test]
+fn a_relabelled_issue_gets_an_offer_review_before_admission() {
+    let setup = Setup::new();
+    setup.world.state().already_done = true;
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::AlreadyDone);
+    let pull = taken_over(&setup);
+    let engine = setup.engine();
+    engine.admit().unwrap();
+    let asked = {
+        let mut state = setup.world.state();
+        state.issues.get_mut(&id()).unwrap().label = Some("2".into());
+        state.asked.len()
+    };
+    assert_eq!(engine.step(&pull).unwrap(), Next::Later);
+    assert_eq!(setup.world.state().asked.len(), asked);
+}
+
+#[test]
+fn an_unreadable_origin_is_mistaken_for_a_taken_over_pull_request() {
+    let setup = Setup::new();
+    setup.engine().admit().unwrap();
+    setup.world.state().issues.get_mut(&id()).unwrap().open = false;
+    setup.drive();
+    let pull = taken_over(&setup);
+    let engine = setup.engine();
+    engine.admit().unwrap();
+    setup.world.state().no_issue = true;
+
+    assert_eq!(engine.step(&pull).unwrap(), Next::Later);
+    assert!(setup.world.state().asked.is_empty());
 }
 
 fn two_rejected_offers() -> Setup {

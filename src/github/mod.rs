@@ -502,18 +502,29 @@ impl Github {
         }
         let mut offers = vec![];
         for (node, off_default) in found {
-            // Our own had their review.
-            if node.head_ref_name.starts_with(&git::branch("")) {
-                continue;
-            }
             let Some(event) = labelled(label, &node.labels, &node.timeline_items) else {
                 continue;
             };
             let Ok(id) = format!("{repo}#{}", node.number).parse() else {
                 continue;
             };
+            // A branch of the same name in a fork does not belong to our item.
+            let origin = if !node.is_cross_repository
+                && let Some(key) = node.head_ref_name.strip_prefix(&git::branch(""))
+            {
+                let Some(item) = branch_item(&id, key) else {
+                    continue;
+                };
+                Some(item)
+            } else {
+                None
+            };
             let problem = self.stranger(&id, event, &node.user_content_edits, &node.timeline_items)?;
-            let mut words = format!("{}\n{}", node.head_ref_name, node.body);
+            let mut words = if origin.is_some() {
+                String::new()
+            } else {
+                format!("{}\n{}", node.head_ref_name, node.body)
+            };
             for commit in &node.commits.nodes {
                 let _ = write!(words, "\n{}", commit.commit.message);
             }
@@ -553,6 +564,7 @@ impl Github {
             offers.push((
                 id,
                 Offer {
+                    origin,
                     issue,
                     head: node.head_ref_oid,
                     base: node.base_ref_name,
@@ -639,7 +651,7 @@ impl Hub for &Github {
     }
 
     fn offer_merged(&self, id: &ItemId) -> Result<bool, Trouble> {
-        // An offer isn't on a branch Shipru named, and a merged one won't be in the open offers.
+        // A merged pull request won't be in the open offers.
         let path = format!("/repos/{}/pulls/{}", id.repo(), id.number());
         let pull = self
             .token(id.repo(), Purpose::Read)
@@ -1222,6 +1234,14 @@ impl IssueNode {
     }
 }
 
+/// Invert ItemId::key only for branches Shipru could have named for a different item.
+fn branch_item(pull: &ItemId, key: &str) -> Option<ItemId> {
+    let repo = pull.repo();
+    let (tracker, number) = key.rsplit_once('/').unwrap_or((repo, key));
+    let item = format!("{tracker}#{number}:{repo}").parse::<ItemId>().ok()?;
+    (item.key() == key && &item != pull).then_some(item)
+}
+
 /// The latest act of putting a label on, if it is still on.
 fn labelled<'a>(name: &str, labels: &Nodes<Name>, happened: &'a Nodes<Happened>) -> Option<&'a Happened> {
     let on = |label: &Name| label.name.eq_ignore_ascii_case(name);
@@ -1270,6 +1290,18 @@ fn failed(commit: &Value) -> Vec<&Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_taken_over_pull_request_is_confused_with_its_issue() {
+        let pull = "o/r#9".parse().unwrap();
+        for issue in ["o/r#7", "o/other#9:o/r", "linear.app/eng#7:o/r"] {
+            let item = issue.parse::<ItemId>().unwrap();
+            assert_eq!(branch_item(&pull, &item.key()), Some(item));
+        }
+        for key in ["9", "o/r/7", "07", "other/7"] {
+            assert_eq!(branch_item(&pull, key), None);
+        }
+    }
 
     /// Real questions to the real GitHub, which refuses a word it doesn't know. CI asks them, with a token that can only read.
     #[test]
