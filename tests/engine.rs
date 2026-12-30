@@ -2012,7 +2012,7 @@ fn a_person_who_pushed_first_is_overruled_or_waited_for_for_ever() {
 
 #[test]
 fn what_someone_else_pushes_or_nobody_wants_merges_because_we_had_asked() {
-    for change in ["closed", "pushed", "held", "level", "red", "behind"] {
+    for change in ["closed", "pushed", "held", "reworded", "level", "red", "behind"] {
         let mut setup = Setup::new();
         let engine = setup.engine();
         engine.admit().unwrap();
@@ -2022,6 +2022,10 @@ fn what_someone_else_pushes_or_nobody_wants_merges_because_we_had_asked() {
             "closed" => setup.world.state().issues.get_mut(&id()).unwrap().open = false,
             "pushed" => setup.world.state().pulls.get_mut(&id()).unwrap().head = "theirs".into(),
             "held" => setup.world.state().held = vec!["migrations/1".into()],
+            "reworded" => {
+                let mut state = setup.world.state();
+                state.issues.get_mut(&id()).unwrap().problem = Some(shipru_core::Issue::ChangedAfterLabel);
+            }
             "red" => setup.world.state().blocked = vec![Blocked::Draft(Draft::CheckFailed, "red".into())],
             "behind" => setup.world.state().blocked = vec![Blocked::Behind],
             _ => setup.settings.land.clear(),

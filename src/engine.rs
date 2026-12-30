@@ -815,7 +815,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             return Ok(Next::Again);
         }
 
-        // Once the change is reviewed, new words in the issue no longer matter.
+        // Once the change is reviewed, new words in the issue only matter for who merges it.
         if let Some(why) = issue.problem.filter(|_| item.stage != Stage::Landing) {
             let fault = Fault::Issue(why);
             return Err(Interrupted::Failed(
@@ -893,7 +893,15 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                     }
                     return self.stop(id, item, StopReason::TakenOver);
                 };
-                let held = self.workshop.held(id, &issue, head);
+                let held = self.workshop.held(id, &issue, head).map(|mut held| {
+                    // A stranger may have taken out what asked for a person.
+                    use shipru_core::Issue::{ChangedAfterLabel, LabelledByStranger};
+                    let stranger = issue
+                        .problem
+                        .filter(|why| matches!(why, ChangedAfterLabel | LabelledByStranger));
+                    held.extend(stranger.map(|why| why.words().to_owned()));
+                    held
+                });
                 // The settings may have changed since we asked. What may merge without a person is decided every time,
                 // before anything else that can fail.
                 if (!land || !held.as_ref().is_ok_and(Vec::is_empty)) && !self.let_go(id, item)? {

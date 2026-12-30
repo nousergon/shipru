@@ -564,13 +564,9 @@ impl<S: Source> Workshop for Shop<S> {
         held.dedup();
         if let Some((program, args)) = project.hold_command.split_first() {
             let room = self.room(id, "hold")?;
-            let asked = room.home.join("issue.md");
             let labels = issue.labels.join(", ");
-            fs::write(
-                &asked,
-                format!("{}\n\nLabels: {labels}\n\n{}\n", issue.title, issue.body),
-            )
-            .map_err(no_room)?;
+            let asked = format!("{}\n\nLabels: {labels}\n\n{}\n", issue.title, issue.body);
+            room.put(Path::new("issue.md"), &asked)?;
             let sandbox = Sandbox {
                 code: repo.folder(),
                 may_write: false,
@@ -581,7 +577,7 @@ impl<S: Source> Workshop for Shop<S> {
                     ("REPO".into(), id.repo().into()),
                     ("BASE".into(), default),
                     ("HEAD".into(), head.into()),
-                    ("ISSUE".into(), asked.display().to_string()),
+                    ("ISSUE".into(), room.home.join("issue.md").display().to_string()),
                 ],
             };
             let mut command = Command::new(program);
