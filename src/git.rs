@@ -215,7 +215,7 @@ impl Repo {
             return Ok(None);
         };
         let merged = self.join(&tree, commit, default)?;
-        self.git(["update-ref", &draft_ref(key), &merged])?;
+        self.keep(key, &merged)?;
         Ok(Some(merged))
     }
 
@@ -273,7 +273,7 @@ impl Repo {
     }
 
     /// Commits what a folder holds now, on top of `parent`, without the files of `extra` that are still the same.
-    /// `None` if nothing changed.
+    /// `None` if nothing changed. Does not move the draft ref; call `keep` after checking the commit.
     pub fn commit(
         &self,
         key: &str,
@@ -306,13 +306,17 @@ impl Repo {
             return Ok(None);
         }
         let head = self.git(["commit-tree", &tree, "-p", parent, "-m", message])?;
-        self.git(["update-ref", &draft_ref(key), &head])?;
         Ok(Some(head))
+    }
+
+    /// Makes a checked commit the starting point for the next draft.
+    pub fn keep(&self, key: &str, head: &str) -> Result<(), Trouble> {
+        self.git(["update-ref", &draft_ref(key), head]).map(drop)
     }
 
     /// Drops the last draft, history and all. The next one starts at `base` again.
     pub fn forget(&self, key: &str, base: &str) -> Result<(), Trouble> {
-        self.git(["update-ref", &draft_ref(key), base]).map(drop)
+        self.keep(key, base)
     }
 
     /// Whether any of these words is in what a commit adds or removes.
