@@ -1535,6 +1535,7 @@ fn a_refused_review_is_repeated_forever_or_its_reason_is_not_safe_to_tell() {
     let setup = Setup::new();
     let mut failure = ours(Ours::ContentRefused);
     failure.detail = "private refusal text".into();
+    setup.world.state().leaks = true;
     setup.world.state().reviews = vec![Err(failure); 3];
     setup.drive();
     assert_eq!(setup.world.state().asked[1..], ["two reviews c1", "three reviews c1"]);
@@ -1542,9 +1543,15 @@ fn a_refused_review_is_repeated_forever_or_its_reason_is_not_safe_to_tell() {
     setup.drive();
     let state = setup.world.state();
     assert_eq!(state.comments.len(), 1);
-    assert!(state.comments[0].contains(Ours::ContentRefused.words()));
+    assert!(state.comments[0].contains("router or provider refused the text"));
     assert!(!state.comments[0].contains("private refusal text"));
     let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+    assert!(matches!(
+        reader.entries().unwrap().last().unwrap().event,
+        Event::Stopped {
+            why: StopReason::ContentRefused
+        }
+    ));
     assert_eq!(
         reader.last_failure(&id()).unwrap().as_deref(),
         Some(Ours::ContentRefused.words())
@@ -1553,6 +1560,20 @@ fn a_refused_review_is_repeated_forever_or_its_reason_is_not_safe_to_tell() {
         &entry.event,
         Event::Failed { fault: Fault::Ours(Ours::ContentRefused), detail, .. } if detail == "private refusal text"
     )));
+}
+
+#[test]
+fn a_refusal_hides_the_last_reviewers_failure() {
+    let setup = Setup::new();
+    setup.world.state().reviews = vec![Err(ours(Ours::NoVerdict)), Err(ours(Ours::ContentRefused))];
+    setup.drive();
+    let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+    assert!(matches!(
+        reader.entries().unwrap().last().unwrap().event,
+        Event::Stopped {
+            why: StopReason::NoVerdict
+        }
+    ));
 }
 
 #[test]
@@ -1583,22 +1604,74 @@ fn a_model_that_is_down_is_blamed_on_the_item() {
 }
 
 #[test]
-fn a_refused_draft_is_repeated_past_the_attempt_limit() {
+fn reopening_an_old_ledger_publishes_the_agents_diagnostics() {
     let setup = Setup::new();
     let mut failure = ours(Ours::ContentRefused);
-    failure.detail = "private refusal text".into();
-    setup.world.state().writes = vec![failure; setup.settings.attempts as usize + 1];
+    failure.detail = "the agent failed: 400\nprivate stderr".into();
+    setup.world.state().writes = vec![failure; 2];
+    {
+        let engine = setup.engine();
+        engine.admit().unwrap();
+        engine.step(&id()).unwrap();
+        engine.step(&id()).unwrap();
+    }
+    setup.drive();
+    let state = setup.world.state();
+    assert_eq!(state.asked.len(), 2);
+    assert!(state.comments[0].contains("refused the text"));
+    assert!(!state.comments[0].contains("private stderr"));
+}
+
+#[test]
+fn a_third_draft_is_started_after_two_refusals_or_the_author_is_not_told_why() {
+    let mut setup = Setup::new();
+    setup.settings.attempts = 4;
+    let mut failure = ours(Ours::ContentRefused);
+    let words = "é".repeat(200);
+    failure.detail = format!("{words}too long");
+    setup.world.state().writes = vec![failure; 3];
+    setup.drive();
     setup.drive();
     let item = setup.item();
-    assert_eq!(
-        (item.stage, item.failed_drafts),
-        (Stage::Stopped, setup.settings.attempts)
-    );
+    assert_eq!((item.stage, item.failed_drafts), (Stage::Stopped, 2));
     let state = setup.world.state();
-    assert_eq!(state.writes.len(), 1);
-    assert!(state.asked.iter().all(|asked| !asked.contains("private refusal text")));
-    assert!(state.comments[0].contains(Ours::ContentRefused.words()));
-    assert!(!state.comments[0].contains("private refusal text"));
+    assert_eq!(state.asked.len(), 2);
+    assert!(state.asked.iter().all(|asked| !asked.contains(&words)));
+    assert_eq!(state.comments.len(), 1);
+    let comment = &state.comments[0];
+    assert!(comment.contains(&words) && !comment.contains("too long"));
+    assert!(comment.contains("correct the rule") && comment.contains("label"));
+    let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+    assert!(matches!(
+        reader.entries().unwrap().last().unwrap().event,
+        Event::Stopped {
+            why: StopReason::ContentRefused
+        }
+    ));
+}
+
+#[test]
+fn the_only_allowed_draft_is_refused_but_the_issue_is_blamed() {
+    let mut setup = Setup::new();
+    setup.settings.attempts = 1;
+    let mut failure = ours(Ours::ContentRefused);
+    failure.detail = "the request is too long".into();
+    setup.world.state().writes = vec![failure];
+    setup.drive();
+    let state = setup.world.state();
+    assert_eq!(state.asked.len(), 1);
+    assert_eq!(state.comments.len(), 1);
+    let comment = &state.comments[0];
+    assert!(comment.contains("router or provider refused the text"));
+    assert!(comment.contains("> the request is too long"));
+    assert!(comment.contains("correct the rule") && comment.contains("label"));
+    let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+    assert!(matches!(
+        reader.entries().unwrap().last().unwrap().event,
+        Event::Stopped {
+            why: StopReason::ContentRefused
+        }
+    ));
 }
 
 #[test]

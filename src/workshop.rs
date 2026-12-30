@@ -275,6 +275,7 @@ impl<S: Source> Workshop for Shop<S> {
         let (work, answer) = self.ask(id, writer, &room, prompt, (Role::Writer, &further), budget);
         let mut secrets = secrets.into_inner();
         secrets.extend(self.secrets(id, writer, &room));
+        let answer = answer.map_err(|failure| Self::hide_refusal(failure, &secrets));
         let result = answer.and_then(|(text, answers)| {
             let answered = |change| Change {
                 answers: Self::answers(&answers, &secrets),
@@ -423,6 +424,7 @@ impl<S: Source> Workshop for Shop<S> {
         let (mut work, answer) = self.ask(id, reviewer, &room, prompt, (Role::Reviewer, &once_more), budget);
         secrets.extend(self.secrets(id, reviewer, &room));
         let safe = |text: &String| !secrets.iter().any(|secret| text.contains(secret));
+        let answer = answer.map_err(|failure| Self::hide_refusal(failure, &secrets));
         let result = answer.and_then(|(text, mut answers)| {
             let (verdict, notes) = Verdict::read(&answers.pop().unwrap_or(text)).map_err(|_| Failure {
                 fault: Fault::Ours(Ours::NoVerdict),
@@ -687,9 +689,19 @@ impl<S: Source> Shop<S> {
         secrets
     }
 
+    fn hide_refusal(mut failure: Failure, secrets: &[String]) -> Failure {
+        if failure.fault == Fault::Ours(Ours::ContentRefused) {
+            failure.detail = Self::redact(&failure.detail, secrets);
+        }
+        failure
+    }
+
     fn hide(&self, id: &ItemId, text: &str) -> String {
-        let values = self.values(id);
-        values
+        Self::redact(text, &self.values(id))
+    }
+
+    fn redact(text: &str, secrets: &[String]) -> String {
+        secrets
             .iter()
             .fold(text.to_owned(), |text, value| text.replace(value, "***"))
     }

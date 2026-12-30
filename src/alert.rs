@@ -46,6 +46,7 @@ impl Alerts {
             StopReason::TurnedDown => "stopped_turned_down",
             StopReason::NoAgent => "stopped_no_agent",
             StopReason::NoVerdict => "stopped_no_verdict",
+            StopReason::ContentRefused => "stopped_content_refused",
             StopReason::VerdictRefused => "stopped_verdict_refused",
             StopReason::TakenOver => "stopped_taken_over",
             StopReason::Outpaced => "stopped_outpaced",
