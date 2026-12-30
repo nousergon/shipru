@@ -1,0 +1,89 @@
+# Shipru metrics
+
+1. Does it finish work? Compare `landed` and `already_done` with `taken`.
+2. How fast? Check `median_seconds_to_land` and `longest_review_wait_seconds`.
+3. How good? Compare `standing` with `aged`, then check `unaided` and `redone`.
+4. At what cost? Read `cost` alongside `unknown_cost`.
+5. What stops it? Look at `stopped`, `why`, `faults` and `trouble`.
+
+`shipru metrics --json` groups ledger entries into rounds. Labelling an issue again starts another round.
+Timestamps use milliseconds since 1970 UTC. A null means unavailable or inapplicable.
+
+## `total`
+
+Counts cover issue rounds. Outside pull requests contribute only to `reviewed`, `faults.ours` and `used`.
+
+- `taken` counts rounds started.
+- `landed` counts rounds merged.
+- `unaided` counts rounds Shipru merged without anyone sending the work back or requesting changes.
+- `redone` counts rounds where repeated review refusals made the writer start over.
+- `already_done` counts rounds where a reviewer agreed nothing needed changing.
+- `reviewed` counts outside pull request rounds that reached a verdict.
+- `stopped` counts rounds Shipru gave up on.
+- `withdrawn` counts rounds cancelled by closing or unlabelling.
+- `unfinished` counts rounds still open.
+- `ready` counts rounds ready to start or resume.
+- `awaiting_review` counts drafts currently in review.
+- `longest_review_wait_seconds` measures seconds since the oldest current review wait began.
+- `median_seconds_to_land` gives the middle label-to-merge time in seconds (upper middle for even counts).
+- `aged` counts merged rounds checked after two weeks that added lines.
+- `standing` counts those retaining at least half their additions. Survival cannot prove correctness.
+- `faults` groups failures by cause.
+- `used` totals agent work, including failed sessions.
+
+## `models`
+
+- `model` names the model.
+- `role` separates writer and reviewer rows.
+- `used` totals sessions for this pairing.
+- `ended` counts finished rounds where this model wrote the selected draft, excluding `already_done`.
+- `landed` counts those merged.
+- `aged` counts those included in the two-week comparison.
+- `standing` counts those passing it.
+
+These four outcome counts stay zero for reviewers. Shipru selects the merged draft if it recognizes the commit, otherwise the latest draft.
+
+## `used`
+
+- `sessions` counts agent runs.
+- `seconds` sums session durations in seconds.
+- `tokens` sums reported token counts.
+- `cost` sums reported charges in millionths of a US dollar.
+- `unknown_tokens` counts sessions missing token reports.
+- `unknown_cost` counts sessions missing charges.
+
+Missing reports are excluded. Even a zero sum cannot tell you what unreported work cost.
+
+## `tokens`
+
+- `input` counts tokens received.
+- `output` counts tokens generated.
+- `cached` counts input tokens read from cache.
+
+## `faults`
+
+- `ours` counts failures in Shipru or its environment, including provider outages and timeouts.
+- `draft` counts draft failures such as failed checks or review findings.
+- `issue` counts problems with the request itself.
+
+## `rounds`
+
+- `item` identifies the issue or pull request. `labels` lists its starting labels.
+- `taken` records when the round began.
+- `ended` records when it finished.
+- `offered` flags outside review requests.
+- `stage` names the latest step. `why` explains a stop.
+- `trouble` names the latest unresolved fault of ours.
+- `tries` counts consecutive failures of ours without progress.
+- `unaided` and `redone` flag the outcomes defined above.
+- `edited` flags a merge matching no recorded draft.
+- `aged` records the two-week check. `added` counts lines introduced by the merge. `kept` counts those still present.
+- `drafts` counts drafts committed.
+- `files` counts files changed in the selected draft.
+- `added` counts lines inserted in that draft.
+- `removed` counts lines deleted in it.
+- `seconds` measures seconds in each active stage.
+- `faults` counts failures as above.
+- `failures` records each failure’s time (`at`), `stage`, responsibility (`whose`), cause (`what`) and `agent`.
+- `sessions` lists each `role`, `agent` (`name`, `program`, `model`, `family`), `instructions` hash and reported `tokens` and `cost` as above. `took` measures session duration in seconds. `findings` counts defects. Optional `notes` give `file`, `line` number, `problem` and `rule`.
+- `reviews` lists verdict times (`at`), `writer` or outside families, `reviewer` and the verdict. `added` counts lines inserted in the reviewed draft (unknown for outside requests). `first` flags the item’s first verdict across rounds. `refused` flags rejection.
