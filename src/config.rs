@@ -187,6 +187,7 @@ struct InstallSettings {
 struct Router {
     url: String,
     key_env: Option<String>,
+    headers: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -782,6 +783,7 @@ impl Config {
                 program.files = pi::files(
                     &router.url,
                     router.key_env.as_deref(),
+                    router.headers.as_ref(),
                     &agent.family,
                     model,
                     agent.price,
