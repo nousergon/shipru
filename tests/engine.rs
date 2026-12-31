@@ -112,6 +112,8 @@ struct State {
 
 struct Crash;
 
+const HOLD_FAILURE: &str = "the sandbox could not start: permission denied";
+
 const REFUSED: Trouble = Trouble {
     what: Ours::Refused,
     detail: String::new(),
@@ -384,8 +386,8 @@ impl Workshop for &World {
             s.hold_checks += 1;
             if s.hold_failed {
                 return Err(Trouble {
-                    detail: "private response".into(),
-                    ..REFUSED
+                    what: Ours::Sandbox,
+                    detail: HOLD_FAILURE.into(),
                 }
                 .into());
             }
@@ -3714,8 +3716,8 @@ fn a_failed_hold_lookup_excuses_a_small_change_from_review() {
     let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
     assert!(matches!(
         &reader.entries().unwrap().last().unwrap().event,
-        Event::Failed { fault: Fault::Ours(Ours::Refused), detail, .. }
-            if detail.contains("Workshop::held") && !detail.contains("private response")
+        Event::Failed { fault: Fault::Ours(Ours::Sandbox), detail, .. }
+            if detail == HOLD_FAILURE
     ));
     assert_eq!(state.changes, ["push c1", "open pull", "verdict c1"]);
     assert!(state.merging.is_empty());

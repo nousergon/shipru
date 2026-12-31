@@ -1315,10 +1315,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                         self.hub.write_verdict(id, head, &text, &issue.labels).map(|()| true)
                     },
                 )?;
-                let held = held.map_err(|mut failure| {
-                    failure.detail = "Could not check who may merge in Workshop::held".into();
-                    Interrupted::Failed(failure, None)
-                })?;
+                let held = held.map_err(|failure| Interrupted::Failed(failure, None))?;
                 let blocked = self.blocked(id, head)?.filter(|why| *why != Blocked::Pending);
                 // What comes next is another commit, and GitHub would merge that one before anyone reviewed it.
                 if blocked.is_some() && !self.let_go(id, item)? {
