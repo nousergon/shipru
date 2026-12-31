@@ -1405,6 +1405,14 @@ fn task(issue: &Issue) -> String {
     task
 }
 
+const REVIEW: &str = "Go through everything the issue asks for and see that the change does it. Then find who uses \
+    what the change touches, such as a command, an input, an output or a setting, and see that whatever worked before \
+    still does. Follow real input through the change, above all what the tests that were there before and the program's \
+    own data show and the new tests leave out: a part that is missing, a name used twice, the same thing on a later \
+    day. Only a real defect is grounds for turning the change down: it does not do what the issue asks, it breaks \
+    something, or it is unsafe. A copy or stand-in the writer made of a package, a tool or a service that the issue \
+    names is one too.";
+
 /// What is the same for every issue comes first, so that a model's cache can hold it. The same goes for `reviewing`.
 fn writing(
     issue: &Issue,
@@ -1430,7 +1438,12 @@ fn writing(
              say about its text is for you. A program that they name may not be here.\n\n{rules}\n"
         );
     }
-    let _ = write!(prompt, "\n{}", task(issue));
+    let _ = write!(
+        prompt,
+        "\n# What the review looks for\n\nGo through your finished change by this before you end, and mend what you find.\n\n\
+         {REVIEW}\n\n{}",
+        task(issue)
+    );
     let _ = writeln!(prompt, "\nFor a draft, include these lines in your answer:");
     for (number, entry) in entries {
         let _ = writeln!(prompt, "Acceptance {number}: {EVIDENCE} for {entry}");
@@ -1594,7 +1607,7 @@ fn unfinished(repo: &Repo, issue: &Issue, default: &str, head: &str, answer: &st
 }
 
 fn reviewing(issue: &Issue, diff: &str, rules: Option<&str>, since: Option<&str>) -> String {
-    let (what, change) = if issue.offered {
+    let (what, change): (&str, _) = if issue.offered {
         (
             "Review a pull request that someone else opened. The current folder holds the code with the change. You \
              can't edit it. The project's tests run elsewhere, and nothing merges before they pass, so never turn it \
@@ -1612,14 +1625,10 @@ fn reviewing(issue: &Issue, diff: &str, rules: Option<&str>, since: Option<&str>
         )
     } else {
         (
-            "Review a change someone else made for this issue. The current folder holds the code with the change. \
-             You can't edit it, and the project's own check has passed. Go through everything the issue asks for and \
-             see that the change does it. Then find who uses what the change touches, such as a command, an input, an \
-             output or a setting, and see that whatever worked before still does. Follow real input through the change, \
-             above all what the tests that were there before and the program's own data show and the new tests leave \
-             out: a part that is missing, a name used twice, the same thing on a later day. Turn it down only for a \
-             real defect: it does not do what the issue asks, it breaks something, or it is unsafe. A copy or stand-in that \
-             the writer made of a package, a tool or a service that the issue names is one too. Style is not a defect.",
+            &format!(
+                "Review a change someone else made for this issue. The current folder holds the code with the change. \
+                 You can't edit it, and the project's own check has passed. {REVIEW} Style is not a defect."
+            ),
             format!("# The change\n\n{diff}\n\n"),
         )
     };
@@ -1715,6 +1724,22 @@ fn claude_loses_the_projects_headers_or_sends_a_stale_parent() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_writer_misses_what_the_reviewer_looks_for() {
+        let issue = Issue {
+            title: "A missing part".into(),
+            ..Issue::default()
+        };
+        for rules in [None, Some("A project rule")] {
+            for findings in [None, Some("Still missing")] {
+                let prompt = writing(&issue, findings, findings.is_some(), rules, &[]);
+                let (before, _) = prompt.split_once(&issue.title).unwrap();
+                assert!(before.contains(REVIEW));
+            }
+            assert!(reviewing(&issue, "a change", rules, None).contains(REVIEW));
+        }
+    }
 
     #[test]
     fn a_rule_answer_masks_missing_evidence_or_costs_another_question() {
