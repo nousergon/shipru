@@ -61,6 +61,8 @@ pub enum Event {
     /// The newest code was merged into a reviewed change, because GitHub takes only changes that have it.
     /// It is a new commit, so it is checked and reviewed again.
     CaughtUp { head: String },
+    /// Whether this commit needs a person to merge it changed.
+    MergeWait { head: String, waits_for_person: bool },
     /// GitHub merged the pull request.
     Merged { head: String, commit: String, by: MergedBy },
     /// The code at this commit already did what the issue asks, and that was reviewed. Nothing was merged.
@@ -179,18 +181,9 @@ pub struct Agent {
     pub family: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Trace {
-    pub id: String,
-    pub date: String,
-    pub saved: bool,
-}
-
 /// One agent session. `None` means the agent did not say, which is never zero.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Work {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trace: Option<Trace>,
     pub role: Role,
     pub agent: Agent,
     /// A hash of the instructions it was given.

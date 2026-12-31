@@ -7,7 +7,7 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -20,7 +20,7 @@ use crate::{
     alert::Alerts,
     alone,
     compare::Choice,
-    engine::{Agent, ReviewBy, Settings},
+    engine::{Agent, ReviewBy, Settings, Shutdown},
     git::WORKFLOWS,
     github::{self, App, Github, Labels, Linear, SignIn},
     installed,
@@ -28,8 +28,6 @@ use crate::{
     sandbox::Host,
     workshop::{Install, Limits, Program, Project, Shop, SignInFile},
 };
-
-pub(crate) const CUSTOM_HEADERS: &str = "ANTHROPIC_CUSTOM_HEADERS";
 
 /// Files that decide what may merge, so no agent's change to them merges by itself. The same goes for `.github`.
 const ALWAYS_HELD: [&str; 4] = ["CODEOWNERS", "docs/CODEOWNERS", "shipru.toml", "**/shipru.toml"];
@@ -56,7 +54,6 @@ pub enum Level {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    trace_store: Option<crate::trace::Store>,
     /// For every repository that doesn't set its own.
     #[serde(default = "observe")]
     level: Level,
@@ -264,6 +261,7 @@ struct LimitSettings {
     uncounted: Vec<String>,
     /// Whether somebody else's pull request has to answer the rules in `rules_file` before it is reviewed.
     rules_answered: bool,
+    drain_minutes: u32,
     write_minutes: u64,
     review_minutes: u64,
     check_minutes: u64,
@@ -283,6 +281,7 @@ impl Default for LimitSettings {
                 .map(String::from)
                 .into(),
             rules_answered: false,
+            drain_minutes: 0,
             write_minutes: 60,
             review_minutes: 30,
             check_minutes: 30,
@@ -401,9 +400,6 @@ impl Config {
     }
 
     fn checked(self) -> Result<Self, Error> {
-        if self.trace_store.as_ref().is_some_and(|store| !store.valid()) {
-            return Err(wrong("trace_store needs a command and its arguments or an S3 prefix"));
-        }
         let config = self;
         for name in config.roles.write.iter().chain(&config.roles.review) {
             config.agent(name)?;
@@ -590,6 +586,11 @@ impl Config {
         names.iter().map(agent).collect()
     }
 
+    /// How long running sessions may continue after the first stop signal.
+    pub fn drain(&self) -> Duration {
+        Duration::from_secs(u64::from(self.limits.drain_minutes) * 60)
+    }
+
     pub fn settings(&self) -> Result<Settings, Error> {
         Ok(Settings {
             priority_labels: self.priority_labels.clone(),
@@ -626,7 +627,7 @@ impl Config {
         &self,
         agents: &[String],
         source: S,
-        stop: Arc<AtomicBool>,
+        stop: Arc<Shutdown>,
         variable: impl Fn(&str) -> Option<String>,
     ) -> Result<Shop<S>, Error> {
         let mut programs = HashMap::new();
@@ -692,7 +693,6 @@ impl Config {
         };
         let minutes = |minutes: u64| Duration::from_secs(minutes * 60);
         Ok(Shop {
-            trace_store: self.trace_store.clone(),
             rules,
             dir: self.folder.clone(),
             installed: self.folder.join("installed"),
@@ -759,9 +759,6 @@ impl Config {
         match runs {
             "claude" => {
                 program.command = vec!["claude-agent-acp".into()];
-                if !variables.iter().any(|name| name == CUSTOM_HEADERS) {
-                    program.env.push((CUSTOM_HEADERS.into(), String::new()));
-                }
                 from = Some("@agentclientprotocol/claude-agent-acp");
                 program.write_mode = Some("auto".into());
                 program.review_mode = Some("plan".into());

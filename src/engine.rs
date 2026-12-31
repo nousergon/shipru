@@ -7,7 +7,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::{
-        Condvar, Mutex, MutexGuard, PoisonError,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -82,7 +82,6 @@ pub struct Issue {
     pub problem: Option<shipru_core::Issue>,
     /// It is a pull request that somebody else offers for review.
     pub offered: bool,
-    pub pull: Option<u64>,
     /// What people who may change the repository asked for on its pull request, oldest first.
     pub wishes: Vec<String>,
     /// What reviews found in an earlier version, which was given up.
@@ -342,6 +341,69 @@ impl From<Trouble> for Interrupted {
     }
 }
 
+/// A stop closes admission at once. Running sessions share one deadline, even while the engine is asking GitHub.
+#[derive(Default)]
+pub struct Shutdown {
+    pub requested: Arc<AtomicBool>,
+    drain: Duration,
+    since: OnceLock<Instant>,
+    failed: AtomicBool,
+    ended: Mutex<(usize, usize)>,
+}
+
+impl Shutdown {
+    pub fn new(drain: Duration) -> Self {
+        Self {
+            drain,
+            ..Self::default()
+        }
+    }
+
+    pub fn request(&self) {
+        self.requested.store(true, Ordering::Relaxed);
+    }
+
+    fn fail(&self) {
+        self.failed.store(true, Ordering::Relaxed);
+        self.request();
+    }
+
+    fn since(&self) -> Option<&Instant> {
+        self.requested
+            .load(Ordering::Relaxed)
+            .then(|| self.since.get_or_init(Instant::now))
+    }
+
+    pub fn stopping(&self) -> bool {
+        self.since().is_some()
+    }
+
+    /// Time a running session may still use. A broken ledger never gets a grace period.
+    pub fn remaining(&self) -> Duration {
+        if self.failed.load(Ordering::Relaxed) {
+            return Duration::ZERO;
+        }
+        self.since()
+            .map_or(Duration::MAX, |at| self.drain.saturating_sub(at.elapsed()))
+    }
+
+    pub fn log_summary(&self) {
+        let (finished, cut_off) = *lock(&self.ended);
+        info!(finished, cut_off, "stopped");
+    }
+
+    pub(crate) fn ended(&self, interrupted: bool) {
+        if self.stopping() {
+            let mut ended = lock(&self.ended);
+            if interrupted {
+                ended.1 += 1;
+            } else {
+                ended.0 += 1;
+            }
+        }
+    }
+}
+
 pub struct Engine<H, W> {
     ledger: Mutex<Ledger>,
     hub: H,
@@ -388,7 +450,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
     }
 
     /// Works until `stop` is set. A ledger that can't be trusted ends it at once.
-    pub fn run(&self, stop: &AtomicBool) -> Result<(), ledger::Error> {
+    pub fn run(&self, stop: &Shutdown) -> Result<(), ledger::Error> {
         let newer = self.ledger().newer().clone();
         if !newer.is_empty() {
             let newer: Vec<_> = newer.iter().map(ToString::to_string).collect();
@@ -399,13 +461,16 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             let workers: Vec<_> = (0..self.settings.reviews + self.settings.parallel.max(1))
                 .map(|place| {
                     let queue = &queue;
-                    log::spawn(scope, move || self.work(queue, place < self.settings.reviews, stop))
+                    log::spawn(scope, move || {
+                        self.work(queue, place < self.settings.reviews, stop)
+                            .inspect_err(|_| stop.fail())
+                    })
                 })
                 .collect();
             let mut result = Ok(());
             let mut looked: Option<Instant> = None;
             let mut looked_back: Option<Instant> = None;
-            while !stop.load(Ordering::Relaxed) {
+            while !stop.stopping() {
                 if looked.is_none_or(|at| at.elapsed() >= REST) {
                     looked = Some(Instant::now());
                     result = self.admit();
@@ -417,8 +482,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                         .and_then(|()| self.keeps_up(SystemTime::now()));
                 }
                 // A worker only ends early if the ledger failed or it panicked. Then nothing may go on.
-                if result.is_err() || workers.iter().any(std::thread::ScopedJoinHandle::is_finished) {
-                    stop.store(true, Ordering::Relaxed);
+                if result.is_err()
+                    || (workers.iter().any(std::thread::ScopedJoinHandle::is_finished) && !stop.stopping())
+                {
+                    stop.fail();
                 }
                 queue.wait(stop, Duration::from_secs(1));
             }
@@ -429,18 +496,22 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                     Err(panic) => std::panic::resume_unwind(panic),
                 }
             }
+            stop.log_summary();
             result
         })
     }
 
-    fn work(&self, queue: &Queue, only_offers: bool, stop: &AtomicBool) -> Result<(), ledger::Error> {
-        while !stop.load(Ordering::Relaxed) {
+    fn work(&self, queue: &Queue, only_offers: bool, stop: &Shutdown) -> Result<(), ledger::Error> {
+        while !stop.stopping() {
             let mut unfinished = self.ledger().unfinished()?;
             unfinished.retain(|item| item.offered || !only_offers);
             let Some(id) = queue.take(self.in_order(unfinished), Instant::now()) else {
                 queue.wait(stop, Duration::from_secs(1));
                 continue;
             };
+            if stop.stopping() {
+                break;
+            }
             let next = self.step(&id);
             queue.give_back(&id, matches!(next, Ok(Next::Later)), Instant::now());
             next?;
@@ -766,7 +837,6 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         }
         let mut issue = self.hub.issue(id)?;
         let pull = self.hub.pull(id)?;
-        issue.pull = pull.as_ref().map(|pull| pull.number);
         let offered = pull.is_some();
         if let Some(Pull {
             head,
@@ -919,8 +989,25 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 });
                 // The settings may have changed since we asked. What may merge without a person is decided every time,
                 // before anything else that can fail.
-                if (!land || !held.as_ref().is_ok_and(Vec::is_empty)) && !self.let_go(id, item)? {
+                let wait = if land {
+                    held.as_ref().ok().map(|reasons| !reasons.is_empty())
+                } else {
+                    Some(true)
+                };
+                // A failed lookup calls off a merge but tells us nothing new about a hold.
+                if wait != Some(false) && !self.let_go(id, item)? {
                     return Ok(Next::Again);
+                }
+                if let Some(waits_for_person) = wait
+                    && waits_for_person != item.waits_for_person
+                {
+                    self.record(
+                        id,
+                        &Event::MergeWait {
+                            head: head.to_owned(),
+                            waits_for_person,
+                        },
+                    )?;
                 }
                 let reviewed = matches!(item.review, Some(Review::By(_)));
                 if let Some(reason) = item.refusal(head, pull.number) {
@@ -1294,11 +1381,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
     fn finish<T>(&self, id: &ItemId, agent: &str, session: Session<T>) -> Result<T, Interrupted> {
         let ran = session.work.is_some();
         if let Some(work) = session.work {
-            let failed = work.trace.as_ref().is_some_and(|trace| !trace.saved);
             self.record(id, &Event::Worked(work))?;
-            if failed {
-                self.alerts.trace_failed();
-            }
         }
         if session.result.is_ok() {
             let mut resting = lock(&self.resting);
@@ -1803,8 +1886,8 @@ impl Queue {
         self.wake();
     }
 
-    fn wait(&self, stop: &AtomicBool, most: Duration) {
-        if !stop.load(Ordering::Relaxed) {
+    fn wait(&self, stop: &Shutdown, most: Duration) {
+        if !stop.stopping() {
             drop(self.changed.wait_timeout(lock(&self.state), most));
         }
     }

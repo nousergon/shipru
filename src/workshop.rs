@@ -13,10 +13,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -28,11 +25,10 @@ use uuid::Uuid;
 use crate::{
     agent::{self, Ask, Further, Heard},
     alone,
-    engine::{Change, Failure, Issue, Session, Trouble, Workshop},
+    engine::{Change, Failure, Issue, Session, Shutdown, Trouble, Workshop},
     git::{Extra, Remote, Repo, WORKFLOWS},
     pi, report,
     sandbox::{Host, Net, Output, Sandbox, room_left},
-    trace,
 };
 
 /// GitHub runs a workflow as soon as it is pushed, so this review is all that stands before that.
@@ -166,7 +162,6 @@ pub trait Source: Sync {
 }
 
 pub struct Shop<S> {
-    pub trace_store: Option<trace::Store>,
     pub dir: PathBuf,
     /// Where what the projects download is kept. Only what installs the default branch's packages, now or as it once was,
     /// may share it, because everything that runs for the project trusts it.
@@ -181,7 +176,7 @@ pub struct Shop<S> {
     /// Our own program, where it can give each check a network of its own.
     pub helper: Option<PathBuf>,
     pub limits: Limits,
-    pub stop: Arc<AtomicBool>,
+    pub stop: Arc<Shutdown>,
     /// One lock for each repository, and the newest commit whose own check passed.
     pub sound: Mutex<HashMap<String, Arc<Mutex<Option<String>>>>>,
     /// Held while a check or an install command runs, if only one may at a time.
@@ -284,7 +279,7 @@ impl<S: Source> Workshop for Shop<S> {
             secrets.extend(self.secrets(id, writer, Role::Writer, &room));
             further(rules, &Self::answers(answers, &secrets), answers.len())
         };
-        let (mut work, answer) = self.ask(id, writer, &room, prompt, (Role::Writer, &further), budget);
+        let (work, answer) = self.ask(id, writer, &room, prompt, (Role::Writer, &further), budget);
         let mut secrets = secrets.into_inner();
         secrets.extend(self.secrets(id, writer, Role::Writer, &room));
         let answer = answer.map_err(|failure| Self::hide_refusal(failure, &secrets));
@@ -334,12 +329,6 @@ impl<S: Source> Workshop for Shop<S> {
                 }),
             }
         });
-        let head = result.as_ref().map_or(base.as_str(), |change| change.head.as_str());
-        let outcome = result
-            .as_ref()
-            .map(|change| if change.files == 0 { "already_done" } else { "written" })
-            .map_err(|failure| failure.fault);
-        self.save(&room, &mut work, (id, issue.pull, head), outcome, &secrets);
         Session { work, result }
     }
 
@@ -492,12 +481,6 @@ impl<S: Source> Workshop for Shop<S> {
                 Verdict::Fail { findings } => u32::try_from(findings.len()).unwrap_or(u32::MAX),
             });
         }
-        let outcome = match &result {
-            Ok(Verdict::Pass) => Ok("pass"),
-            Ok(Verdict::Fail { .. }) => Ok("fail"),
-            Err(failure) => Err(failure.fault),
-        };
-        self.save(&room, &mut work, (id, issue.pull, head), outcome, &secrets);
         Session { work, result }
     }
 
@@ -607,7 +590,7 @@ impl<S: Source> Workshop for Shop<S> {
 impl<S: Source> Shop<S> {
     /// Whether Shipru was asked to stop.
     pub fn stopping(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
+        self.stop.stopping()
     }
 
     /// `tests` are the only ones that matter, for a check that can run some alone. Without any, all do.
@@ -747,21 +730,6 @@ impl<S: Source> Shop<S> {
 
     fn hide(&self, id: &ItemId, text: &str) -> String {
         Self::redact(text, &self.values(id))
-    }
-
-    fn save(
-        &self,
-        room: &Room,
-        work: &mut Option<Work>,
-        item: (&ItemId, Option<u64>, &str),
-        outcome: Result<&str, Fault>,
-        secrets: &[String],
-    ) {
-        if let (Some(store), Some(work), Some(recording)) = (&self.trace_store, work, room.recording.take()) {
-            work.trace = Some(room.context.save(store, &recording, work, item, outcome, |text| {
-                Self::redact(text, secrets)
-            }));
-        }
     }
 
     fn redact(text: &str, secrets: &[String]) -> String {
@@ -1047,20 +1015,6 @@ impl<S: Source> Shop<S> {
         let mut env = self.env(id);
         env.extend(program.env_for(&job.1));
         env.push(job);
-        let parent = room.context.parent();
-        env.push(("TRACEPARENT".into(), parent.clone()));
-        let custom = crate::config::CUSTOM_HEADERS;
-        if let Some((_, headers)) = env.iter_mut().rfind(|(key, _)| key == custom) {
-            let keep = |line: &&str| {
-                !line
-                    .split_once(':')
-                    .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("traceparent"))
-            };
-            let header = format!("traceparent: {parent}");
-            let mut lines: Vec<_> = headers.lines().filter(keep).collect();
-            lines.push(&header);
-            *headers = lines.join("\n");
-        }
         // Claude Code reads the file that this names. Pi's settings name it too, and Codex keeps keys back by itself.
         let forget = room.home.join(FORGET);
         env.push(("CLAUDE_ENV_FILE".into(), forget.to_string_lossy().into_owned()));
@@ -1085,7 +1039,6 @@ impl<S: Source> Shop<S> {
             (&program.review_mode, self.limits.review)
         };
         let ask = Ask {
-            record: self.trace_store.is_some(),
             command: &program.command,
             further,
             mode: mode.as_deref(),
@@ -1101,17 +1054,17 @@ impl<S: Source> Shop<S> {
         if let (Some(sign_in), Some(before)) = (&program.sign_in, signed_in) {
             sign_in.take_back(room, &before);
         }
-        room.recording.replace(heard.recording);
+        let result = result.map(|()| (heard.text, heard.answers));
+        if !heard.started && heard.interrupted {
+            return (None, result);
+        }
         let Heard {
             program: told,
-            text,
-            answers,
             tokens,
             cost,
             ..
         } = heard;
         let work = Work {
-            trace: None,
             role,
             agent: shipru_core::Agent {
                 name: name.to_owned(),
@@ -1126,7 +1079,7 @@ impl<S: Source> Shop<S> {
             findings: None,
             notes: Vec::new(),
         };
-        (Some(work), result.map(|()| (text, answers)))
+        (Some(work), result)
     }
 }
 
@@ -1245,8 +1198,6 @@ fn size(folder: &Path) -> io::Result<u64> {
 
 /// Two folders for one step, deleted when it ends.
 struct Room {
-    context: trace::Context,
-    recording: RefCell<Option<trace::Recording>>,
     root: PathBuf,
     code: PathBuf,
     home: PathBuf,
@@ -1261,8 +1212,6 @@ impl Room {
         // One may be left from before a crash.
         gone(&root).map_err(no_room)?;
         let room = Self {
-            context: trace::Context::new(),
-            recording: RefCell::default(),
             code: root.join("code"),
             home: root.join("home"),
             root,

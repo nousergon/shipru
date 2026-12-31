@@ -16,7 +16,6 @@ One row per module. A new module adds its row.
 | `src/compare.rs` | Which model is best at a project's code: solved issues, given to each model again and graded by the project's own tests |
 | `src/engine.rs`                   | The loop: which step comes next, who does it, and doing it once even after a crash |
 | `src/workshop.rs`                 | Where a step happens: a fresh folder, a sandbox around it, an agent or the check in it |
-| `src/trace.rs` | One agent session as redacted OpenTelemetry spans, and where to save them |
 | `src/agent.rs`                    | One session with any agent, over the Agent Client Protocol |
 | `src/pi.rs` | What only Pi needs: its settings files and its token count |
 | `src/config.rs` | The settings file, and what each known agent needs |

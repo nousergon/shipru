@@ -3,12 +3,6 @@ level = "propose"
 # Where it keeps its record of everything it did and spent. It starts a new one if the folder has none, so keep the
 # folder you have when you update.
 folder = "shipru-data"
-# Optional agent traces contain private prompts and tool output. Give the command a private store.
-# It reads gzip OTLP JSON Lines on stdin and gets date=YYYY-MM-DD/<trace id>.jsonl.gz as its last argument.
-# Read stdin to EOF and exit successfully within 30 seconds only after saving the file.
-# trace_store = ["save-trace"]
-# Or use the AWS CLI with a private prefix.
-# trace_store = "s3://<bucket>/<prefix>"
 # Goes on each pull request that waits for a person because of `hold`, below, or what changes how the project is checked,
 # also where Shipru merges nothing itself, so that they are in one list.
 # held_label = "for-a-person"
@@ -99,7 +93,6 @@ key_env = "ROUTER_KEY"
 # To tell the router which job made each call, Pi can send headers whose values may name an agent environment variable.
 # headers = { "x-job" = "$SHIPRU_JOB" }
 
-# Pi sends traceparent automatically. Other adapters can read TRACEPARENT from the environment.
 # For any agent, list environment variable names in env; Shipru replaces every {job} in their values with the session's SHIPRU_JOB.
 
 # Uses your own Codex sign-in.
@@ -140,6 +133,10 @@ kinds = ["easy", "hard"]
 # rules_file = "/etc/shipru/rules.md"
 
 # [limits]
+# On SIGTERM, `work` and `compare` start no more sessions and wait this many minutes for running ones to finish.
+# Zero cuts them off immediately. A second SIGTERM ends Shipru at once.
+# With systemd, TimeoutStopSec must be longer than this wait.
+# drain_minutes = 0
 # Issues and reviews worked on at the same time. A place without work costs nothing, so give as many as the machine can
 # carry. What is closest to its end goes first: a review comes before a draft.
 # parallel = 2

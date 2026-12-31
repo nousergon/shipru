@@ -5,7 +5,7 @@ use std::{
     net::TcpListener,
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::{Arc, atomic::AtomicBool},
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -16,7 +16,7 @@ use shipru::{
     compare::{self, Book, Comparison, Past, Task},
     config::Config,
     dashboard::Dashboard,
-    engine::{Engine, Hub, Next, ReviewBy},
+    engine::{Engine, Hub, Next, ReviewBy, Shutdown},
     git::{branch, free_number},
     github::{self, Registration},
     init,
@@ -404,7 +404,7 @@ fn doctor(config: &Config) -> Result<(), Box<dyn Error>> {
 
 fn check(config: &Config, named: &[String]) -> Result<(), Box<dyn Error>> {
     let github = &config.github(variable)?;
-    let mut shop = config.shop(&[], github, stopped_by_signals()?, variable)?;
+    let mut shop = config.shop(&[], github, stopped_by_signals(config)?, variable)?;
     // A Shipru that runs uses the folder itself.
     shop.dir = config.folder.join("check");
     fs::create_dir_all(&shop.dir)?;
@@ -480,7 +480,7 @@ fn work(config: &Config, ledger: &Path) -> Result<(), Box<dyn Error>> {
     if config.works_on().next().is_none() {
         return Err("level = \"observe\" changes nothing. Use `shipru scan`, or set another level".into());
     }
-    let stop = stopped_by_signals()?;
+    let stop = stopped_by_signals(config)?;
     let github = &config.github(variable)?;
     for repo in config.lands() {
         let problems = github
@@ -500,16 +500,15 @@ fn work(config: &Config, ledger: &Path) -> Result<(), Box<dyn Error>> {
     let engine = Engine::new(ledger, github, shop, config.settings()?, config.alerts(variable)?);
     info!("working");
     engine.run(&stop)?;
-    info!("stopped");
     Ok(())
 }
 
-fn stopped_by_signals() -> io::Result<Arc<AtomicBool>> {
-    let stop = Arc::new(AtomicBool::new(false));
+fn stopped_by_signals(config: &Config) -> io::Result<Arc<Shutdown>> {
+    let stop = Arc::new(Shutdown::new(config.drain()));
     for signal in [SIGINT, SIGTERM] {
         // The first one lets every step end cleanly. The second ends Shipru at once, which is safe too.
-        signal_hook::flag::register_conditional_shutdown(signal, 1, Arc::clone(&stop))?;
-        signal_hook::flag::register(signal, Arc::clone(&stop))?;
+        signal_hook::flag::register_conditional_shutdown(signal, 1, Arc::clone(&stop.requested))?;
+        signal_hook::flag::register(signal, Arc::clone(&stop.requested))?;
     }
     Ok(stop)
 }
@@ -527,17 +526,19 @@ fn compare(
     let folder = folder.canonicalize()?;
     let agents = config.writers(agents)?;
     let names: Vec<_> = agents.iter().map(|agent| agent.name.clone()).collect();
-    let mut shop = config.shop(&names, Past(folder.clone()), stopped_by_signals()?, variable)?;
+    let mut shop = config.shop(&names, Past(folder.clone()), stopped_by_signals(config)?, variable)?;
     shop.dir = folder;
     shop.drop_rooms()?;
     let github = &config.github(variable)?;
-    compare::run(&github, |id| github.issue(id), &shop, &agents, &tasks, times, book)
-        .map_err(|failure| failure.detail.into())
+    let result = compare::run(&github, |id| github.issue(id), &shop, &agents, &tasks, times, book);
+    if shop.stopping() {
+        shop.stop.log_summary();
+    }
+    result.map_err(|failure| failure.detail.into())
 }
 
 fn attempt(config: &Config, issue: &Path, code: &Path, review: Option<&str>) -> Result<(), Box<dyn Error>> {
     let text = fs::read_to_string(issue).map_err(|error| format!("{} can't be read: {error}", issue.display()))?;
-    let stop = Arc::new(AtomicBool::new(false));
     let folder = config.folder.join("try");
     // The ledger's own lock lives inside the folder that each try replaces.
     fs::create_dir_all(&config.folder)?;
@@ -554,7 +555,7 @@ fn attempt(config: &Config, issue: &Path, code: &Path, review: Option<&str>) -> 
         config.with_a_role()
     };
     let local = &local;
-    let mut shop = config.shop(&agents, local, Arc::clone(&stop), variable)?;
+    let mut shop = config.shop(&agents, local, Arc::default(), variable)?;
     shop.dir.clone_from(&folder);
     // Nobody has reviewed the code here, so nothing else may run what it installs.
     shop.installed = folder.join("installed");
@@ -611,7 +612,7 @@ fn variable(name: &str) -> Option<String> {
 }
 
 fn start(cli: &Cli) -> ExitCode {
-    let _run = info_span!("run", id = %*log::RUN).entered();
+    let _run = info_span!("run", id = %Uuid::new_v4()).entered();
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
