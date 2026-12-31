@@ -72,6 +72,7 @@ Missing reports are excluded. Even a zero sum cannot tell you what unreported wo
 - `taken` records when the round began.
 - `ended` records when it finished.
 - `offered` flags outside review requests.
+- `pull` is the number of the pull request Shipru opened or was asked to review, or `null` if unknown. Older issue rounds use the number recorded when the verdict was delivered.
 - `stage` names the latest step. `why` explains a stop.
 - `trouble` names the latest unresolved fault of ours.
 - `tries` counts consecutive failures of ours without progress.

@@ -526,7 +526,7 @@ impl Item {
                 pending: Some(*action),
                 ..item.clone()
             }),
-            (_, Event::Settled { action, done }) if item.pending == Some(*action) => Ok(Self {
+            (_, Event::Settled { action, done, .. }) if item.pending == Some(*action) => Ok(Self {
                 pending: None,
                 asked: item.asked || (*done && *action == Action::Merge),
                 ..item.clone()
@@ -767,6 +767,7 @@ mod tests {
         let settled = Event::Settled {
             action: Action::OpenPullRequest,
             done: false,
+            pull: None,
         };
         assert_eq!(after(&with(pushing, [settled])).unwrap().pending, None);
     }
@@ -811,7 +812,7 @@ mod tests {
             1 => Just(Event::Stopped { why: StopReason::NoAgent }),
             1 => Just(Event::Withdrawn { why: Cancelled::Closed }),
             1 => action().prop_map(|action| Event::Intended { action }),
-            1 => action().prop_map(|action| Event::Settled { action, done: true }),
+            1 => action().prop_map(|action| Event::Settled { action, done: true, pull: None }),
         ]
     }
 
