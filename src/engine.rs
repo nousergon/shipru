@@ -537,9 +537,6 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         for item in items {
             let known = self.settings.repos.iter().any(|repo| repo == item.id.repo());
             let rests = lock(&self.resting).has(&item.id.to_string(), Instant::now());
-            if !known || rests || (paused && !item.begun) {
-                continue;
-            }
             let seen = newest
                 .by_place
                 .values()
@@ -547,6 +544,9 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 .or_else(|| newest.confirmed.get(&item.id));
             let missing =
                 newest.complete && seen.is_none() && item.stage == Stage::Ready && !item.begun && !item.offered;
+            if !known || rests || (paused && !item.begun && !missing) {
+                continue;
+            }
             if only_offers && !item.offered && !missing {
                 continue;
             }
@@ -1905,7 +1905,7 @@ impl Queue {
         let (held, later) = &mut *lock(&self.state);
         let (id, missing) = unfinished
             .into_iter()
-            .find(|(id, _)| !held.contains(id) && !later.has(&id.to_string(), now))?;
+            .find(|(id, missing)| !held.contains(id) && (*missing || !later.has(&id.to_string(), now)))?;
         held.insert(id.clone());
         Some((id, missing))
     }
@@ -1968,5 +1968,14 @@ mod tests {
         // Once it moved on, its next wait is short again.
         queue.give_back(&id, false, start + HOUR);
         assert_eq!(looks(start + HOUR), first);
+    }
+
+    #[test]
+    fn a_newly_missing_issue_ignores_the_draft_retry_delay() {
+        let (queue, now) = (Queue::default(), Instant::now());
+        let id: ItemId = "o/r#7".parse().unwrap();
+        queue.give_back(&id, true, now);
+        assert!(queue.take(vec![(id.clone(), false)], now).is_none());
+        assert!(queue.take(vec![(id.clone(), true)], now).is_some());
     }
 }

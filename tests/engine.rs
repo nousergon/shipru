@@ -2937,6 +2937,90 @@ fn a_just_labelled_issue_missing_from_the_list_jumps_ahead_of_an_urgent_draft() 
 }
 
 #[test]
+fn a_closed_or_unlabelled_issue_is_withdrawn_while_paused() {
+    for why in [Cancelled::Closed, Cancelled::Unlabelled] {
+        let mut setup = Setup::new();
+        setup.settings.pause_file = setup.dir.path().join("paused");
+        let engine = setup.engine();
+        engine.admit().unwrap();
+        std::fs::write(&setup.settings.pause_file, "").unwrap();
+        {
+            let mut state = setup.world.state();
+            let issue = state.issues.get_mut(&id()).unwrap();
+            match why {
+                Cancelled::Closed => issue.open = false,
+                Cancelled::Unlabelled => issue.label = None,
+            }
+        }
+        engine.admit().unwrap();
+        let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+        let stop = &setup.world.stop;
+        std::thread::scope(|scope| {
+            let run = scope.spawn(|| engine.run(stop));
+            let withdrawn = (0..500).any(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                reader.entries().unwrap().iter().any(|entry| {
+                    entry.id == id() && matches!(entry.event, Event::Withdrawn { why: reason } if reason == why)
+                })
+            });
+            stop.request();
+            run.join().unwrap().unwrap();
+            assert!(withdrawn);
+        });
+        drop(reader);
+        drop(engine);
+        assert_eq!(setup.item().stage, Stage::Withdrawn);
+        assert!(setup.world.state().opened.is_empty());
+        assert!(setup.world.state().budgets.is_empty());
+    }
+}
+
+#[test]
+fn a_newly_missing_issue_is_not_held_back_by_a_draft_retry_delay() {
+    let setup = Setup::new();
+    let engine = setup.engine();
+    engine.admit().unwrap();
+    setup.world.state().issues.get_mut(&id()).unwrap().blocked = true;
+    let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+    let stop = &setup.world.stop;
+    let mut read = false;
+    let mut withdrawn = false;
+    std::thread::scope(|scope| {
+        let run = scope.spawn(|| engine.run(stop));
+        read = (0..1000).any(|_| {
+            if setup.world.state().reads.contains(&id()) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            false
+        });
+        if read {
+            setup.world.state().issues.get_mut(&id()).unwrap().open = false;
+            for _ in 0..10 {
+                std::thread::sleep(Duration::from_millis(10));
+                engine.admit().unwrap();
+            }
+            withdrawn = (0..200).any(|_| {
+                std::thread::sleep(Duration::from_millis(5));
+                reader
+                    .entries()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry.id == id() && matches!(entry.event, Event::Withdrawn { .. }))
+            });
+        }
+        stop.request();
+        run.join().unwrap().unwrap();
+    });
+    drop(reader);
+    drop(engine);
+    assert!(read);
+    assert!(withdrawn);
+    assert_eq!(setup.item().stage, Stage::Withdrawn);
+    assert!(setup.world.state().budgets.is_empty());
+}
+
+#[test]
 fn an_urgent_issue_waits_behind_the_others_or_begun_work_is_left_lying() {
     let mut setup = Setup::new();
     setup.settings.parallel = 1;
