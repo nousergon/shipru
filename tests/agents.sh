@@ -20,7 +20,7 @@ git -C "$work/code" init -q
 git -C "$work/code" -c user.name=test -c user.email=test@example.com commit -q --allow-empty -m start
 printf 'Say hello\n\n## Acceptance\n\nThere is a file.\n' > "$work/issue.md"
 mkfifo "$work/port"
-python3 "$here/model.py" > "$work/port" &
+python3 "$here/model.py" "$work/calls" > "$work/port" &
 model=$!
 read -r port < "$work/port"
 
@@ -30,6 +30,7 @@ config=
 try() {
     cat > "$work/$1.toml" << END
 folder = "$work/$1"
+trace_store = ["sh", "-c", 'cd "\$0" && mkdir -p "\$(dirname "\$1")" && cat > "\$1"', "$work/$1/try"]
 [[repo]]
 name = "o/r"
 check = "true"
@@ -47,6 +48,7 @@ END
 }
 # With the settings in a file of that name.
 attempt() {
+    : > "$work/calls"
     HOME=$work/home CODEX_CONFIG=$config ANTHROPIC_API_KEY=made-up ROUTER_KEY=made-up PATH=$work/node_modules/.bin:$PATH \
         "$shipru" --config "$work/$1.toml" try "$work/issue.md" --code "$3" > "$work/said" 2>&1 || true
     if grep -q "$2" "$work/said"; then
@@ -57,15 +59,42 @@ attempt() {
         failed=1
     fi
 }
+# Every request must carry its own step's saved parent and job, including retries.
+check_traces() {
+    python3 - "$work" "$1" <<'PYTHON'
+import gzip
+import json
+from pathlib import Path
+import sys
+
+work = Path(sys.argv[1])
+expected = set()
+for path in (work / sys.argv[2] / "try").glob("date=*/*.jsonl.gz"):
+    with gzip.open(path) as lines:
+        spans = [json.loads(line)["resourceSpans"][0]["scopeSpans"][0]["spans"][0] for line in lines]
+    if any(path.name != f"{span['traceId']}.jsonl.gz" for span in spans):
+        sys.exit("span and trace filename disagree")
+    root = spans[0]
+    attrs = {a["key"]: a["value"].get("stringValue") for a in root["attributes"]}
+    expected.add((f"00-{root['traceId']}-{root['spanId']}-01", f"{attrs['shipru.role']} {attrs['shipru.item']}"))
+seen = {tuple(json.loads(line)) for line in (work / "calls").read_text().splitlines()}
+if {job.split()[0] for _, job in expected} != {"writer", "reviewer"} or seen != expected:
+    sys.exit("provider headers do not match the saved writer and reviewer traces")
+PYTHON
+}
+
 try claude '"fault":"Ours(Credential)"' ''
 try codex '"fault":"Ours(Credential)"' ''
-config="{\"model_provider\":\"it\",\"model_providers\":{\"it\":{\"name\":\"it\",\"base_url\":\"http://127.0.0.1:$port/v1\",\"wire_api\":\"responses\"}}}"
+config="{\"model_provider\":\"it\",\"model_providers\":{\"it\":{\"name\":\"it\",\"base_url\":\"http://127.0.0.1:$port/v1\",\"wire_api\":\"responses\",\"http_headers\":{\"krepis-call-site\":\"{job}\"}}}}"
 try codex '^The change is on the branch' "env = ['CODEX_CONFIG']
 hosts = ['127.0.0.1:$port']"
+check_traces codex
 try pi '^The change is on the branch' "model = 'stand-in'
 [router]
 url = 'http://127.0.0.1:$port/v1'
-key_env = 'ROUTER_KEY'"
+key_env = 'ROUTER_KEY'
+headers = { krepis-call-site = '\$SHIPRU_JOB' }"
+check_traces pi
 try pi '"fault":"Ours(Unpaid)"' "model = 'unpaid'
 [router]
 url = 'http://127.0.0.1:$port/v1'

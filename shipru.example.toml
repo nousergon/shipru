@@ -6,7 +6,7 @@ folder = "shipru-data"
 # Optional agent traces contain private prompts and tool output. Give the command a private store.
 # It reads gzip OTLP JSON Lines on stdin and gets date=YYYY-MM-DD/<trace id>.jsonl.gz as its last argument.
 # Read stdin to EOF and exit successfully within 30 seconds only after saving the file.
-# trace_store = ["save-trace"]
+# trace_store = ["save-trace", "--private"]
 # Or use the operator's AWS CLI, with no extra SDK, and a private prefix.
 # trace_store = "s3://<bucket>/<prefix>"
 # Goes on each pull request that waits for a person because of `hold`, below, or what changes how the project is checked,
@@ -97,9 +97,10 @@ tools = ["/home/me/.cargo", "/home/me/.rustup"]
 url = "http://localhost:4000/v1"
 key_env = "ROUTER_KEY"
 # To tell the router which job made each call, Pi can send headers whose values may name an agent environment variable.
-# headers = { "x-job" = "$SHIPRU_JOB" }
+# headers = { "krepis-call-site" = "$SHIPRU_JOB" }
 
-# Pi sends a W3C traceparent automatically. Other adapters can read TRACEPARENT from the environment.
+# Shipru sets W3C traceparent in Pi's router headers, Claude's ANTHROPIC_CUSTOM_HEADERS and Codex providers
+# configured through CODEX_CONFIG. Other adapters must forward TRACEPARENT themselves.
 # For any agent, list environment variable names in env; Shipru replaces every {job} in their values with the session's SHIPRU_JOB.
 
 # Uses your own Codex sign-in.

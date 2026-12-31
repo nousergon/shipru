@@ -281,7 +281,7 @@ impl Context {
         };
         let saved = write().unwrap_or(false);
         if !saved {
-            warn!(trace_id = self.id, "could not save the agent trace");
+            warn!(trace_id = self.id, saved, "could not save the agent trace");
         }
         let id = self.id.clone();
         Trace { id, date, saved }

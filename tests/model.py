@@ -4,12 +4,23 @@ always passes, and Codex's only if its commands could read that file. Prints its
 import http.server
 import json
 import re
+import sys
 
 
 class Model(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         asked = self.rfile.read(int(self.headers["Content-Length"])).decode()
-        if not re.fullmatch(r"00-[0-9a-f]{32}-[0-9a-f]{16}-01", self.headers.get("traceparent", "")):
+
+        def header(name, pattern):
+            values = self.headers.get_all(name, [])
+            if len(values) == 1 and re.fullmatch(pattern, values[0]):
+                return values[0]
+
+        parent = header("traceparent", r"00-[0-9a-f]{32}-[0-9a-f]{16}-01")
+        job = header("krepis-call-site", r"(writer|reviewer) o/r#[0-9]+")
+        with open(sys.argv[1], "a") as calls:
+            print(json.dumps([parent, job]), file=calls)
+        if not parent:
             return self.send_error(400)
         if self.path.endswith("/responses"):
             return self.codex(json.loads(asked)["input"])
