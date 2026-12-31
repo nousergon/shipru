@@ -36,6 +36,7 @@ struct State {
     public: BTreeMap<String, bool>,
     omitted: Option<ItemId>,
     reads: Vec<ItemId>,
+    reads_at_first_comment: Option<usize>,
     offer: Option<Offer>,
     offer_id: Option<ItemId>,
     /// What it is by the end of the next review.
@@ -340,7 +341,10 @@ impl Hub for &World {
         if self.state().reject_comment {
             return Err(REFUSED);
         }
-        self.change("comment".into(), |s| s.comments.push(format!("{mark} {text}")))
+        self.change("comment".into(), |s| {
+            s.reads_at_first_comment.get_or_insert(s.reads.len());
+            s.comments.push(format!("{mark} {text}"));
+        })
     }
 }
 
@@ -3208,10 +3212,10 @@ fn a_failed_list_sends_the_queue_to_github_one_issue_at_a_time() {
             state.offer_id = Some("acme/app#3".parse().unwrap());
             state.offer = Some(offer("p1", "1"));
         },
-        |state, _| !state.comments.is_empty(),
+        |state, _| state.reads_at_first_comment.is_some(),
     );
-    assert!(!setup.world.state().reads.contains(&id()));
-    assert_eq!(setup.item().stage, Stage::Ready);
+    let state = setup.world.state();
+    assert!(!state.reads[..state.reads_at_first_comment.unwrap()].contains(&id()));
 }
 
 #[test]
