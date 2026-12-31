@@ -41,6 +41,8 @@ To trace a successor, find the `lineage` entry in `shipru log owner/repo#13`. Ma
 
 To let a GitHub App start work by labelling issues, put `trusted = ["name[bot]"]` in each `[[repo]]` where it should count, or use `github.trusted` to trust it in every repository. If an issue in the shared tracker names another repository, the named repository's list applies.
 
+An issue label in `unreviewed_labels` lets Shipru skip review unless the change waits for a person to merge it under `hold_command` or a file rule. With `review_by = "off"`, Shipru skips review even then.
+
 With `review_label` set, that label on anyone else's pull request asks for a review, and new commits for another one, except in a draft or from a fork. If the pull request has a label in `unreviewed_labels`, Shipru says once that it needs no review. To ask for one, change the complexity and remove and reapply the review label. A review comes as a comment, or through a program of yours (`verdict_command`). A review after a repair also gets what earlier ones found and what changed since. Your `rules_file` can say how much a later review looks at.
 Review notes worth fixing later stay in the local ledger and appear with the session in `shipru metrics --json`, without going to GitHub or later agents.
 

@@ -58,8 +58,8 @@ hold = ["migrations"]
 # What it prints stands on the pull request, so it should print none of an issue that not everybody there may read.
 # hold_command = ["./hold.sh"]
 # Files that say what to install, in `lists` below, and `.github/workflows` always wait for a person. Those you name here
-# wait only if `hold_command` says so. It decides what merges, and no more: GitHub runs a changed workflow with your
-# secrets before that, as soon as the review has passed. A harmful package has only the review and that program to pass.
+# wait only if `hold_command` says so. GitHub runs a changed workflow with your secrets as soon as the review
+# has passed, before a person merges it. A harmful package has only the review and that program to pass.
 # only_hold_command = ["package.json", "package-lock.json"]
 # Where its tests are. `shipru compare` grades each model with the tests of a change that was made before.
 # A model passes only if every test ran that passes with the real change, so the check has to write a JUnit report to
@@ -132,6 +132,9 @@ daily_usd = 5.0
 [roles]
 write = ["deepseek", "codex"]
 review = ["codex", "deepseek"]
+# Skip review for issues with one of these labels unless hold_command or a file rule leaves the merge to a person.
+# With review_by = "off", Shipru skips review even then.
+# unreviewed_labels = ["easy"]
 # Once `shipru compare` has graded every writer on at least ten of the same tasks, the cheapest one that solves at least
 # half of them goes first. `kinds` are labels that tell easy issues from hard ones, and each kind has its own best.
 best_first = true
