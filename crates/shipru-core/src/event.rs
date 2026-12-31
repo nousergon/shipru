@@ -97,7 +97,13 @@ pub enum Event {
     /// Shipru is about to change something on GitHub.
     Intended { action: Action },
     /// What became of that: done, or found not to have happened.
-    Settled { action: Action, done: bool },
+    Settled {
+        action: Action,
+        done: bool,
+        /// The pull request we opened. Older entries did not record its number.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pull: Option<u64>,
+    },
     /// What one agent session used, whether or not it succeeded.
     Worked(Work),
 }
@@ -181,18 +187,9 @@ pub struct Agent {
     pub family: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Trace {
-    pub id: String,
-    pub date: String,
-    pub saved: bool,
-}
-
 /// One agent session. `None` means the agent did not say, which is never zero.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Work {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trace: Option<Trace>,
     pub role: Role,
     pub agent: Agent,
     /// A hash of the instructions it was given.

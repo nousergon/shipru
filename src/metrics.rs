@@ -7,7 +7,7 @@ use std::{
 };
 
 use serde::Serialize;
-use shipru_core::{Draft, Event, Fault, MergedBy, Ours, Role, Stage, StopReason, Tokens, Work};
+use shipru_core::{Action, Draft, Event, Fault, MergedBy, Ours, Role, Stage, StopReason, Tokens, Work};
 
 use crate::ledger::Entry;
 
@@ -17,17 +17,10 @@ const FORMAT: u32 = 2;
 #[derive(Debug, Serialize)]
 pub struct Metrics {
     pub format: u32,
-    pub traces: BTreeMap<String, Traces>,
     pub total: Total,
     /// What each model did, as a writer and as a reviewer.
     pub models: Vec<Model>,
     pub rounds: Vec<Round>,
-}
-
-#[derive(Debug, Default, Serialize)]
-pub struct Traces {
-    pub saved: u64,
-    pub failed: u64,
 }
 
 /// An issue from being labelled to its end. Labelling it again starts another round.
@@ -42,6 +35,7 @@ pub struct Round {
     pub ended: Option<u64>,
     /// It is somebody else's pull request, and only its review was asked for.
     pub offered: bool,
+    pub pull: Option<u64>,
     pub stage: Stage,
     pub waits_for_person: bool,
     pub why: Option<StopReason>,
@@ -239,17 +233,8 @@ impl Faults {
 impl Metrics {
     /// `entries` are in order within each item. Only rounds taken at `since` or later count.
     pub fn of(entries: &[Entry], since: u64, now: u64) -> Self {
-        let mut traces = BTreeMap::<String, Traces>::new();
         let mut rounds: Vec<Round> = vec![];
         for (n, entry) in entries.iter().enumerate() {
-            if entry.at >= since
-                && let Event::Worked(work) = &entry.event
-                && let Some(trace) = &work.trace
-            {
-                let day = traces.entry(trace.date.clone()).or_default();
-                day.saved += u64::from(trace.saved);
-                day.failed += u64::from(!trace.saved);
-            }
             if let Event::Admitted { labels, .. } | Event::Relabelled { labels, .. } = &entry.event {
                 let mut round = Round::new(entry, labels);
                 round.again = rounds.last().is_some_and(|last| {
@@ -281,7 +266,6 @@ impl Metrics {
         rounds.retain(|round| round.taken >= since);
         Self {
             format: FORMAT,
-            traces,
             total: total(&rounds, now),
             models: models(&rounds),
             rounds,
@@ -306,6 +290,7 @@ fn land_the_round_of(head: &str, rounds: &mut Vec<Round>) {
     };
     (landed.ended, landed.why, landed.again) = (None, None, true);
     for round in later {
+        landed.pull = landed.pull.or(round.pull);
         landed.drafts += round.drafts;
         landed.redone |= round.redone;
         landed.sessions.extend(round.sessions);
@@ -330,6 +315,7 @@ impl Round {
             waits_for_person: false,
             ended: None,
             offered: entry.after.offered.is_some(),
+            pull: entry.after.offered.as_ref().map(|_| entry.id.number()),
             stage: entry.after.stage,
             why: None,
             trouble: None,
@@ -413,6 +399,12 @@ impl Round {
             _ => (self.trouble, self.tries) = (None, 0),
         }
         match &entry.event {
+            Event::Settled {
+                action: Action::OpenPullRequest,
+                done: true,
+                pull: Some(number),
+            } => self.pull = Some(*number),
+            Event::Told { pull, .. } if self.pull.is_none() => self.pull = Some(*pull),
             Event::Started { wishes, anew, .. } => {
                 self.again |= *wishes > 0;
                 self.redone |= *anew;
@@ -768,7 +760,6 @@ mod tests {
 
     fn work(role: Role, model: &str, cost: Option<u64>) -> Event {
         Event::Worked(Work {
-            trace: None,
             role,
             agent: Agent {
                 name: "a".into(),
@@ -1163,6 +1154,7 @@ mod tests {
         };
         let events = [offer, work(Role::Reviewer, "strict", None), approved];
         let metrics = Metrics::of(&entries("o/r#1", &events), 0, 9000);
+        assert_eq!(metrics.rounds[0].pull, Some(1));
         let review = &metrics.rounds[0].reviews[0];
         assert_eq!((review.writer.as_str(), review.added), ("one, two", None));
     }

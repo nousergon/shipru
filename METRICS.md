@@ -9,11 +9,6 @@
 `shipru metrics --json` groups ledger entries into rounds. Labelling an issue again starts another round.
 Timestamps use milliseconds since 1970 UTC. A null means unavailable or inapplicable.
 
-## `traces`
-
-For each UTC start date, `saved` and `failed` count trace uploads from agent sessions recorded in the period.
-Sessions without a configured store are excluded.
-
 ## `total`
 
 Counts cover issue rounds. Outside pull requests contribute only to `reviewed`, `faults.ours` and `used`.
@@ -79,6 +74,7 @@ Missing reports are excluded. Even a zero sum cannot tell you what unreported wo
 - `waits_for_person` flags a landing commit that needs a person to merge it. It is false without a recorded wait for that commit.
 - `ended` records when it finished.
 - `offered` flags outside review requests.
+- `pull` is the number of the pull request Shipru opened or was asked to review, or `null` if unknown. Older issue rounds use the number recorded when the verdict was delivered.
 - `stage` names the latest step. `why` explains a stop.
 - `trouble` names the latest unresolved fault of ours.
 - `tries` counts consecutive failures of ours without progress.

@@ -15,6 +15,7 @@ use shipru::{
         Settings, Shutdown, Told, Trouble, Workshop,
     },
     ledger::{Ledger, Reader},
+    metrics::Metrics,
 };
 use shipru_core::{
     Draft, Event, Fault, Finding, Item, ItemId, MergedBy, Ours, Role, Seconds, Stage, StopReason, Verdict, Work,
@@ -228,7 +229,8 @@ impl Hub for &World {
             pull
         }))
     }
-    fn open_pull(&self, id: &ItemId, _: &str, _: &str, labels: &[String]) -> Result<(), Trouble> {
+    fn open_pull(&self, id: &ItemId, _: &str, _: &str, labels: &[String]) -> Result<u64, Trouble> {
+        let number = 9;
         self.change("open pull".into(), |s| {
             s.opened.push(id.clone());
             s.opening_labels = labels.to_vec();
@@ -236,12 +238,13 @@ impl Hub for &World {
             s.pulls.insert(
                 id.clone(),
                 Pull {
-                    number: 1,
+                    number,
                     head,
                     state: PullState::Open,
                 },
             );
-        })
+        })?;
+        Ok(number)
     }
     fn tells(&self) -> bool {
         self.state().tells
@@ -438,7 +441,6 @@ impl Workshop for &World {
 
 fn work(name: &str, role: Role) -> Work {
     Work {
-        trace: None,
         role,
         agent: shipru_core::Agent {
             name: name.into(),
@@ -532,7 +534,6 @@ impl Setup {
             label: Some("1".into()),
             problem: None,
             offered: false,
-            pull: None,
             wishes: vec![],
             given_up: vec![],
             answers: String::new(),
@@ -636,6 +637,43 @@ impl Setup {
 }
 
 #[test]
+fn an_issue_names_a_pull_request_too_soon_or_loses_it_after_opening() {
+    let setup = Setup::new();
+    setup.drive();
+    let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+    let entries = reader.entries().unwrap();
+    let opened = entries
+        .iter()
+        .position(|entry| matches!(entry.event, Event::Settled { pull: Some(_), .. }))
+        .unwrap();
+    for end in 1..=opened + 1 {
+        let json = serde_json::to_value(Metrics::of(&entries[..end], 0, 0)).unwrap();
+        let expected = (end > opened).then_some(9);
+        assert_eq!(json["rounds"][0].get("pull"), Some(&serde_json::json!(expected)));
+    }
+}
+
+#[test]
+fn an_old_ledger_loses_the_pull_request_named_by_the_verdict_or_invents_one() {
+    for tells in [false, true] {
+        let setup = Setup::new();
+        setup.world.state().tells = tells;
+        setup.drive();
+        let path = setup.dir.path().join("shipru.db");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "DROP TRIGGER entry_is_never_changed;
+             UPDATE entry SET event = json_remove(event, '$.pull') WHERE kind = 'settled';",
+        )
+        .unwrap();
+        drop(db);
+        assert_eq!(setup.item().stage, Stage::Landed);
+        let entries = Reader::open(&path).unwrap().entries().unwrap();
+        assert_eq!(Metrics::of(&entries, 0, 0).rounds[0].pull, tells.then_some(9));
+    }
+}
+
+#[test]
 fn a_crash_does_something_twice_or_never() {
     let all = ["push c1", "open pull", "verdict c1", "merge c1"];
     for before in [true, false] {
@@ -648,6 +686,13 @@ fn a_crash_does_something_twice_or_never() {
 
             assert_eq!(setup.item().stage, Stage::Landed, "crash at call {calls}");
             assert_eq!(setup.merged_by(), MergedBy::Shipru, "crash at call {calls}");
+            let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+            let metrics = Metrics::of(&reader.entries().unwrap(), 0, 0);
+            assert_eq!(
+                metrics.rounds[0].pull,
+                Some(9),
+                "crash at call {calls}, before it: {before}"
+            );
             let changes: Vec<_> = setup.changes().iter().map(|c| c.replace("c2", "c1")).collect();
             assert_eq!(changes, all, "crash at call {calls}, before it: {before}");
             if !crashed {
@@ -834,7 +879,7 @@ fn a_verdict_that_the_operators_program_never_gets_or_that_names_the_wrong_revie
     setup.world.state().verdicts.insert("c1".into(), String::new());
     setup.drive();
     assert_eq!(setup.changes(), ["push c1", "open pull", "merge c1"]);
-    let mut own = told(1, "c1", true, &["red"]);
+    let mut own = told(9, "c1", true, &["red"]);
     own.3 = "blue".into();
     assert_eq!(got(&setup), [own]);
 
@@ -847,7 +892,7 @@ fn a_verdict_that_the_operators_program_never_gets_or_that_names_the_wrong_revie
     setup.settings.land = vec!["acme/app".into()];
     setup.drive();
     let pulls: Vec<_> = setup.world.state().told.iter().map(|told| told.pull).collect();
-    assert_eq!(pulls, [1, 2]);
+    assert_eq!(pulls, [9, 2]);
 
     // GitHub was asked to merge before the operator had such a program.
     let setup = Setup::new();

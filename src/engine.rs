@@ -82,7 +82,6 @@ pub struct Issue {
     pub problem: Option<shipru_core::Issue>,
     /// It is a pull request that somebody else offers for review.
     pub offered: bool,
-    pub pull: Option<u64>,
     /// What people who may change the repository asked for on its pull request, oldest first.
     pub wishes: Vec<String>,
     /// What reviews found in an earlier version, which was given up.
@@ -178,7 +177,7 @@ pub trait Hub: Sync {
     fn push(&self, id: &ItemId, head: &str, workflows: bool) -> Result<bool, Trouble>;
 
     fn pull(&self, id: &ItemId) -> Result<Option<Pull>, Trouble>;
-    fn open_pull(&self, id: &ItemId, title: &str, text: &str, labels: &[String]) -> Result<(), Trouble>;
+    fn open_pull(&self, id: &ItemId, title: &str, text: &str, labels: &[String]) -> Result<u64, Trouble>;
 
     /// Whether the operator has a program that wants each verdict.
     fn tells(&self) -> bool;
@@ -838,7 +837,16 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         }
         let mut issue = self.hub.issue(id)?;
         let pull = self.hub.pull(id)?;
-        issue.pull = pull.as_ref().map(|pull| pull.number);
+        // Recover an opening before another action can clear its intent, even if it already merged.
+        let recovered;
+        let item = if item.pending == Some(Action::OpenPullRequest)
+            && let Some(found) = &pull
+        {
+            recovered = self.settle(id, Action::OpenPullRequest, true, Some(found.number))?;
+            &recovered
+        } else {
+            item
+        };
         let offered = pull.is_some();
         if let Some(Pull {
             head,
@@ -857,8 +865,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         let settled;
         let item = if item.pending == Some(Action::Merge) {
             let done = self.hub.merge_requested(id, item.head.as_deref().unwrap_or_default())?;
-            let action = Action::Merge;
-            settled = self.record(id, &Event::Settled { action, done })?;
+            settled = self.settle(id, Action::Merge, done, None)?;
             &settled
         } else {
             item
@@ -1363,18 +1370,11 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             || Ok(self.hub.pushed(id)?.as_deref() == Some(head)),
             || self.hub.push(id, head, workflows),
         )?;
-        if pushed {
-            self.once(
-                id,
-                Action::OpenPullRequest,
-                || Ok(self.hub.pull(id)?.is_some()),
-                || {
-                    let text = introduce(id);
-                    self.hub
-                        .open_pull(id, &issue.title, &text, &issue.labels)
-                        .map(|()| true)
-                },
-            )?;
+        if pushed && self.hub.pull(id)?.is_none() {
+            let action = Action::OpenPullRequest;
+            self.record(id, &Event::Intended { action })?;
+            let number = self.hub.open_pull(id, &issue.title, &introduce(id), &issue.labels)?;
+            self.settle(id, action, true, Some(number))?;
         }
         Ok(pushed)
     }
@@ -1383,11 +1383,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
     fn finish<T>(&self, id: &ItemId, agent: &str, session: Session<T>) -> Result<T, Interrupted> {
         let ran = session.work.is_some();
         if let Some(work) = session.work {
-            let failed = work.trace.as_ref().is_some_and(|trace| !trace.saved);
             self.record(id, &Event::Worked(work))?;
-            if failed {
-                self.alerts.trace_failed();
-            }
         }
         if session.result.is_ok() {
             let mut resting = lock(&self.resting);
@@ -1692,21 +1688,19 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
     ) -> Result<bool, Interrupted> {
         let already = done()?;
         if let Some(pending) = self.item(id)?.and_then(|item| item.pending) {
-            self.record(
-                id,
-                &Event::Settled {
-                    action: pending,
-                    done: pending == action && already,
-                },
-            )?;
+            self.settle(id, pending, pending == action && already, None)?;
         }
         if already {
             return Ok(true);
         }
         self.record(id, &Event::Intended { action })?;
         let done = act()?;
-        self.record(id, &Event::Settled { action, done })?;
+        self.settle(id, action, done, None)?;
         Ok(done)
+    }
+
+    fn settle(&self, id: &ItemId, action: Action, done: bool, pull: Option<u64>) -> Result<Item, ledger::Error> {
+        self.record(id, &Event::Settled { action, done, pull })
     }
 
     fn item(&self, id: &ItemId) -> Result<Option<Item>, ledger::Error> {
