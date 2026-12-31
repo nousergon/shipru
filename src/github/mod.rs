@@ -43,7 +43,7 @@ use self::{
     sign_in::Purpose,
 };
 use crate::{
-    engine::{Blocked, Delivery, Hub, Issue, Offer, Pull, PullState, Told, Trouble},
+    engine::{Blocked, Delivery, Hub, Issue, Offer, Pull, PullState, Told, Trouble, Visibility},
     git::{self, Remote, Repo},
     workshop::{Source, tail},
 };
@@ -613,6 +613,17 @@ impl Github {
     }
 }
 
+impl Visibility for &Github {
+    fn public(&self, repo: &str) -> Result<bool, Trouble> {
+        let (owner, name) = repo.split_once('/').unwrap_or_default();
+        let token = self.token(repo, Purpose::Read)?;
+        let answer = self
+            .http
+            .graphql(&token, VISIBLE, &json!({ "owner": owner, "name": name }))?;
+        Ok(answer["repository"]["visibility"] == "PUBLIC")
+    }
+}
+
 impl Hub for &Github {
     fn places(&self) -> Vec<String> {
         let elsewhere = self
@@ -1059,12 +1070,7 @@ impl Hub for &Github {
         if id.repo() == id.tracker() {
             return Ok(false);
         }
-        let (owner, name) = id.repo().split_once('/').unwrap_or_default();
-        let token = self.token(id.repo(), Purpose::Read)?;
-        let answer = self
-            .http
-            .graphql(&token, VISIBLE, &json!({ "owner": owner, "name": name }))?;
-        Ok(answer["repository"]["visibility"] != "PUBLIC")
+        Ok(!self.public(id.repo())?)
     }
 
     fn has_comment(&self, id: &ItemId, mark: &str) -> Result<bool, Trouble> {

@@ -151,9 +151,16 @@ pub enum Delivery {
     Refused(String),
 }
 
+/// Local files give no evidence that a repository is public.
+pub trait Visibility {
+    fn public(&self, _repo: &str) -> Result<bool, Trouble> {
+        Ok(false)
+    }
+}
+
 /// GitHub. Every change has a question that tells whether it was already made,
 /// so a crash in the middle never makes it twice.
-pub trait Hub: Sync {
+pub trait Hub: Sync + Visibility {
     /// Where issues and offers come from: each repository, and each team in Linear.
     fn places(&self) -> Vec<String>;
     /// Those of them that may have any now. Most have none, and GitHub answers only so many questions an hour.
@@ -261,11 +268,27 @@ pub trait Workshop: Sync {
 pub struct Agent {
     pub name: String,
     pub family: String,
+    pub public_only: bool,
     /// It stops once it says that it used this much in 24 hours: millionths of a dollar, and tokens.
     pub daily_cost: Option<u64>,
     pub daily_tokens: Option<u64>,
     /// Labels of issues that it may not write.
     pub not_for: Vec<String>,
+}
+
+impl Agent {
+    pub(crate) fn may_see(&self, id: &ItemId, origin: &impl Visibility) -> bool {
+        if !self.public_only {
+            return true;
+        }
+        let public = |repo| origin.public(repo).unwrap_or(false);
+        if !id.tracker().starts_with(LINEAR) && public(id.repo()) && (id.tracker() == id.repo() || public(id.tracker()))
+        {
+            return true;
+        }
+        info!(item = %id, agent = self.name, "skipped because the code and issue are not both known to be public");
+        false
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -428,6 +451,11 @@ struct Labels {
     complete: bool,
     /// Still open and labelled when asked about one by one since the last list.
     confirmed: HashMap<ItemId, Vec<String>>,
+}
+
+enum Skip {
+    Unavailable,
+    Visibility,
 }
 
 /// A session's part of what its agent may spend. No other session can have it until this one's cost is in the ledger.
@@ -1255,7 +1283,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         writers.sort_by_key(|writer| !wrote_in_it(writer));
         let allowed = writers
             .into_iter()
-            .find_map(|agent| Some((agent, self.allow(agent, id.repo())?)));
+            .find_map(|agent| Some((agent, self.allow(agent, id).ok()?)));
         let Some((writer, allowance)) = allowed else {
             return Ok(Next::Later);
         };
@@ -1345,6 +1373,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         let since = |at| now.saturating_sub(Duration::from_millis(at));
         let mut waiting = false;
         let mut ruled_out = false;
+        let mut needs_public = false;
         let mut left = self.reviewers(&families).filter(|agent| !judged(agent));
         let Some((reviewer, allowance)) = left.find_map(|agent| {
             let failure = item.no_verdict.get(&agent.name);
@@ -1356,10 +1385,17 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             if failure.is_some_and(|&(at, _)| since(at) < HOUR * 4) {
                 return None;
             }
-            Some((agent, self.allow(agent, id.repo())?))
+            match self.allow(agent, id) {
+                Ok(allowance) => Some((agent, allowance)),
+                Err(Skip::Visibility) => {
+                    needs_public = true;
+                    None
+                }
+                Err(Skip::Unavailable) => None,
+            }
         }) else {
             // Limits alone never stop a review. Once a reviewer is ruled out, give the others a day to begin.
-            if waiting && (!ruled_out || item.last_review.is_none_or(|at| since(at) < DAY)) {
+            if waiting && (needs_public || !ruled_out || item.last_review.is_none_or(|at| since(at) < DAY)) {
                 return Ok(Next::Later);
             }
             let why = if item.content_refused.is_some() {
@@ -1653,23 +1689,26 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
     }
 
     /// Gives an agent a part of what is left of its day, unless it rests or has used that.
-    fn allow<'a>(&'a self, agent: &'a Agent, repo: &str) -> Option<Allowance<'a>> {
+    fn allow<'a>(&'a self, agent: &'a Agent, id: &ItemId) -> Result<Allowance<'a>, Skip> {
         let now = Instant::now();
-        if [agent.name.clone(), only_for(repo, &agent.name)]
+        if [agent.name.clone(), only_for(id.repo(), &agent.name)]
             .iter()
             .any(|who| lock(&self.resting).has(who, now))
         {
-            return None;
+            return Err(Skip::Unavailable);
         }
         if !self.workshop.ready(&agent.name) {
-            return None;
+            return Err(Skip::Unavailable);
+        }
+        if !agent.may_see(id, &self.hub) {
+            return Err(Skip::Visibility);
         }
         // One session at a time asks, so no two get the same money.
         let mut held = lock(&self.held);
         // If the ledger can't say what was used, nothing more may be.
-        let used = self.ledger().used(&agent.name, DAY).ok()?;
+        let used = self.ledger().used(&agent.name, DAY).map_err(|_| Skip::Unavailable)?;
         if agent.daily_tokens.is_some_and(|limit| used.tokens >= limit) {
-            return None;
+            return Err(Skip::Unavailable);
         }
         let budget = match agent.daily_cost {
             None => None,
@@ -1678,7 +1717,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 let left = limit.saturating_sub(used.cost).saturating_sub(*sum);
                 // With less than its dearest session cost, the next one would likely be ended halfway.
                 if left == 0 || left < used.dearest {
-                    return None;
+                    return Err(Skip::Unavailable);
                 }
                 let others = self.settings.parallel.saturating_sub(*sessions).max(1);
                 let budget = (left / others as u64).max(used.dearest).max(1);
@@ -1687,7 +1726,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 Some(budget)
             }
         };
-        Some(Allowance {
+        Ok(Allowance {
             held: &self.held,
             agent: &agent.name,
             budget,
