@@ -423,6 +423,57 @@ impl Repo {
         Ok(same.is_none())
     }
 
+    /// The patch against the merge base, using the default branch fetched for the workflow check.
+    pub fn patch_id(&self, head: &str) -> Result<Option<String>, Trouble> {
+        let failed = || Trouble {
+            what: Ours::Git,
+            detail: "Could not identify the patch in Repo::patch_id".into(),
+        };
+        let mut diff = self
+            .command([
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--binary",
+                "--merge-base",
+                "refs/shipru/default",
+                head,
+                "--",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|_| failed())?;
+        let input = diff.stdout.take().ok_or_else(failed)?;
+        let patch = self
+            .command(["patch-id", "--stable"])
+            .stdin(input)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        let done = diff.wait_with_output();
+        let result = patch.and_then(|child| child.wait_with_output()).map_err(|_| failed())?;
+        let done = done.map_err(|_| failed())?;
+        if !done.status.success() || !done.stderr.is_empty() || !result.status.success() || !result.stderr.is_empty() {
+            return Err(failed());
+        }
+        if result.stdout.is_empty() {
+            return Ok(None);
+        }
+        let text = std::str::from_utf8(&result.stdout).map_err(|_| failed())?;
+        let Some((patch, commit)) = text.trim_end().split_once(' ') else {
+            return Err(failed());
+        };
+        if !matches!(patch.len(), 40 | 64)
+            || !patch.bytes().all(|b| b.is_ascii_hexdigit())
+            || commit != "0".repeat(patch.len())
+        {
+            return Err(failed());
+        }
+        Ok(Some(patch.to_owned()))
+    }
+
     /// All that the issue's branch changes, seen from where it left the default branch.
     pub fn diff(&self, default: &str, head: &str) -> Result<String, Trouble> {
         self.shown(&format!("{default}...{head}"))
