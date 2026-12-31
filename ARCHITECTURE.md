@@ -16,7 +16,6 @@ One row per module. A new module adds its row.
 | `src/compare.rs` | Which model is best at a project's code: solved issues, given to each model again and graded by the project's own tests |
 | `src/engine.rs`                   | The loop: which step comes next, who does it, and doing it once even after a crash |
 | `src/workshop.rs`                 | Where a step happens: a fresh folder, a sandbox around it, an agent or the check in it |
-| `src/trace.rs`                   | One agent run as redacted OpenTelemetry GenAI OTLP JSON Lines, and where to save them |
 | `src/agent.rs`                    | One session with any agent, over the Agent Client Protocol |
 | `src/pi.rs` | What only Pi needs: its settings files and its token count |
 | `src/config.rs` | The settings file, and what each known agent needs |
@@ -38,7 +37,7 @@ One row per module. A new module adds its row.
 
 ## How an item moves
 
-`ready` → `drafting` → `checking` → `reviewing` → `landing` → `landed`. A failed draft goes back to `ready`. A refused draft stops the item with `content_refused` if it is the second refusal or the final allowed draft. So does a refused review when no reviewer remains for that version. If the code already does what the issue asks and a reviewer agrees, it is `already_done`, and nothing is merged. An item that needs a person is `stopped`, and one whose issue was closed or unlabelled is `withdrawn`. Labelling it again always makes it `ready`, and so does opening a closed one again. Somebody else's pull request with the review label starts at `reviewing`, gets its answer as a comment or through `verdict_command`, and ends as `reviewed`. Two weeks after a change landed, Shipru counts how many of its lines are still there.
+`ready` → `drafting` → `checking` → `reviewing` → `landing` → `landed`. A failed draft goes back to `ready`. A refused draft stops the item with `content_refused` if it is the second refusal or the final allowed draft. So does a refused review when no reviewer remains for that version. If the code already does what the issue asks and a reviewer agrees, it is `already_done`, and nothing is merged. An item that needs a person is `stopped`, and one whose issue was closed or unlabelled is `withdrawn`. Labelling it again or reopening it can make it `ready`. After the review limit it needs a changed title or body. At either lifetime limit it stays stopped. Somebody else's pull request with the review label starts at `reviewing`, gets its answer as a comment or through `verdict_command`, and ends as `reviewed`. Two weeks after a change landed, Shipru counts how many of its lines are still there.
 
 Five rules hold in every version:
 

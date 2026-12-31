@@ -43,7 +43,6 @@ pub type Further<'a> = dyn Fn(&str, &[String]) -> Option<String> + 'a;
 
 /// How to start an agent and what to ask of it.
 pub struct Ask<'a> {
-    pub record: bool,
     pub command: &'a [String],
     /// The agent's own name for how freely it may act, if it has one.
     pub mode: Option<&'a str>,
@@ -66,7 +65,8 @@ pub struct Heard {
     pub(crate) started: bool,
     /// A stop can cut off a further question after the work is done.
     pub(crate) interrupted: bool,
-    pub(crate) recording: Option<crate::trace::Recording>,
+    /// Whether the session ended by itself, even if an earlier answer is usable.
+    pub(crate) ended: bool,
     /// The agent's own name and version.
     pub program: Option<String>,
     /// The last message of its work.
@@ -82,10 +82,7 @@ pub struct Heard {
 
 /// Runs one session to its end.
 pub fn ask(sandbox: &Sandbox<'_>, ask: &Ask<'_>) -> (Heard, Result<(), Failure>) {
-    let heard = Arc::new(Mutex::new(Heard {
-        recording: ask.record.then(Default::default),
-        ..Heard::default()
-    }));
+    let heard = Arc::new(Mutex::new(Heard::default()));
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
     let result = runtime
         .map_err(|error| stopped(format!("no runtime: {error}")))
@@ -216,9 +213,6 @@ async fn talk(sandbox: &Sandbox<'_>, ask: &Ask<'_>, heard: &Arc<Mutex<Heard>>) -
                 }
                 // Agents report tokens in a field the protocol has not settled yet, so this one is read as plain JSON.
                 let turn = async |prompt: String| {
-                    if let Some(recording) = &mut lock(heard).recording {
-                        recording.prompt(&prompt);
-                    }
                     let prompt = PromptRequest::new(session.clone(), vec![ContentBlock::from(prompt)]);
                     let sent = agent.send_request(UntypedMessage::new("session/prompt", prompt)?);
                     let turn = serde_json::from_value::<Turn>(sent.block_task().await?);
@@ -342,6 +336,7 @@ impl Heard {
         self.interrupted = result
             .as_ref()
             .is_err_and(|failure| failure.fault == Fault::Ours(Ours::Interrupted));
+        self.ended = self.started && !result.as_ref().is_err_and(|failure| failure.fault.cut_short());
         let result = if self.done { Ok(()) } else { result };
         (self, result)
     }
@@ -352,9 +347,6 @@ impl Heard {
     }
 
     fn note(&mut self, update: SessionUpdate) {
-        if let Some(recording) = &mut self.recording {
-            recording.note(&update);
-        }
         match update {
             SessionUpdate::AgentMessageChunk(chunk) => {
                 if let ContentBlock::Text(text) = chunk.content {
@@ -474,6 +466,21 @@ mod tests {
         let (heard, result) = heard.finish(Err(interrupted()));
         assert!(result.is_ok());
         assert!(heard.interrupted);
+    }
+
+    #[test]
+    fn a_timeout_during_a_further_question_counts_as_a_finished_session() {
+        let heard = Heard {
+            started: true,
+            done: true,
+            ..Heard::default()
+        };
+        let (heard, result) = heard.finish(Err(super::Failure {
+            fault: super::Fault::Ours(super::Ours::OutOfTime),
+            detail: String::new(),
+        }));
+        assert!(result.is_ok());
+        assert!(!heard.ended);
     }
 
     #[test]

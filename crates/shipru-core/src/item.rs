@@ -162,6 +162,12 @@ pub struct Item {
     pub base: Option<String>,
     pub base_change: Option<String>,
     pub off_default: bool,
+    pub refusals_ever: u32,
+    pub sessions_ever: u32,
+    pub used_up: bool,
+    pub rejected_words: Option<[u8; 32]>,
+    /// A failure immediately after Worked tells us whether that session was cut short.
+    old_work: bool,
     /// Drafts of this version that failed since the issue was last labelled.
     pub failed_drafts: u32,
     /// Drafts in a row that changed nothing without claiming the work was done.
@@ -255,6 +261,28 @@ impl Item {
 
     /// What an item becomes. `None` is an issue the ledger has never seen.
     pub fn after(before: Option<&Self>, event: &Event, at: u64) -> Result<Self, Illegal> {
+        let mut item = Self::advance(before, event, at)?;
+        item.old_work = matches!(event, Event::Worked(work) if work.ended.is_none());
+        match event {
+            Event::Worked(work) if work.ended != Some(false) => item.sessions_ever += 1,
+            Event::Failed {
+                fault: Fault::Draft(Draft::ReviewFindings),
+                ..
+            } => item.refusals_ever += 1,
+            Event::Failed { fault, detail, .. }
+                if before.is_some_and(|item| item.old_work)
+                    && (fault.cut_short()
+                        || (*fault == Fault::Draft(Draft::CheckFailed)
+                            && detail.starts_with(Fault::DISK_INTERRUPTION))) =>
+            {
+                item.sessions_ever -= 1;
+            }
+            _ => {}
+        }
+        Ok(item)
+    }
+
+    fn advance(before: Option<&Self>, event: &Event, at: u64) -> Result<Self, Illegal> {
         let illegal = || Illegal {
             stage: before.map(|item| item.stage),
             event: match event {
@@ -269,6 +297,11 @@ impl Item {
             base: None,
             base_change: None,
             off_default: false,
+            refusals_ever: before.map_or(0, |item| item.refusals_ever),
+            sessions_ever: before.map_or(0, |item| item.sessions_ever),
+            used_up: before.is_some_and(|item| item.used_up),
+            rejected_words: None,
+            old_work: false,
             failed_drafts: 0,
             empty_drafts: 0,
             refused_drafts: 0,
@@ -310,10 +343,7 @@ impl Item {
                     off_default: *off_default,
                     head: Some(head.clone()),
                     pending: before.and_then(|item| item.pending),
-                    turned_down: before
-                        .filter(|item| !item.base_changed(base.as_deref(), base_change.as_deref(), *off_default))
-                        .map(Self::heard)
-                        .unwrap_or_default(),
+                    turned_down: before.map(Self::heard).unwrap_or_default(),
                     ..new(Stage::Reviewing, label)
                 }),
             };
@@ -514,7 +544,23 @@ impl Item {
                 (_, Fault::Ours(_)) => item.clone(),
                 (_, Fault::Issue(_)) => to(Stage::Stopped),
             }),
-            (stage, Event::Stopped { .. }) if stage.unfinished() => Ok(to(Stage::Stopped)),
+            (stage, Event::Stopped { why }) if stage.unfinished() => Ok(Self {
+                used_up: *why == crate::StopReason::UsedUp || item.used_up,
+                ..to(Stage::Stopped)
+            }),
+            (stage, Event::RejectedWords { digest, label })
+                if item.offered.is_none() && !item.turned_down.is_empty() =>
+            {
+                Ok(Self {
+                    rejected_words: Some(*digest),
+                    label: label.clone(),
+                    ..to(if stage == Stage::Withdrawn {
+                        Stage::Stopped
+                    } else {
+                        stage
+                    })
+                })
+            }
             (stage, Event::Withdrawn { .. }) if stage.unfinished() || stage == Stage::Stopped => {
                 Ok(to(Stage::Withdrawn))
             }

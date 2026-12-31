@@ -7,7 +7,6 @@ use serde::Deserialize;
 use serde_json::json;
 use shipru_core::Tokens;
 
-use crate::trace::{TRACEPARENT, TRACEPARENT_ENV};
 use crate::workshop::FORGET;
 
 const LOGS: &str = ".pi/agent/sessions";
@@ -44,10 +43,9 @@ pub fn files(
         "openai-completions"
     };
     let mut provider = json!({ "baseUrl": url, "api": api, "apiKey": key, "models": [entry] });
-    let mut headers = headers.cloned().unwrap_or_default();
-    headers.retain(|name, _| !name.eq_ignore_ascii_case(TRACEPARENT));
-    headers.insert(TRACEPARENT.into(), format!("${}", TRACEPARENT_ENV));
-    provider["headers"] = json!(headers);
+    if let Some(headers) = headers {
+        provider["headers"] = json!(headers);
+    }
     // Six retries take two minutes, so a session outlives a restart of the router.
     let settings = json!({
         "defaultProvider": "router",
@@ -117,7 +115,7 @@ mod tests {
         for (family, api) in [("openai", "openai-responses"), ("deepseek", "openai-completions")] {
             let [(_, models), _] = files("http://router/v1", None, None, family, "m", None);
             assert!(models.contains(&format!("\"api\":\"{api}\"")), "{models}");
-            assert!(models.contains("$TRACEPARENT"));
+            assert!(!models.contains("\"headers\""));
         }
     }
 
@@ -129,10 +127,9 @@ mod tests {
 
     #[test]
     fn the_router_cannot_tell_which_job_called_the_model() {
-        let mut headers = BTreeMap::from([("x-job".into(), "$SHIPRU_JOB".into()), ("x-source".into(), "pi".into())]);
+        let headers = BTreeMap::from([("x-job".into(), "$SHIPRU_JOB".into()), ("x-source".into(), "pi".into())]);
         let [(_, models), _] = files("http://router/v1", None, Some(&headers), "openai", "m", None);
         let models: serde_json::Value = serde_json::from_str(&models).unwrap();
-        headers.insert("traceparent".into(), "$TRACEPARENT".into());
         assert_eq!(models["providers"]["router"]["headers"], json!(headers));
     }
 

@@ -29,8 +29,6 @@ use crate::{
     workshop::{Install, Limits, Program, Project, Shop, SignInFile},
 };
 
-pub(crate) const CUSTOM_HEADERS: &str = "ANTHROPIC_CUSTOM_HEADERS";
-
 /// Files that decide what may merge, so no agent's change to them merges by itself. The same goes for `.github`.
 const ALWAYS_HELD: [&str; 4] = ["CODEOWNERS", "docs/CODEOWNERS", "shipru.toml", "**/shipru.toml"];
 
@@ -56,7 +54,6 @@ pub enum Level {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    trace_store: Option<crate::trace::Store>,
     /// For every repository that doesn't set its own.
     #[serde(default = "observe")]
     level: Level,
@@ -258,6 +255,8 @@ struct LimitSettings {
     attempts: u32,
     /// This many reviews in a row may turn one version of a change down. Then its author thinks it through first.
     review_rounds: u32,
+    life_refusals: u32,
+    life_sessions: u32,
     /// A change that adds more lines gets no review, unless its issue or pull request says why it has to.
     review_lines: Option<u32>,
     /// Files that don't count there, because nobody writes them by hand.
@@ -279,6 +278,8 @@ impl Default for LimitSettings {
             one_check: false,
             attempts: 3,
             review_rounds: 2,
+            life_refusals: 4,
+            life_sessions: 40,
             review_lines: None,
             uncounted: ["*.lock", "*package-lock.json", "*pnpm-lock.yaml", "*go.sum"]
                 .map(String::from)
@@ -403,9 +404,6 @@ impl Config {
     }
 
     fn checked(self) -> Result<Self, Error> {
-        if self.trace_store.as_ref().is_some_and(|store| !store.valid()) {
-            return Err(wrong("trace_store needs a command and its arguments or an S3 prefix"));
-        }
         let config = self;
         for name in config.roles.write.iter().chain(&config.roles.review) {
             config.agent(name)?;
@@ -611,6 +609,8 @@ impl Config {
             unreviewed_labels: self.roles.unreviewed_labels.clone(),
             attempts: self.limits.attempts,
             review_rounds: self.limits.review_rounds.max(1) as usize,
+            life_refusals: self.limits.life_refusals,
+            life_sessions: self.limits.life_sessions,
             finished_a_day: self.finished_a_day,
             pause_file: self.pause_file(),
             land: self.lands().map(str::to_lowercase).collect(),
@@ -699,7 +699,6 @@ impl Config {
         };
         let minutes = |minutes: u64| Duration::from_secs(minutes * 60);
         Ok(Shop {
-            trace_store: self.trace_store.clone(),
             rules,
             dir: self.folder.clone(),
             installed: self.folder.join("installed"),
@@ -766,9 +765,6 @@ impl Config {
         match runs {
             "claude" => {
                 program.command = vec!["claude-agent-acp".into()];
-                if !variables.iter().any(|name| name == CUSTOM_HEADERS) {
-                    program.env.push((CUSTOM_HEADERS.into(), String::new()));
-                }
                 from = Some("@agentclientprotocol/claude-agent-acp");
                 program.write_mode = Some("auto".into());
                 program.review_mode = Some("plan".into());
@@ -857,34 +853,11 @@ impl Config {
             });
         }
         for wanted in variables {
-            let mut value = variable(&wanted).ok_or_else(|| wrong(format!("{name} needs the variable {wanted}")))?;
-            if runs == "codex" && wanted == "CODEX_CONFIG" {
-                value = codex_headers(&value)?;
-            }
+            let value = variable(&wanted).ok_or_else(|| wrong(format!("{name} needs the variable {wanted}")))?;
             program.env.push((wanted, value));
         }
         Ok(program)
     }
-}
-
-fn codex_headers(value: &str) -> Result<String, Error> {
-    let invalid = || wrong("invalid provider headers in CODEX_CONFIG");
-    let mut config: serde_json::Value = serde_json::from_str(value).map_err(|_| invalid())?;
-    let Some(providers) = config.get_mut("model_providers") else {
-        return Ok(value.into());
-    };
-    for provider in providers.as_object_mut().ok_or_else(invalid)?.values_mut() {
-        let fields = provider.as_object_mut().ok_or_else(invalid)?;
-        fields.entry("env_http_headers").or_insert(serde_json::json!({}));
-        for field in ["http_headers", "env_http_headers"] {
-            if let Some(headers) = fields.get_mut(field) {
-                let headers = headers.as_object_mut().ok_or_else(invalid)?;
-                headers.retain(|name, _| !name.eq_ignore_ascii_case(crate::trace::TRACEPARENT));
-            }
-        }
-        provider["env_http_headers"][crate::trace::TRACEPARENT] = crate::trace::TRACEPARENT_ENV.into();
-    }
-    Ok(config.to_string())
 }
 
 fn hosts(names: &[&str]) -> Result<Vec<Host>, Error> {

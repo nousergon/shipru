@@ -76,10 +76,7 @@ impl Router {
             .timeout_global(Some(Duration::from_secs(30)))
             .build()
             .new_agent();
-        let list = agent
-            .get(format!("{}/models", self.url))
-            .header(crate::trace::TRACEPARENT, crate::trace::Context::new().parent())
-            .call();
+        let list = agent.get(format!("{}/models", self.url)).call();
         let list = list.and_then(|mut answer| answer.body_mut().read_json());
         Ok(self.read(&list.map_err(wrong)?))
     }

@@ -17,17 +17,10 @@ const FORMAT: u32 = 2;
 #[derive(Debug, Serialize)]
 pub struct Metrics {
     pub format: u32,
-    pub traces: BTreeMap<String, Traces>,
     pub total: Total,
     /// What each model did, as a writer and as a reviewer.
     pub models: Vec<Model>,
     pub rounds: Vec<Round>,
-}
-
-#[derive(Debug, Default, Serialize)]
-pub struct Traces {
-    pub saved: u64,
-    pub failed: u64,
 }
 
 /// An issue from being labelled to its end. Labelling it again starts another round.
@@ -46,6 +39,9 @@ pub struct Round {
     pub stage: Stage,
     pub waits_for_person: bool,
     pub why: Option<StopReason>,
+    pub refusals_ever: u32,
+    pub sessions_ever: u32,
+    pub used_up: bool,
     /// What keeps it from going on, and how often in a row it did. It is our fault, not the item's.
     pub trouble: Option<Ours>,
     pub tries: u32,
@@ -240,17 +236,8 @@ impl Faults {
 impl Metrics {
     /// `entries` are in order within each item. Only rounds taken at `since` or later count.
     pub fn of(entries: &[Entry], since: u64, now: u64) -> Self {
-        let mut traces = BTreeMap::<String, Traces>::new();
         let mut rounds: Vec<Round> = vec![];
         for (n, entry) in entries.iter().enumerate() {
-            if entry.at >= since
-                && let Event::Worked(work) = &entry.event
-                && let Some(trace) = &work.trace
-            {
-                let day = traces.entry(trace.date.clone()).or_default();
-                day.saved += u64::from(trace.saved);
-                day.failed += u64::from(!trace.saved);
-            }
             if let Event::Admitted { labels, .. } | Event::Relabelled { labels, .. } = &entry.event {
                 let mut round = Round::new(entry, labels);
                 round.again = rounds.last().is_some_and(|last| {
@@ -282,7 +269,6 @@ impl Metrics {
         rounds.retain(|round| round.taken >= since);
         Self {
             format: FORMAT,
-            traces,
             total: total(&rounds, now),
             models: models(&rounds),
             rounds,
@@ -335,6 +321,9 @@ impl Round {
             pull: entry.after.offered.as_ref().map(|_| entry.id.number()),
             stage: entry.after.stage,
             why: None,
+            refusals_ever: 0,
+            sessions_ever: 0,
+            used_up: false,
             trouble: None,
             tries: 0,
             unaided: false,
@@ -387,6 +376,9 @@ impl Round {
 
     fn note(&mut self, entry: &Entry, until: u64) {
         self.waits_for_person = entry.after.waits_for_person;
+        self.refusals_ever = entry.after.refusals_ever;
+        self.sessions_ever = entry.after.sessions_ever;
+        self.used_up = entry.after.used_up;
         let stage = entry.after.stage;
         let before = std::mem::replace(&mut self.stage, stage);
         if stage == Stage::Reviewing {
@@ -777,7 +769,7 @@ mod tests {
 
     fn work(role: Role, model: &str, cost: Option<u64>) -> Event {
         Event::Worked(Work {
-            trace: None,
+            ended: None,
             role,
             agent: Agent {
                 name: "a".into(),

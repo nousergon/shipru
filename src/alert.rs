@@ -44,6 +44,7 @@ impl Alerts {
         let kind = match why {
             StopReason::OutOfAttempts => "stopped_out_of_attempts",
             StopReason::Unwritable => "stopped_unwritable",
+            StopReason::UsedUp => "stopped_used_up",
             StopReason::TurnedDown => "stopped_turned_down",
             StopReason::NoAgent => "stopped_no_agent",
             StopReason::NoVerdict => "stopped_no_verdict",
@@ -152,14 +153,6 @@ impl Alerts {
                 items.len()
             ),
         );
-    }
-
-    pub fn trace_failed(&self) {
-        let kind = "trace_failed";
-        if !self.told(kind, QUIET) {
-            let text = "Shipru could not save an agent trace. Check trace_store and the daily counts.";
-            self.send(kind, kind, "traces", text);
-        }
     }
 
     /// Whether this was told within `quiet`. If not, it is now.

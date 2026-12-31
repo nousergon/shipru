@@ -10,6 +10,8 @@ pub enum Event {
     Admitted { label: String, labels: Vec<String> },
     /// The label was put on again, whatever happened before.
     Relabelled { label: String, labels: Vec<String> },
+    /// The title and body turned down by reviews, or a new label asking for the same work.
+    RejectedWords { digest: [u8; 32], label: String },
     /// Somebody asks for a review of a pull request that Shipru didn't open. It comes again if its commit changes first.
     Offered {
         label: String,
@@ -143,6 +145,8 @@ pub enum StopReason {
     Unwritable,
     /// Too many reviews in a row turned it down, and for Shipru's own work also the version that replaced it.
     TurnedDown,
+    /// A lifetime limit on refusals or sessions was reached.
+    UsedUp,
     /// No configured agent may take it.
     NoAgent,
     /// Every reviewer was asked and none gave a verdict.
@@ -187,18 +191,12 @@ pub struct Agent {
     pub family: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Trace {
-    pub id: String,
-    pub date: String,
-    pub saved: bool,
-}
-
 /// One agent session. `None` means the agent did not say, which is never zero.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Work {
+    /// Whether the session ended by itself. Older ledgers only have the following failure to tell us.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trace: Option<Trace>,
+    pub ended: Option<bool>,
     pub role: Role,
     pub agent: Agent,
     /// A hash of the instructions it was given.

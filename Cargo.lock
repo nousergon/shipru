@@ -1870,9 +1870,7 @@ name = "shipru"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
- "chrono",
  "clap",
- "flate2",
  "jsonwebtoken",
  "procage",
  "proptest",
