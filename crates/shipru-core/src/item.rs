@@ -194,6 +194,8 @@ pub struct Item {
     pub content_refused: Option<String>,
     /// Who reviewed `head`, or why nobody did. It passed, unless an offered one has `findings`.
     pub review: Option<Review>,
+    /// The current landing commit needs a person to merge it.
+    pub waits_for_person: bool,
     /// Shipru asked GitHub to merge `head`.
     pub asked: bool,
     /// The pull request for which the operator's own program has the verdict on `head`.
@@ -282,6 +284,7 @@ impl Item {
             last_review: None,
             content_refused: None,
             review: None,
+            waits_for_person: false,
             asked: false,
             told: None,
             refusals: before.map_or_else(Vec::new, |item| item.refusals.clone()),
@@ -321,7 +324,11 @@ impl Item {
                 _ => Err(illegal()),
             };
         };
-        let to = |stage| Self { stage, ..item.clone() };
+        let to = |stage| Self {
+            stage,
+            waits_for_person: false,
+            ..item.clone()
+        };
         let same_head = |head: &String| item.head.as_ref() == Some(head);
         let turned_down = |findings: &String, by: &Option<String>| {
             let last = TurnedDown {
@@ -441,6 +448,10 @@ impl Item {
                     ..item.clone()
                 })
             }
+            (Stage::Landing, Event::MergeWait { head, waits_for_person }) if same_head(head) => Ok(Self {
+                waits_for_person: *waits_for_person,
+                ..item.clone()
+            }),
             (Stage::Landing, Event::Told { head, pull }) if same_head(head) => Ok(Self {
                 told: Some(*pull),
                 ..item.clone()

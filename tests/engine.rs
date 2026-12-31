@@ -54,6 +54,7 @@ struct State {
     /// The writer says that there is nothing to change.
     already_done: bool,
     held: Vec<String>,
+    hold_failed: bool,
     unready: Option<String>,
     /// Whose lines are in the branch.
     wrote: Vec<String>,
@@ -341,7 +342,12 @@ impl Workshop for &World {
         Ok(self.call(|_| (3, 10)))
     }
     fn held(&self, _: &ItemId, _: &Issue, _: &str) -> Result<Vec<String>, Failure> {
-        Ok(self.call(|s| s.held.clone()))
+        self.call(|s| {
+            if s.hold_failed {
+                return Err(REFUSED.into());
+            }
+            Ok(s.held.clone())
+        })
     }
     fn unready(&self, _: &ItemId, _: &Issue, _: &str) -> Result<Option<String>, Failure> {
         Ok(self.call(|s| s.unready.clone()))
@@ -2153,6 +2159,52 @@ fn shipru_merges_when_a_person_should() {
     setup.drive();
     assert_eq!(setup.changes(), ["push c1", "open pull", "verdict c1"]);
     assert_eq!(setup.item().stage, Stage::Landing);
+    assert!(setup.item().waits_for_person);
+}
+
+#[test]
+fn a_failed_lookup_clears_a_hold_or_each_poll_records_it_again() {
+    let setup = Setup::new();
+    setup.until_reviewed();
+    let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+    let waits = || {
+        let entries = reader.entries().unwrap();
+        let json = serde_json::to_value(shipru::metrics::Metrics::of(&entries, 0, 0)).unwrap();
+        json["rounds"][0]["waits_for_person"].as_bool().unwrap()
+    };
+    assert!(!waits());
+    setup.world.state().held = vec!["So a person merges it.".into()];
+    setup.drive();
+    setup.drive();
+    assert!(waits());
+    // A second poll that read the old state tries to append the same transition.
+    let entries = reader.entries().unwrap();
+    let transition = entries
+        .iter()
+        .find(|e| matches!(e.event, Event::MergeWait { .. }))
+        .unwrap();
+    Ledger::open(&setup.dir.path().join("shipru.db"))
+        .unwrap()
+        .record(&id(), &transition.event)
+        .unwrap();
+    setup.world.state().held.clear();
+    setup.world.state().hold_failed = true;
+    setup.drive();
+    assert!(waits());
+    setup.world.state().hold_failed = false;
+    setup.world.state().blocked.push(Blocked::Pending);
+    assert_eq!(setup.engine().step(&id()).unwrap(), Next::Later);
+    assert!(!waits());
+    let transitions: Vec<_> = reader
+        .entries()
+        .unwrap()
+        .into_iter()
+        .filter_map(|entry| match entry.event {
+            Event::MergeWait { head, waits_for_person } => Some((head, waits_for_person)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(transitions, [("c1".into(), true), ("c1".into(), false)]);
 }
 
 #[test]
@@ -2590,6 +2642,7 @@ fn a_change_that_never_catches_up_is_reviewed_for_ever() {
 fn a_merge_by_a_person_counts_as_unaided() {
     let by = |setup: Setup| {
         setup.drive();
+        assert!(!setup.item().waits_for_person);
         setup.merged_by()
     };
     assert_eq!(by(Setup::new()), MergedBy::Shipru);

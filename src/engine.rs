@@ -917,8 +917,25 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 });
                 // The settings may have changed since we asked. What may merge without a person is decided every time,
                 // before anything else that can fail.
-                if (!land || !held.as_ref().is_ok_and(Vec::is_empty)) && !self.let_go(id, item)? {
+                let wait = if land {
+                    held.as_ref().ok().map(|reasons| !reasons.is_empty())
+                } else {
+                    Some(true)
+                };
+                // A failed lookup calls off a merge but tells us nothing new about a hold.
+                if wait != Some(false) && !self.let_go(id, item)? {
                     return Ok(Next::Again);
+                }
+                if let Some(waits_for_person) = wait
+                    && waits_for_person != item.waits_for_person
+                {
+                    self.record(
+                        id,
+                        &Event::MergeWait {
+                            head: head.to_owned(),
+                            waits_for_person,
+                        },
+                    )?;
                 }
                 let reviewed = matches!(item.review, Some(Review::By(_)));
                 if let Some(reason) = item.refusal(head, pull.number) {
