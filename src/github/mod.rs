@@ -488,6 +488,7 @@ impl Github {
             pull: None,
             wishes: vec![],
             given_up: vec![],
+            issue_changed: false,
             answers: String::new(),
             heard: vec![],
         }
@@ -601,6 +602,7 @@ impl Github {
                 pull: Some(id.number()),
                 wishes: vec![],
                 given_up: vec![],
+                issue_changed: false,
                 answers: String::new(),
                 heard: vec![],
             };

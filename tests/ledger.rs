@@ -30,6 +30,7 @@ fn started() -> Event {
     Event::Started {
         writer: "one".into(),
         wishes: 0,
+        digest: None,
         anew: false,
     }
 }

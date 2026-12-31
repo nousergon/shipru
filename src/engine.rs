@@ -90,6 +90,8 @@ pub struct Issue {
     pub wishes: Vec<String>,
     /// What reviews found in an earlier version, which was given up.
     pub given_up: Vec<String>,
+    /// The writer is reconsidering a draft after an edit to the issue.
+    pub issue_changed: bool,
     /// What the writer of the change says about it.
     pub answers: String,
     /// The reviews that turned this version down before, oldest first.
@@ -1156,6 +1158,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         }
 
         issue.given_up.clone_from(&item.given_up);
+        issue.issue_changed = item.issue_changed;
         issue.answers.clone_from(&item.answers);
         let head = item.head.as_deref().unwrap_or_default();
         match item.stage {
@@ -1443,6 +1446,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             &Event::Started {
                 writer: writer.name.clone(),
                 wishes: issue.wishes.len(),
+                digest: Some(digest(&issue.title, &issue.body)),
                 anew: false,
             },
         )?;
@@ -1487,6 +1491,14 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         head: &str,
         before: Option<BeforePush>,
     ) -> Result<Next, Interrupted> {
+        if item.offered.is_none()
+            && item
+                .drafted_words
+                .is_some_and(|known| known != digest(&issue.title, &issue.body))
+        {
+            self.record(id, &Event::IssueChanged)?;
+            return Ok(Next::Again);
+        }
         let skips = self.skips_review(issue).filter(|_| before.is_none());
         let unready = match skips {
             Some(Unreviewed::Label) if issue.offered => {

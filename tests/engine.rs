@@ -52,6 +52,7 @@ struct State {
     /// Every change made on GitHub, in order.
     changes: Vec<String>,
     drafts: u32,
+    drafts_of: Vec<(String, bool)>,
     asked: Vec<String>,
     /// Answers for the next checks and reviews. Empty means they pass.
     checks: Vec<Result<(), Failure>>,
@@ -437,6 +438,7 @@ impl Workshop for &World {
                     result: Err(failure),
                 };
             }
+            s.drafts_of.push((issue.body.clone(), issue.issue_changed));
             s.heard.push(issue.wishes.len());
             let anew = issue.given_up.iter().map(|text| format!(" and {text}"));
             let anew: String = anew.collect();
@@ -592,6 +594,7 @@ impl Setup {
             pull: None,
             wishes: vec![],
             given_up: vec![],
+            issue_changed: false,
             answers: String::new(),
             heard: vec![],
         };
@@ -1192,6 +1195,87 @@ fn a_writer_that_says_there_is_nothing_to_do_is_believed() {
         setup.world.state().asked[1..3],
         ["two reviews c1", r#"two writes, told Some("a.rs:3: nothing retries")"#]
     );
+}
+
+#[test]
+fn a_reviewer_judges_a_draft_by_words_its_writer_never_saw() {
+    let setup = Setup::new();
+    let point = "Keep the old files too.";
+    for edit in 0..2 {
+        let engine = setup.engine();
+        engine.admit().unwrap();
+        assert_eq!(engine.step(&id()).unwrap(), Next::Again);
+        {
+            let mut state = setup.world.state();
+            let issue = state.issues.get_mut(&id()).unwrap();
+            if edit == 0 {
+                issue.body = point.into();
+            } else {
+                issue.title.push(' ');
+            }
+        }
+        assert_eq!(engine.step(&id()).unwrap(), Next::Again);
+        assert_eq!(engine.step(&id()).unwrap(), Next::Again);
+        drop(engine);
+        let item = setup.item();
+        assert_eq!(item.stage, Stage::Ready);
+        assert_eq!(
+            (item.refusals_ever, item.turned_down.len(), item.failed_drafts),
+            (0, 0, 0)
+        );
+    }
+    setup.drive();
+    let item = setup.item();
+    assert_eq!((item.stage, item.sessions_ever), (Stage::Landed, 4));
+    let state = setup.world.state();
+    let again = "one writes, told Some(\"The issue's text changed while this was written. Go through all of it again \
+                 and change what the draft still lacks.\")";
+    assert_eq!(
+        state.drafts_of,
+        [(String::new(), false), (point.into(), true), (point.into(), true)]
+    );
+    assert_eq!(state.asked, ["one writes, told None", again, again, "two reviews c3"]);
+}
+
+#[test]
+fn a_missed_attempt_forgets_that_the_issue_changed() {
+    let setup = Setup::new();
+    {
+        let engine = setup.engine();
+        engine.admit().unwrap();
+        assert_eq!(engine.step(&id()).unwrap(), Next::Again);
+        setup.world.state().issues.get_mut(&id()).unwrap().title.push(' ');
+        setup.world.state().writes.push(Failure {
+            fault: Fault::Draft(Draft::CheckFailed),
+            detail: "missing answer".into(),
+        });
+    }
+    setup.drive();
+    assert!(!setup.item().issue_changed);
+    assert_eq!(
+        setup.world.state().drafts_of,
+        [(String::new(), false), (String::new(), true), (String::new(), true)]
+    );
+}
+
+#[test]
+fn a_draft_from_before_the_digest_is_written_again() {
+    let setup = Setup::new();
+    {
+        let engine = setup.engine();
+        engine.admit().unwrap();
+        assert_eq!(engine.step(&id()).unwrap(), Next::Again);
+    }
+    let db = rusqlite::Connection::open(setup.dir.path().join("shipru.db")).unwrap();
+    db.execute_batch(
+        "DROP TRIGGER entry_is_never_changed;
+         UPDATE entry SET event = json_remove(event, '$.digest') WHERE kind = 'started';",
+    )
+    .unwrap();
+    drop(db);
+    setup.world.state().issues.get_mut(&id()).unwrap().title.push(' ');
+    setup.drive();
+    assert_eq!(setup.world.state().asked, ["one writes, told None", "two reviews c1"]);
 }
 
 #[test]
@@ -2938,6 +3022,7 @@ fn a_draft_with_time_to_spare_goes_before_the_review_that_somebody_waits_for() {
         Event::Started {
             writer: "one".into(),
             wishes: 0,
+            digest: None,
             anew: false,
         },
     ] {
@@ -3456,6 +3541,7 @@ fn an_urgent_issue_waits_behind_the_others_or_begun_work_is_left_lying() {
                     &Event::Started {
                         writer: "one".into(),
                         wishes: 0,
+                        digest: None,
                         anew: false,
                     },
                 )
