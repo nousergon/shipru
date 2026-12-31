@@ -35,6 +35,142 @@ pub struct Task {
     commit: String,
 }
 
+/// The operator verifies the GitHub records beforehand. Each review field links
+/// to its record over HTTPS. The writer family must be nonblank.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Candidate {
+    issue: String,
+    commit: String,
+    writer_family: String,
+    #[serde(flatten)]
+    answer: Answer,
+}
+
+/// For a fault, name the test that fails on the reviewed commit and passes on
+/// the repair. Both commits are distinct full Git SHAs.
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", content = "evidence", rename_all = "snake_case", deny_unknown_fields)]
+enum Answer {
+    FoundInReview {
+        review: String,
+        repair_commit: String,
+        test: String,
+    },
+    RepairedAfterMerge {
+        passing_review: String,
+        repair_commit: String,
+        test: String,
+    },
+    Clean {
+        human_review: String,
+        /// Positive UTC epoch milliseconds through which the operator checked
+        /// the same lines for later repairs.
+        repair_checked_through: std::num::NonZeroU64,
+    },
+}
+
+fn review_link(link: &str) -> bool {
+    // URL parsing alone silently repairs mistakes such as a missing slash.
+    let violation = std::cell::Cell::new(false);
+    url::Url::options()
+        .syntax_violation_callback(Some(&|_| violation.set(true)))
+        .parse(link)
+        .is_ok_and(|url| url.scheme() == "https" && !violation.get())
+}
+
+fn full_sha(sha: &str) -> bool {
+    sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+impl Candidate {
+    fn validate(&mut self) -> Option<ItemId> {
+        let issue = self.issue.parse::<ItemId>().ok()?;
+        self.issue = issue.to_string();
+        self.commit.make_ascii_lowercase();
+        if !full_sha(&self.commit) || self.writer_family.trim().is_empty() {
+            return None;
+        }
+        let link = match &mut self.answer {
+            Answer::FoundInReview {
+                review,
+                repair_commit,
+                test,
+            }
+            | Answer::RepairedAfterMerge {
+                passing_review: review,
+                repair_commit,
+                test,
+            } => {
+                repair_commit.make_ascii_lowercase();
+                if !full_sha(repair_commit) || *repair_commit == self.commit || test.trim().is_empty() {
+                    return None;
+                }
+                review
+            }
+            Answer::Clean { human_review, .. } => human_review,
+        };
+        review_link(link).then_some(issue)
+    }
+}
+
+// Decode directly into structs so repeated JSON keys cannot overwrite each other.
+// Serde also accepts positional arrays for struct variants. Reject those first.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Row {
+    Positional {
+        #[serde(rename = "evidence")]
+        _fields: Vec<serde::de::IgnoredAny>,
+    },
+    Valid(Candidate),
+    Invalid(serde::de::IgnoredAny),
+}
+
+/// Validate even the revisions beyond the cut before returning the answer key.
+pub fn sample(path: &Path) -> Result<Vec<u8>, String> {
+    const PER_KIND: usize = 10;
+    let input = fs::read(path).map_err(|_| "can't read candidates")?;
+    let rows: Vec<Row> = serde_json::from_slice(&input).map_err(|_| "expected a JSON array of candidates")?;
+    let mut revisions = BTreeMap::new();
+    for (i, row) in rows.into_iter().enumerate() {
+        let invalid = || format!("invalid candidate at row {}", i + 1);
+        let Row::Valid(mut candidate) = row else {
+            return Err(invalid());
+        };
+        let issue = candidate.validate().ok_or_else(invalid)?;
+        let key = (issue.repo().to_owned(), candidate.commit.clone());
+        if revisions.insert(key, candidate).is_some() {
+            return Err(format!("duplicate revision at row {}", i + 1));
+        }
+    }
+
+    let mut found = Vec::new();
+    let mut repaired = Vec::new();
+    let mut clean = Vec::new();
+    for candidate in revisions.into_values() {
+        match candidate.answer {
+            Answer::FoundInReview { .. } => found.push(candidate),
+            Answer::RepairedAfterMerge { .. } => repaired.push(candidate),
+            Answer::Clean { .. } => clean.push(candidate),
+        }
+    }
+    let mut selected = Vec::new();
+    for (kind, group) in [
+        ("found_in_review", found),
+        ("repaired_after_merge", repaired),
+        ("clean", clean),
+    ] {
+        if group.len() < PER_KIND {
+            return Err(format!("{kind} has {} candidates, needs {PER_KIND}", group.len()));
+        }
+        selected.extend(group.into_iter().take(PER_KIND));
+    }
+    let mut json = serde_json::to_vec(&selected).map_err(|_| "can't encode sample")?;
+    json.push(b'\n');
+    Ok(json)
+}
+
 /// One line of the record. Lines are only ever added.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Record {

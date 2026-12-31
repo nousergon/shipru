@@ -1,7 +1,7 @@
 use std::{
     error::Error,
     fs,
-    io::{self, IsTerminal},
+    io::{self, IsTerminal, Write as _},
     net::TcpListener,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -125,6 +125,23 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Select a reviewer answer key offline. Commit the JSON only after success.
+    ///
+    /// Supply a JSON array with issue (owner/name#12 or owner/tracker#12:owner/name),
+    /// commit (40 hex digits), nonblank writer_family, kind and an evidence object. The first ten
+    /// by code repository then commit are taken for each kind in this order:
+    ///
+    /// found_in_review needs review, repair_commit and test.
+    ///
+    /// repaired_after_merge needs passing_review, repair_commit and test.
+    ///
+    /// clean needs human_review and repair_checked_through (positive UTC epoch
+    /// milliseconds through which you checked the same lines for later repairs).
+    ///
+    /// Verify each HTTPS review link and what it establishes beforehand. Supply a
+    /// different full SHA for repair_commit and name the test that fails on commit
+    /// and passes on the repair. Shipru checks the fields only.
+    CompareSample { candidates: PathBuf },
     /// Prove that no item was lost, and count the items in each stage
     Verify,
     /// How Shipru calls itself, to run a check in a network of its own
@@ -140,6 +157,14 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
     if let Command::Init { router, models } = &cli.command {
         return init(&cli.config, router.as_deref(), models);
     }
+    if let Command::CompareSample { candidates } = &cli.command {
+        let sample = compare::sample(candidates)?;
+        io::stdout()
+            .lock()
+            .write_all(&sample)
+            .map_err(|_| "can't write sample")?;
+        return Ok(());
+    }
     let config = Config::open(&cli.config)?;
     let ledger = config.folder.join("ledger.db");
     match &cli.command {
@@ -147,7 +172,7 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
         Command::Doctor => doctor(&config)?,
         Command::Check { repos } => check(&config, repos)?,
         Command::App => app(&config)?,
-        Command::Inside | Command::Init { .. } => {}
+        Command::Inside | Command::Init { .. } | Command::CompareSample { .. } => {}
         Command::Scan => scan(&config)?,
         Command::Run => work(&config, &ledger)?,
         Command::Status => status(&ledger, &config.pause_file())?,

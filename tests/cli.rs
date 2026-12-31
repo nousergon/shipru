@@ -8,6 +8,7 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
+use serde_json::{Value, json};
 use shipru::ledger::{Ledger, Reader};
 use shipru_core::{Event, Fault, Ours};
 use tempfile::TempDir;
@@ -248,4 +249,138 @@ fn a_thread_that_logs_nothing_or_not_its_run() {
     dashboard.wait().unwrap();
     assert!(logged.contains("the dashboard can't show this"), "{logged}");
     assert!(logged.contains(r#""spans":[{"id":""#), "{logged}");
+}
+
+// These public SHAs exercise identity only. The reviews and classifications are made up.
+const REVISION: &str = "3ec86e431141fb4e7f249d59250037f57b246d87";
+const REPAIR: &str = "d06b6b015a5a0acfab7d09fca35dd09a17b344da";
+
+fn candidates() -> Vec<Value> {
+    let link = "https://example.org/review/1";
+    let mut rows = Vec::new();
+    for (kind, evidence) in [
+        (
+            "found_in_review",
+            json!({"review":link, "repair_commit":REPAIR, "test":"regression"}),
+        ),
+        (
+            "repaired_after_merge",
+            json!({"passing_review":link, "repair_commit":REPAIR, "test":"regression"}),
+        ),
+        ("clean", json!({"human_review":link, "repair_checked_through":1})),
+    ] {
+        // In selection order. The last SHA sorts first, but its code repository sorts last.
+        for i in 0..11 {
+            rows.push(json!({
+                "issue": if i == 10 { "a/issues#1:z/code" } else { "nousergon/shipru#152" },
+                "commit": if rows.is_empty() { REVISION.to_owned() } else if i == 10 {
+                    format!("{:040x}", rows.len())
+                } else {
+                    format!("a{:039x}", rows.len())
+                },
+                "writer_family": format!("family-{i}"),
+                "kind": kind, "evidence": evidence,
+            }));
+        }
+    }
+    rows
+}
+
+fn compare_sample(input: &[u8]) -> Output {
+    let files = TempDir::new().unwrap();
+    let path = files.path().join("candidates.json");
+    fs::write(&path, input).unwrap();
+    let empty = TempDir::new().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_shipru"))
+        .current_dir(empty.path())
+        .arg("compare-sample")
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(fs::read_dir(empty.path()).unwrap().next().is_none());
+    output
+}
+
+fn rejected_sample(rows: &[Value], reason: &str) {
+    let output = compare_sample(&serde_json::to_vec(rows).unwrap());
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains(reason), "{error}");
+}
+
+#[test]
+fn compare_sample_without_settings_cannot_depend_on_input_order_or_borrow_from_another_group() {
+    let mut rows = candidates();
+    let expected: Vec<_> = rows.chunks(11).flat_map(|group| &group[..10]).cloned().collect();
+    rows[0]["issue"] = json!("Nousergon/Shipru#152");
+    rows[0]["commit"] = json!(REVISION.to_uppercase());
+    rows[0]["evidence"]["repair_commit"] = json!(REPAIR.to_uppercase());
+    let first = compare_sample(&serde_json::to_vec(&rows).unwrap());
+    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+    assert_eq!(serde_json::from_slice::<Vec<Value>>(&first.stdout).unwrap(), expected);
+    rows.reverse();
+    let second = compare_sample(&serde_json::to_vec(&rows).unwrap());
+    assert!(second.status.success());
+    assert_eq!(second.stdout, first.stdout);
+
+    rows.drain(..2);
+    rejected_sample(&rows, "clean has 9");
+}
+
+#[test]
+fn compare_sample_rejects_a_revision_in_two_groups_even_under_another_issue() {
+    let mut rows = candidates();
+    rows[32]["commit"] = json!(REVISION.to_uppercase());
+    for issue in ["Nousergon/SHIPRU#152", "a/issues#2:Nousergon/SHIPRU"] {
+        rows[32]["issue"] = json!(issue);
+        rejected_sample(&rows, "duplicate revision at row 33");
+    }
+}
+
+#[test]
+fn compare_sample_rejects_incomplete_or_malformed_answers() {
+    let rows = candidates();
+    for (i, field, bad) in [
+        (0, "repair_commit", json!(&REPAIR[..39])),
+        (0, "repair_commit", json!(REVISION.to_uppercase())),
+        (0, "review", json!("https:///missing-host")),
+        (0, "extra", json!(1)),
+        (11, "passing_review", json!("http://example.org/review")),
+        (11, "test", json!(" ")),
+        (22, "repair_checked_through", json!(0)),
+    ] {
+        let mut invalid = rows.clone();
+        invalid[i]["evidence"][field] = bad;
+        rejected_sample(&invalid, &format!("row {}", i + 1));
+    }
+    let mut invalid = rows.clone();
+    invalid[0]["evidence"].as_object_mut().unwrap().remove("test");
+    rejected_sample(&invalid, "row 1");
+    for (field, bad) in [
+        ("extra", json!(true)),
+        ("writer_family", json!(" ")),
+        ("issue", json!("bad")),
+        ("commit", json!("bad")),
+        ("evidence", Value::Null),
+        ("evidence", json!(["https://example.org", 1])),
+    ] {
+        let mut invalid = rows.clone();
+        invalid[32][field] = bad;
+        rejected_sample(&invalid, "row 33");
+    }
+    let input = serde_json::to_string(&rows).unwrap();
+    for field in ["writer_family", "test"] {
+        let key = format!(r#""{field}":"#);
+        let repeated = input.replacen(&key, &format!("{key}null,{key}"), 1);
+        let output = compare_sample(repeated.as_bytes());
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("row 1"));
+    }
+    for input in ["", "null", "[", "[]"] {
+        let output = compare_sample(input.as_bytes());
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+    }
 }
