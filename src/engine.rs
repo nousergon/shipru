@@ -1396,10 +1396,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
     }
 
     fn can_review(&self, item: &Item, head: &str) -> bool {
-        let same = item.turned_down.iter().filter(|one| one.head == head).count();
         if !self.is_turned_down(item) {
-            return same < 2;
+            return true;
         }
+        let same = item.turned_down.iter().filter(|one| one.head == head).count();
         same == 1
             && item.turned_down.len() == self.settings.review_rounds
             && item.turned_down.last().is_some_and(|one| one.head == head)

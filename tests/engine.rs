@@ -1331,7 +1331,7 @@ fn five_restarts_use_up_the_session_limit() {
 }
 
 #[test]
-fn a_higher_round_limit_buys_a_third_opinion_on_the_same_commit() {
+fn two_refusals_stop_a_third_review_of_the_same_commit_despite_a_higher_limit() {
     let mut setup = Setup::new();
     setup.settings.review_rounds = 3;
     setup.world.state().issues.clear();
@@ -1342,8 +1342,11 @@ fn a_higher_round_limit_buys_a_third_opinion_on_the_same_commit() {
         setup.world.state().reviews = vec![fail("wrong")];
         setup.drive();
     }
-    assert_eq!(setup.world.state().asked.len(), 2);
-    assert_eq!(setup.item().stage, Stage::Stopped);
+    assert_eq!(
+        setup.world.state().asked,
+        ["one reviews p1", "two reviews p1", "three reviews p1"]
+    );
+    assert_eq!(setup.item().stage, Stage::Reviewed);
 }
 
 #[test]
