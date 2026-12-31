@@ -65,6 +65,8 @@ pub struct Heard {
     pub(crate) started: bool,
     /// A stop can cut off a further question after the work is done.
     pub(crate) interrupted: bool,
+    /// Whether the session ended by itself, even if an earlier answer is usable.
+    pub(crate) ended: bool,
     /// The agent's own name and version.
     pub program: Option<String>,
     /// The last message of its work.
@@ -334,6 +336,7 @@ impl Heard {
         self.interrupted = result
             .as_ref()
             .is_err_and(|failure| failure.fault == Fault::Ours(Ours::Interrupted));
+        self.ended = self.started && !result.as_ref().is_err_and(|failure| failure.fault.cut_short());
         let result = if self.done { Ok(()) } else { result };
         (self, result)
     }
@@ -463,6 +466,21 @@ mod tests {
         let (heard, result) = heard.finish(Err(interrupted()));
         assert!(result.is_ok());
         assert!(heard.interrupted);
+    }
+
+    #[test]
+    fn a_timeout_during_a_further_question_counts_as_a_finished_session() {
+        let heard = Heard {
+            started: true,
+            done: true,
+            ..Heard::default()
+        };
+        let (heard, result) = heard.finish(Err(super::Failure {
+            fault: super::Fault::Ours(super::Ours::OutOfTime),
+            detail: String::new(),
+        }));
+        assert!(result.is_ok());
+        assert!(!heard.ended);
     }
 
     #[test]
