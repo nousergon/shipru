@@ -38,6 +38,9 @@ pub struct Round {
     pub stage: Stage,
     pub waits_for_person: bool,
     pub why: Option<StopReason>,
+    pub refusals_ever: u32,
+    pub sessions_ever: u32,
+    pub used_up: bool,
     /// What keeps it from going on, and how often in a row it did. It is our fault, not the item's.
     pub trouble: Option<Ours>,
     pub tries: u32,
@@ -315,6 +318,9 @@ impl Round {
             offered: entry.after.offered.is_some(),
             stage: entry.after.stage,
             why: None,
+            refusals_ever: 0,
+            sessions_ever: 0,
+            used_up: false,
             trouble: None,
             tries: 0,
             unaided: false,
@@ -367,6 +373,9 @@ impl Round {
 
     fn note(&mut self, entry: &Entry, until: u64) {
         self.waits_for_person = entry.after.waits_for_person;
+        self.refusals_ever = entry.after.refusals_ever;
+        self.sessions_ever = entry.after.sessions_ever;
+        self.used_up = entry.after.used_up;
         let stage = entry.after.stage;
         let before = std::mem::replace(&mut self.stage, stage);
         if stage == Stage::Reviewing {
@@ -751,6 +760,7 @@ mod tests {
 
     fn work(role: Role, model: &str, cost: Option<u64>) -> Event {
         Event::Worked(Work {
+            ended: None,
             role,
             agent: Agent {
                 name: "a".into(),

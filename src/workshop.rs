@@ -1065,6 +1065,8 @@ impl<S: Source> Shop<S> {
             ..
         } = heard;
         let work = Work {
+            // A restart can cut off a follow-up question even when the first answer is usable.
+            ended: heard.interrupted.then_some(false),
             role,
             agent: shipru_core::Agent {
                 name: name.to_owned(),
