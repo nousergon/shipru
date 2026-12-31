@@ -7,7 +7,7 @@ use std::{
 };
 
 use serde::Serialize;
-use shipru_core::{Draft, Event, Fault, MergedBy, Ours, Role, Stage, StopReason, Tokens, Work};
+use shipru_core::{Action, Draft, Event, Fault, MergedBy, Ours, Role, Stage, StopReason, Tokens, Work};
 
 use crate::ledger::Entry;
 
@@ -35,12 +35,10 @@ pub struct Round {
     pub ended: Option<u64>,
     /// It is somebody else's pull request, and only its review was asked for.
     pub offered: bool,
+    pub pull: Option<u64>,
     pub stage: Stage,
     pub waits_for_person: bool,
     pub why: Option<StopReason>,
-    pub refusals_ever: u32,
-    pub sessions_ever: u32,
-    pub used_up: bool,
     /// What keeps it from going on, and how often in a row it did. It is our fault, not the item's.
     pub trouble: Option<Ours>,
     pub tries: u32,
@@ -292,6 +290,7 @@ fn land_the_round_of(head: &str, rounds: &mut Vec<Round>) {
     };
     (landed.ended, landed.why, landed.again) = (None, None, true);
     for round in later {
+        landed.pull = landed.pull.or(round.pull);
         landed.drafts += round.drafts;
         landed.redone |= round.redone;
         landed.sessions.extend(round.sessions);
@@ -316,11 +315,9 @@ impl Round {
             waits_for_person: false,
             ended: None,
             offered: entry.after.offered.is_some(),
+            pull: entry.after.offered.as_ref().map(|_| entry.id.number()),
             stage: entry.after.stage,
             why: None,
-            refusals_ever: 0,
-            sessions_ever: 0,
-            used_up: false,
             trouble: None,
             tries: 0,
             unaided: false,
@@ -373,9 +370,6 @@ impl Round {
 
     fn note(&mut self, entry: &Entry, until: u64) {
         self.waits_for_person = entry.after.waits_for_person;
-        self.refusals_ever = entry.after.refusals_ever;
-        self.sessions_ever = entry.after.sessions_ever;
-        self.used_up = entry.after.used_up;
         let stage = entry.after.stage;
         let before = std::mem::replace(&mut self.stage, stage);
         if stage == Stage::Reviewing {
@@ -405,6 +399,12 @@ impl Round {
             _ => (self.trouble, self.tries) = (None, 0),
         }
         match &entry.event {
+            Event::Settled {
+                action: Action::OpenPullRequest,
+                done: true,
+                pull: Some(number),
+            } => self.pull = Some(*number),
+            Event::Told { pull, .. } if self.pull.is_none() => self.pull = Some(*pull),
             Event::Started { wishes, anew, .. } => {
                 self.again |= *wishes > 0;
                 self.redone |= *anew;
@@ -760,7 +760,6 @@ mod tests {
 
     fn work(role: Role, model: &str, cost: Option<u64>) -> Event {
         Event::Worked(Work {
-            ended: None,
             role,
             agent: Agent {
                 name: "a".into(),
@@ -1155,6 +1154,7 @@ mod tests {
         };
         let events = [offer, work(Role::Reviewer, "strict", None), approved];
         let metrics = Metrics::of(&entries("o/r#1", &events), 0, 9000);
+        assert_eq!(metrics.rounds[0].pull, Some(1));
         let review = &metrics.rounds[0].reviews[0];
         assert_eq!((review.writer.as_str(), review.added), ("one, two", None));
     }

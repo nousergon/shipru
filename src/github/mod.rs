@@ -764,25 +764,24 @@ impl Hub for &Github {
             _ => PullState::Closed,
         };
         Ok(Some(Pull {
-            number: pull.number,
+            number: pull_number(Some(pull.number))?,
             head: pull.head_ref_oid.clone(),
             state,
         }))
     }
 
-    fn open_pull(&self, id: &ItemId, title: &str, text: &str, labels: &[String]) -> Result<(), Trouble> {
+    fn open_pull(&self, id: &ItemId, title: &str, text: &str, labels: &[String]) -> Result<u64, Trouble> {
         let base = self.look(id)?.default_branch_ref.map(|branch| branch.name);
         let pull = json!({ "title": title, "body": text, "head": git::branch(&id.key()), "base": base });
         let token = self.token(id.repo(), Purpose::Talk)?;
         let opened = self.http.post(&token, &format!("/repos/{}/pulls", id.repo()), &pull)?;
+        let number = pull_number(opened["number"].as_u64())?;
         // Checks start at once. The verdict tries again if this fails.
         let copied = self.copied(labels);
-        if !copied.is_empty()
-            && let Some(number) = opened["number"].as_u64()
-        {
+        if !copied.is_empty() {
             let _ = self.post_labels(id, number, &token, &copied);
         }
-        Ok(())
+        Ok(number)
     }
 
     fn has_verdict(&self, id: &ItemId, head: &str) -> Result<bool, Trouble> {
@@ -1113,6 +1112,12 @@ impl Source for &Github {
             ..address(repo)
         })
     }
+}
+
+fn pull_number(number: Option<u64>) -> Result<u64, Trouble> {
+    number
+        .filter(|number| *number > 0)
+        .ok_or_else(|| trouble(Ours::Unreachable, "GitHub returned no pull request number.".into()))
 }
 
 /// GitHub writes an app's name with and without this ending.
@@ -1455,6 +1460,15 @@ fn check_page(commit: &Value, after: &mut Option<String>) -> Result<Vec<Check>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_opening_without_a_number_is_recorded_as_done() {
+        for answer in [json!({}), json!({"number": 0}), json!({"number": "9"})] {
+            let error = pull_number(answer["number"].as_u64()).unwrap_err();
+            assert_eq!(error.what, Ours::Unreachable);
+        }
+        assert_eq!(pull_number(Some(9)).unwrap(), 9);
+    }
 
     #[test]
     fn a_missing_cursor_hides_the_remaining_checks() {

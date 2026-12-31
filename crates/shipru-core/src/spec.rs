@@ -1,15 +1,10 @@
 //! What an issue's text says in a form that can be checked without a model.
 
-/// The exact words under review, with the boundary between title and body unambiguous.
-pub fn words(title: &str, body: &str) -> String {
-    format!("{}:{title}{body}", title.len())
-}
-
 /// How a writer says that it left a listed file as it is, before the file's name and the reason.
 pub const UNCHANGED: &str = "UNCHANGED:";
 
 /// The files under the heading "Files": the first name in backquotes on each line, without the line number that may
-/// follow it. A name that points out of the repository is none.
+/// follow it. Skip patterns and names that point out of the repository.
 pub fn files(body: &str) -> Vec<&str> {
     listed(body).map(|(_, file)| file).collect()
 }
@@ -39,7 +34,10 @@ fn listed(body: &str) -> impl Iterator<Item = (&str, &str)> {
             _ => (line, name),
         })
         .filter(|(_, name)| {
-            !name.contains(char::is_whitespace) && !name.starts_with(['/', '~', ':']) && !name.contains("..")
+            !name.contains(char::is_whitespace)
+                && !name.starts_with(['/', '~', ':'])
+                && !name.contains("..")
+                && !name.contains(['*', '?', '{'])
         })
 }
 
@@ -169,6 +167,13 @@ mod tests {
             assert_eq!(left("src/a.py", &answer), ["src/ab.py"], "{longer}");
         }
         assert!(files("Please").is_empty());
+    }
+
+    #[test]
+    fn a_pattern_under_files_is_taken_for_one_file() {
+        let body = "## Files\n- `checks/*.yaml`\n- `src/a.py`\n- `src/?.py`\n- `src/{a,b}.py`";
+        assert_eq!(files(body), ["src/a.py"]);
+        assert_eq!(existing(body), ["src/a.py"]);
     }
 
     #[test]

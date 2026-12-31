@@ -16,6 +16,8 @@ use crate::{
     workshop::Source,
 };
 
+const LOCAL_PULL: u64 = 1;
+
 pub struct Local {
     /// Where the code is, and where the finished branch goes.
     pub code: PathBuf,
@@ -208,13 +210,13 @@ impl Hub for &Local {
     }
     fn pull(&self, _: &ItemId) -> Result<Option<Pull>, Trouble> {
         Ok(self.head().map(|head| Pull {
-            number: 1,
+            number: LOCAL_PULL,
             head,
             state: PullState::Open,
         }))
     }
-    fn open_pull(&self, _: &ItemId, _: &str, _: &str, _: &[String]) -> Result<(), Trouble> {
-        Ok(())
+    fn open_pull(&self, _: &ItemId, _: &str, _: &str, _: &[String]) -> Result<u64, Trouble> {
+        Ok(LOCAL_PULL)
     }
     fn has_verdict(&self, _: &ItemId, _: &str) -> Result<bool, Trouble> {
         Ok(false)
