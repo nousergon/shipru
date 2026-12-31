@@ -515,6 +515,74 @@ impl Repo {
             .collect())
     }
 
+    /// The first explicit revert on the default branch in the week after a merge.
+    /// Both times are milliseconds since 1970. A week still in progress is unknown.
+    pub fn explicit_revert_within_week(
+        &self,
+        merge: &str,
+        merged_at: u64,
+        as_of: u64,
+    ) -> Result<Option<String>, Trouble> {
+        let unknown = || Trouble {
+            what: Ours::Git,
+            detail: "incomplete history or window in Repo::explicit_revert_within_week".to_owned(),
+        };
+        let cutoff = merged_at.checked_add(604_800_000).ok_or_else(unknown)?;
+        let full = |sha: &str| matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit());
+        if as_of < cutoff || !full(merge) {
+            return Err(unknown());
+        }
+        let merge = merge.to_ascii_lowercase();
+        let tip = self.draft_git(["show-ref", "--verify", "--hash", "refs/shipru/default"])?;
+        if !full(&tip) || tip.len() != merge.len() {
+            return Err(unknown());
+        }
+        let range = format!("{merge}..{tip}^{{commit}}");
+        let history = self.draft_git(["log", "--first-parent", "-z", "--format=%H %ct %P%n%B", &range, "--"])?;
+        if !history.is_empty() && !history.ends_with('\0') {
+            return Err(unknown());
+        }
+
+        // The range alone doesn't prove the merge was on the first-parent chain.
+        // Walk newest first, keeping the last match even when the dates run backwards.
+        let mut expected = tip.as_str();
+        let mut found = None;
+        for record in history.split_terminator('\0') {
+            let (header, message) = record.split_once('\n').ok_or_else(unknown)?;
+            let mut fields = header.split(' ');
+            let sha = fields.next().ok_or_else(unknown)?;
+            let seconds = fields.next().and_then(|s| s.parse::<u64>().ok()).ok_or_else(unknown)?;
+            let at = seconds.checked_mul(1000).ok_or_else(unknown)?;
+            let parent = fields.next().ok_or_else(unknown)?;
+            if sha != expected || !full(parent) || fields.any(|p| !full(p)) {
+                return Err(unknown());
+            }
+            expected = parent;
+            if at <= merged_at || at > cutoff {
+                continue;
+            }
+            for line in message.lines() {
+                let Some(rest) = line.strip_prefix("This reverts commit ") else {
+                    continue;
+                };
+                let word = rest.split_whitespace().next().unwrap_or_default();
+                let target = word.strip_suffix(['.', ',']).unwrap_or(word).to_ascii_lowercase();
+                if target.len() < 4 || !merge.starts_with(&target) {
+                    continue;
+                }
+                // Git lists every object with this prefix, including non-commits.
+                if target == merge || self.draft_git(["rev-parse", &format!("--disambiguate={target}")])? == merge {
+                    found = Some(sha.to_owned());
+                    break;
+                }
+            }
+        }
+        if expected != merge {
+            return Err(unknown());
+        }
+        Ok(found)
+    }
+
     /// How many lines a landed change added, and how many of those the default branch still had at `then`, in
     /// seconds since 1970. A line that moved with its file counts as kept.
     pub fn kept(&self, commit: &str, then: u64) -> Result<(u32, u32), Trouble> {
@@ -776,5 +844,139 @@ fn broken(error: io::Error) -> Trouble {
     Trouble {
         what: Ours::Git,
         detail: format!("git could not run: {error}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MERGED: u64 = 1_700_000_000_000;
+    const CUTOFF: u64 = 1_700_604_800_000;
+
+    fn commit(repo: &Repo, parents: &[&str], at: u64, message: &str) -> String {
+        let mut command = repo.command(["commit-tree", EMPTY, "-m", message]);
+        for parent in parents {
+            command.args(["-p", parent]);
+        }
+        let date = format!("@{} +0000", at / 1000);
+        command.env("GIT_AUTHOR_DATE", &date).env("GIT_COMMITTER_DATE", &date);
+        output(command).unwrap()
+    }
+
+    fn default(repo: &Repo, tip: &str) {
+        repo.git(["update-ref", "refs/shipru/default", tip]).unwrap();
+    }
+
+    #[test]
+    fn an_abbreviated_revert_target_is_missed() {
+        let folder = tempfile::tempdir().unwrap();
+        let repo = Repo::open(folder.path(), "code").unwrap();
+        let merge = commit(&repo, &[], MERGED, "land");
+        let short = repo.git(["rev-parse", "--short=7", &merge]).unwrap();
+        for message in [
+            format!("Revert \"land\"\n\nThis reverts commit {short}. The change broke the build."),
+            format!("This reverts commit {merge}, reversing changes made to its parent."),
+        ] {
+            let revert = commit(&repo, &[&merge], MERGED + 1000, &message);
+            default(&repo, &revert);
+            assert_eq!(
+                repo.explicit_revert_within_week(&merge, MERGED, CUTOFF).unwrap(),
+                Some(revert)
+            );
+        }
+    }
+
+    #[test]
+    fn the_wrong_commit_gets_credit_for_a_revert() {
+        let folder = tempfile::tempdir().unwrap();
+        let repo = Repo::open(folder.path(), "code").unwrap();
+        // With the fixed identity and date these two commits share four hex digits.
+        let merge = commit(&repo, &[], MERGED, "merge 53");
+        let other = commit(&repo, &[], MERGED, "merge 114");
+        assert_eq!(&merge[..4], &other[..4]);
+        let message = format!("This reverts commit {merge}.");
+        let early = commit(&repo, &[&merge], MERGED - 1000, &message);
+        let side = commit(&repo, &[&merge], MERGED + 1000, &message);
+        let wrong = format!(
+            "This reverts commit {other}.\nThis reverts commit {}.\nThis reverts commit {merge}oops\nquoted: {message}",
+            &merge[..4]
+        );
+        let join = commit(&repo, &[&early, &side], MERGED + 2000, &wrong);
+        default(&repo, &join);
+        let scan = || repo.explicit_revert_within_week(&merge, MERGED, CUTOFF).unwrap();
+        assert_eq!(scan(), None);
+        assert!(repo.explicit_revert_within_week(&side, MERGED, CUTOFF).is_err());
+
+        let first = commit(&repo, &[&join], MERGED + 3000, &message);
+        let undo = commit(
+            &repo,
+            &[&first],
+            MERGED + 4000,
+            &format!("This reverts commit {first}."),
+        );
+        default(&repo, &undo);
+        assert_eq!(scan().as_ref(), Some(&first));
+        default(&repo, &commit(&repo, &[&undo], MERGED + 5000, &message));
+        assert_eq!(scan(), Some(first));
+    }
+
+    #[test]
+    fn the_seven_day_boundary_counts_the_wrong_commit() {
+        let folder = tempfile::tempdir().unwrap();
+        let repo = Repo::open(folder.path(), "code").unwrap();
+        let merge = commit(&repo, &[], MERGED, "land");
+        let message = format!("This reverts commit {merge}.");
+        let same = commit(&repo, &[&merge], MERGED, &message);
+        let late = commit(&repo, &[&same], CUTOFF + 1000, &message);
+        default(&repo, &late);
+        assert_eq!(
+            repo.explicit_revert_within_week(&merge, MERGED, CUTOFF + 1000).unwrap(),
+            None
+        );
+
+        let last = commit(&repo, &[&late], CUTOFF, &message);
+        default(&repo, &commit(&repo, &[&last], MERGED - 1000, "clock went back"));
+        assert!(repo.explicit_revert_within_week(&merge, MERGED, CUTOFF - 1).is_err());
+        assert_eq!(
+            repo.explicit_revert_within_week(&merge, MERGED, CUTOFF).unwrap(),
+            Some(last)
+        );
+    }
+
+    #[test]
+    fn missing_history_is_reported_as_a_clean_scan() {
+        let folder = tempfile::tempdir().unwrap();
+        let repo = Repo::open(folder.path(), "code").unwrap();
+        let merge = commit(&repo, &[], MERGED, "land");
+        let scan = |sha: &str| repo.explicit_revert_within_week(sha, MERGED, CUTOFF);
+        assert!(scan(&merge).is_err());
+        // rev-parse falls back to a branch with this name when the exact ref is missing.
+        repo.git(["update-ref", "refs/heads/refs/shipru/default", &merge])
+            .unwrap();
+        assert!(scan(&merge).is_err());
+        default(&repo, &merge);
+        assert_eq!(scan(&merge).unwrap(), None);
+        assert!(scan("").is_err());
+        assert!(scan("HEAD").is_err());
+        assert!(scan(&merge[..7]).is_err());
+        assert!(scan(&"0".repeat(40)).is_err());
+        assert!(repo.explicit_revert_within_week(&merge, u64::MAX, u64::MAX).is_err());
+        default(&repo, &commit(&repo, &[&merge], MERGED + 1000, "keep it"));
+        assert_eq!(scan(&merge).unwrap(), None);
+
+        // Git can successfully print a log with an empty committer timestamp.
+        let record = folder.path().join("commit");
+        fs::write(
+            &record,
+            format!(
+                "tree {EMPTY}\nparent {merge}\nauthor A <a> 1700000000 +0000\ncommitter A <a> invalid +0000\n\nland\n"
+            ),
+        )
+        .unwrap();
+        let mut hash = repo.command(["hash-object", "-w", "--literally", "-t", "commit"]);
+        hash.arg(record);
+        default(&repo, &output(hash).unwrap());
+        assert!(scan(&merge).is_err());
     }
 }
