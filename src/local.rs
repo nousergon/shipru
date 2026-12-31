@@ -149,7 +149,6 @@ impl Local {
             return Err("could not fetch the commit to review".into());
         }
         self.issue.offered = true;
-        self.issue.linked.push(self.issue.body.clone());
         let offer = Offer {
             origin: None,
             issue: self.issue.clone(),

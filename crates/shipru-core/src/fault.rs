@@ -40,7 +40,7 @@ pub enum Ours {
     Git,
     /// The disk is nearly full.
     Disk,
-    /// Installation or the project's check fails on the default branch.
+    /// The project's check fails before anyone changed anything.
     BrokenBase,
     /// A review said "fail" without naming a file, a line and a defect.
     NoVerdict,
@@ -74,7 +74,7 @@ impl Ours {
             Self::Sandbox => "the sandbox can't start",
             Self::Git => "its copy of the code can't be used",
             Self::Disk => "the disk is nearly full",
-            Self::BrokenBase => "installation or the check failed on the default branch",
+            Self::BrokenBase => "the check fails without any change",
             Self::NoVerdict => "the review gave no verdict",
             Self::Interrupted => "Shipru was stopped",
         }
@@ -111,8 +111,6 @@ pub enum Issue {
     LabelledByStranger,
     /// It lists a file as if it were there, and it isn't. Often another change has to come first.
     FileMissing,
-    InvalidPackage(usize),
-    NoPackageAdapter(usize),
 }
 
 impl Issue {
@@ -125,19 +123,10 @@ impl Issue {
             }
             Self::ChangedAfterLabel => "its words were changed after it was labelled",
             Self::LabelledByStranger => "whoever labelled it may not change this repository",
-            Self::InvalidPackage(_) => "the package request is invalid",
-            Self::NoPackageAdapter(_) => "the issue requests a package but the repository has no install.add command",
             Self::FileMissing => {
                 "a file under \"Files\" isn't in the repository. Write \"create\" behind its name if it is a new one, or \
                  wait for the change that brings it"
             }
-        }
-    }
-
-    pub fn diagnostic(self) -> String {
-        match self {
-            Self::InvalidPackage(line) | Self::NoPackageAdapter(line) => format!("{} (line {line})", self.words()),
-            _ => self.words().to_owned(),
         }
     }
 

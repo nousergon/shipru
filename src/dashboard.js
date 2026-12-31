@@ -3,12 +3,7 @@
 
 const at = (id) => document.getElementById(id);
 const make = (tag, text = "", kind = "") => Object.assign(document.createElement(tag), { textContent: text, className: kind });
-function words(name) {
-  const reason = typeof name === "string" ? name : Object.values(name ?? {})[0] ?? "";
-  if (typeof reason === "string") return reason.replaceAll("_", " ");
-  const [[kind, line]] = Object.entries(reason);
-  return `${words(kind)} (line ${line})`;
-}
+const words = (name) => (typeof name === "string" ? name : Object.values(name ?? {})[0] ?? "").replaceAll("_", " ");
 const time = (seconds) =>
   seconds == null ? "" : seconds < 5400 ? `${Math.ceil(seconds / 60)} min` : seconds < 172800 ? `${Math.round(seconds / 3600)} h` : `${Math.round(seconds / 86400)} days`;
 const dollars = (cost, unknown, sessions) => {

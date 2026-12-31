@@ -46,23 +46,6 @@ pub fn words(title: &str, body: &str) -> String {
 /// How a writer says that it left a listed file as it is, before the file's name and the reason.
 pub const UNCHANGED: &str = "UNCHANGED:";
 
-/// The adapter decides which names, versions and options its package manager may use.
-pub fn packages(body: &str, enabled: bool) -> Result<Vec<&str>, crate::Issue> {
-    let mut packages = Vec::new();
-    let lines = numbered_section(body, |title| title == "packages");
-    let allowed = |c: u8| c.is_ascii_alphanumeric() || b"@._-/^~= ,".contains(&c);
-    for (number, line) in lines.into_iter().flatten().filter(|(_, line)| !line.trim().is_empty()) {
-        if !line.starts_with(|c: char| c.is_ascii_alphanumeric()) || !line.bytes().all(allowed) {
-            return Err(crate::Issue::InvalidPackage(number));
-        }
-        if !enabled {
-            return Err(crate::Issue::NoPackageAdapter(number));
-        }
-        packages.push(line);
-    }
-    Ok(packages)
-}
-
 /// The files under the heading "Files": the first name in backquotes on each line, without the line number that may
 /// follow it. Skip patterns and names that point out of the repository.
 pub fn files(body: &str) -> Vec<&str> {
@@ -162,12 +145,38 @@ pub fn left_alone<'a>(listed: &[&'a str], touched: impl Fn(&str) -> bool, answer
     left.copied().collect()
 }
 
+fn acceptance_lines(body: &str) -> impl Iterator<Item = &str> {
+    section(body, |title| title.contains("acceptance"))
+        .into_iter()
+        .flatten()
+}
+
+/// Number the outer list in reading order, even if every marker says "1.".
+pub fn acceptance(body: &str) -> Vec<(usize, &str)> {
+    let entry = |line: &str| {
+        let (mark, _) = line.trim_start().split_once(char::is_whitespace)?;
+        let number = mark.strip_suffix(['.', ')']);
+        (matches!(mark, "-" | "*" | "+")
+            || number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+        .then_some(line.len() - line.trim_start().len())
+    };
+    let outer = acceptance_lines(body).filter_map(entry).min();
+    let mut start = true;
+    let entries = acceptance_lines(body).filter(|line| {
+        if let Some(indent) = outer {
+            return entry(line) == Some(indent);
+        }
+        // A prose section has paragraphs instead of list items.
+        let first = start && !line.is_empty();
+        start = line.is_empty();
+        first
+    });
+    (1..).zip(entries.map(str::trim_start)).collect()
+}
+
 /// The tests that "Acceptance" names as `file::test`: each one's file, and its own name.
 pub fn tests(body: &str) -> Vec<(&str, &str)> {
-    let lines = section(body, |title| title.contains("acceptance"))
-        .into_iter()
-        .flatten();
-    lines
+    acceptance_lines(body)
         .flat_map(quoted)
         .flat_map(str::split_whitespace)
         .filter_map(|word| {
@@ -185,13 +194,9 @@ pub(crate) fn heading(line: &str) -> String {
 
 /// The lines after the first heading that fits, up to the next one.
 pub(crate) fn section(body: &str, fits: impl Fn(&str) -> bool) -> Option<impl Iterator<Item = &str>> {
-    Some(numbered_section(body, fits)?.map(|(_, line)| line.trim()))
-}
-
-fn numbered_section(body: &str, fits: impl Fn(&str) -> bool) -> Option<impl Iterator<Item = (usize, &str)>> {
-    let mut lines = body.lines().enumerate().map(|(i, line)| (i + 1, line));
-    lines.find(|(_, line)| line.trim_start().starts_with('#') && fits(&heading(line)))?;
-    Some(lines.take_while(|(_, line)| !line.trim_start().starts_with('#')))
+    let mut lines = body.lines().map(str::trim_end);
+    lines.find(|line| line.trim_start().starts_with('#') && fits(&heading(line)))?;
+    Some(lines.take_while(|line| !line.trim_start().starts_with('#')))
 }
 
 fn quoted(line: &str) -> impl Iterator<Item = &str> {
@@ -204,6 +209,15 @@ mod tests {
 
     const ISSUE: &str = "Do it in `src/z.py`\n\n## Files\n- `src/a.py` with `b`\n- `src/ab.py`\n- `src/c d`\n- `/etc/x`\n- `../x`\n- `src/n.py:12-20`\n\n\
         ### Acceptance\n1. `pytest -q tests/test_a.py::Kind::test_one[x-1] tests/test_b.py` passes, not `std::fs`\n";
+
+    #[test]
+    fn a_nested_example_or_another_section_gets_an_acceptance_number() {
+        let body = "## Acceptance criteria\n  1) one\n    * example\n    more\n  1) two\n  - last\n## Notes\n- three";
+        assert_eq!(acceptance(body), [(1, "1) one"), (2, "1) two"), (3, "- last")]);
+        assert_eq!(acceptance(ISSUE).len(), 1);
+        assert_eq!(acceptance("## Acceptance\nIt works\non two lines."), [(1, "It works")]);
+        assert!(acceptance("## Files\n- one").is_empty());
+    }
 
     #[test]
     fn a_draft_that_does_half_of_the_issue_passes() {

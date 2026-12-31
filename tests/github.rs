@@ -1205,7 +1205,6 @@ fn a_review_by_the_family_that_wrote_it_or_for_a_stranger() {
     .unwrap();
     assert_eq!(both.families, ["anthropic", "openai"]);
     assert_eq!(both.files, ["src/lib.rs", "tests/a file.rs"]);
-    assert_eq!(both.issue.linked, ["Badly"]);
     assert!(both.issue.body.contains("Badly"), "{}", both.issue.body);
     assert_eq!(both.issue.problem, None);
     let stranger = from("fix", "Mend", "main", "passer-by", false).unwrap();
@@ -1215,7 +1214,6 @@ fn a_review_by_the_family_that_wrote_it_or_for_a_stranger() {
     assert_eq!(changed.issue.problem, Some(Issue::ChangedAfterLabel));
     let elsewhere = from("fix", "Mend", "main", "owner owner passer-by", false).unwrap();
     assert_eq!(elsewhere.issue.problem, None);
-    assert!(elsewhere.issue.linked.is_empty());
     assert!(!elsewhere.issue.body.contains("Badly"), "{}", elsewhere.issue.body);
     let retargeted = from("fix", "Mend", "old-release", "owner", false).unwrap();
     assert!(retargeted.off_default);
