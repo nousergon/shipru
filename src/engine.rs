@@ -83,6 +83,7 @@ pub struct Issue {
     pub problem: Option<shipru_core::Issue>,
     /// It is a pull request that somebody else offers for review.
     pub offered: bool,
+    pub pull: Option<u64>,
     /// What people who may change the repository asked for on its pull request, oldest first.
     pub wishes: Vec<String>,
     /// What reviews found in an earlier version, which was given up.
@@ -941,6 +942,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         } else {
             item
         };
+        issue.pull = pull.as_ref().map(|pull| pull.number);
         let offered = pull.is_some();
         if let Some(Pull {
             head,
@@ -1514,7 +1516,11 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         if let Some(mut work) = session.work {
             work.ended
                 .get_or_insert_with(|| !session.result.as_ref().is_err_and(|failure| failure.fault.cut_short()));
+            let failed = work.trace.as_ref().is_some_and(|trace| !trace.saved);
             self.record(id, &Event::Worked(work))?;
+            if failed {
+                self.alerts.trace_failed();
+            }
         }
         if session.result.is_ok() {
             let mut resting = lock(&self.resting);

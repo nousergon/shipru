@@ -3,6 +3,12 @@ level = "propose"
 # Where it keeps its record of everything it did and spent. It starts a new one if the folder has none, so keep the
 # folder you have when you update.
 folder = "shipru-data"
+# Optional agent traces contain private prompts and tool output. Give the command a private store.
+# It reads gzip OTLP JSON Lines on stdin and gets date=YYYY-MM-DD/<trace id>.jsonl.gz as its last argument.
+# Read stdin to EOF and exit successfully within 30 seconds only after saving the file.
+# trace_store = ["save-trace"]
+# Or use the operator's AWS CLI, with no extra SDK, and a private prefix.
+# trace_store = "s3://<bucket>/<prefix>"
 # Goes on each pull request that waits for a person because of `hold`, below, or what changes how the project is checked,
 # also where Shipru merges nothing itself, so that they are in one list.
 # held_label = "for-a-person"
@@ -93,6 +99,7 @@ key_env = "ROUTER_KEY"
 # To tell the router which job made each call, Pi can send headers whose values may name an agent environment variable.
 # headers = { "x-job" = "$SHIPRU_JOB" }
 
+# Pi sends a W3C traceparent automatically. Other adapters can read TRACEPARENT from the environment.
 # For any agent, list environment variable names in env; Shipru replaces every {job} in their values with the session's SHIPRU_JOB.
 
 # Uses your own Codex sign-in.

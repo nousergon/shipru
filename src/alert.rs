@@ -155,6 +155,14 @@ impl Alerts {
         );
     }
 
+    pub fn trace_failed(&self) {
+        let kind = "trace_failed";
+        if !self.told(kind, QUIET) {
+            let text = "Shipru could not save an agent trace. Check trace_store and the daily counts.";
+            self.send(kind, kind, "traces", text);
+        }
+    }
+
     /// Whether this was told within `quiet`. If not, it is now.
     fn told(&self, kind: &str, quiet: Duration) -> bool {
         let now = Instant::now();

@@ -191,9 +191,18 @@ pub struct Agent {
     pub family: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Trace {
+    pub id: String,
+    pub date: String,
+    pub saved: bool,
+}
+
 /// One agent session. `None` means the agent did not say, which is never zero.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Work {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<Trace>,
     /// Whether the session ended by itself. Older ledgers only have the following failure to tell us.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<bool>,

@@ -43,6 +43,7 @@ pub type Further<'a> = dyn Fn(&str, &[String]) -> Option<String> + 'a;
 
 /// How to start an agent and what to ask of it.
 pub struct Ask<'a> {
+    pub record: bool,
     pub command: &'a [String],
     /// The agent's own name for how freely it may act, if it has one.
     pub mode: Option<&'a str>,
@@ -62,6 +63,7 @@ pub struct Ask<'a> {
 /// What the agent said and used. Filled in as it comes, so a session that fails still counts.
 #[derive(Debug, Default)]
 pub struct Heard {
+    pub(crate) recording: Option<crate::trace::Recording>,
     pub(crate) started: bool,
     /// A stop can cut off a further question after the work is done.
     pub(crate) interrupted: bool,
@@ -82,7 +84,10 @@ pub struct Heard {
 
 /// Runs one session to its end.
 pub fn ask(sandbox: &Sandbox<'_>, ask: &Ask<'_>) -> (Heard, Result<(), Failure>) {
-    let heard = Arc::new(Mutex::new(Heard::default()));
+    let heard = Arc::new(Mutex::new(Heard {
+        recording: ask.record.then(Default::default),
+        ..Heard::default()
+    }));
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
     let result = runtime
         .map_err(|error| stopped(format!("no runtime: {error}")))
@@ -213,6 +218,9 @@ async fn talk(sandbox: &Sandbox<'_>, ask: &Ask<'_>, heard: &Arc<Mutex<Heard>>) -
                 }
                 // Agents report tokens in a field the protocol has not settled yet, so this one is read as plain JSON.
                 let turn = async |prompt: String| {
+                    if let Some(recording) = &mut lock(heard).recording {
+                        recording.prompt(&prompt);
+                    }
                     let prompt = PromptRequest::new(session.clone(), vec![ContentBlock::from(prompt)]);
                     let sent = agent.send_request(UntypedMessage::new("session/prompt", prompt)?);
                     let turn = serde_json::from_value::<Turn>(sent.block_task().await?);
@@ -347,6 +355,9 @@ impl Heard {
     }
 
     fn note(&mut self, update: SessionUpdate) {
+        if let Some(recording) = &mut self.recording {
+            recording.note(&update);
+        }
         match update {
             SessionUpdate::AgentMessageChunk(chunk) => {
                 if let ContentBlock::Text(text) = chunk.content {
