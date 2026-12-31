@@ -83,6 +83,7 @@ struct State {
     before: Option<String>,
     /// How often a draft finds newer code to take in.
     moved: u32,
+    changed_context: bool,
     /// What each session was allowed to cost, and how many must have begun before the first one ends.
     budgets: Vec<Option<u64>>,
     together: usize,
@@ -366,6 +367,10 @@ impl Workshop for &World {
     fn start_again(&self, _: &ItemId) -> Result<bool, Trouble> {
         self.call(|s| s.wrote.clear());
         Ok(true)
+    }
+    fn patch_id(&self, _: &ItemId, head: &str) -> Result<Option<String>, Trouble> {
+        let changed = self.state().changed_context && head.ends_with('+');
+        Ok(Some(if changed { "new context" } else { "same patch" }.into()))
     }
     fn changes_workflows(&self, _: &ItemId, _: &str) -> Result<bool, Failure> {
         Ok(self.call(|s| s.held.iter().any(|file| file.starts_with(".github/workflows"))))
@@ -2850,11 +2855,14 @@ fn unfinished_checks_cost_a_review_or_call_off_a_merge() {
 }
 
 #[test]
-fn a_repository_that_wants_the_newest_code_waits_for_ever_or_gets_code_nobody_reviewed() {
+fn an_approval_is_paid_for_again_after_an_unrelated_change() {
     let setup = Setup::new();
     setup.until_reviewed();
     setup.world.state().blocked = vec![Blocked::Behind];
     setup.world.state().moved = 1;
+    assert_eq!(setup.engine().step(&id()).unwrap(), Next::Again);
+    // Reopen the ledger after keeping the approval, before publishing the verdict.
+    setup.until_reviewed();
     setup.drive();
     let state = setup.world.state();
     assert_eq!(
@@ -2868,9 +2876,109 @@ fn a_repository_that_wants_the_newest_code_waits_for_ever_or_gets_code_nobody_re
             "merge c1+"
         ]
     );
-    assert_eq!(state.asked.len(), 3, "{:?}", state.asked);
+    assert_eq!(state.asked[1..], ["two reviews c1"]);
+    assert!(state.verdicts["c1+"].contains("passed c1. The change is the same"));
     drop(state);
     assert_eq!(setup.item().stage, Stage::Landed);
+    assert_eq!(approvals_kept(&setup), 1);
+}
+
+fn approvals_kept(setup: &Setup) -> u64 {
+    let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+    let json = serde_json::to_value(Metrics::of(&reader.entries().unwrap(), 0, u64::MAX)).unwrap();
+    json["total"]["approvals_kept"].as_u64().unwrap()
+}
+
+#[test]
+fn an_approval_is_lost_when_main_moves_again_during_review() {
+    let setup = Setup::new();
+    setup.until_reviewed();
+    setup.world.state().blocked = vec![Blocked::Behind; 2];
+    setup.world.state().moved = 2;
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Landed);
+    assert_eq!(setup.world.state().asked[1..], ["two reviews c1"]);
+    assert!(setup.world.state().verdicts["c1++"].contains("passed c1."));
+    assert_eq!(approvals_kept(&setup), 1);
+}
+
+#[test]
+fn an_approval_is_kept_before_github_confirms_the_checks() {
+    for blocked in [
+        Blocked::Pending,
+        Blocked::TakenOver,
+        Blocked::Draft(Draft::CheckFailed, "red".into()),
+    ] {
+        let setup = Setup::new();
+        setup.until_reviewed();
+        setup.world.state().blocked = vec![blocked.clone(), Blocked::Behind];
+        setup.world.state().moved = 1;
+        setup.drive();
+        assert_eq!(approvals_kept(&setup), 0);
+        match blocked {
+            Blocked::Pending => {
+                assert_eq!(setup.item().stage, Stage::Reviewing);
+                assert!(!setup.world.state().verdicts.contains_key("c1+"));
+            }
+            Blocked::TakenOver => assert_eq!(setup.world.state().asked[2], "two reviews c1+"),
+            _ => assert_eq!(setup.world.state().drafts, 2),
+        }
+    }
+}
+
+#[test]
+fn an_approval_survives_a_failed_local_check_and_a_new_draft_of_the_same_patch() {
+    let setup = Setup::new();
+    setup.until_reviewed();
+    setup.world.state().blocked = vec![Blocked::Behind];
+    setup.world.state().moved = 1;
+    setup.world.state().checks.push(Err(Failure {
+        fault: Fault::Draft(Draft::CheckFailed),
+        detail: "red".into(),
+    }));
+    setup.drive();
+    assert_eq!(approvals_kept(&setup), 0);
+    assert_eq!(setup.world.state().asked.last().unwrap(), "two reviews c2");
+    assert!(!setup.world.state().verdicts.contains_key("c1+"));
+}
+
+#[test]
+fn an_approval_excuses_a_workflow_from_review_after_a_catch_up() {
+    let setup = Setup::new();
+    setup.until_reviewed();
+    setup.world.state().blocked = vec![Blocked::Behind];
+    setup.world.state().moved = 1;
+    assert_eq!(setup.engine().step(&id()).unwrap(), Next::Again);
+    setup.world.state().held = vec![".github/workflows/ci.yml".into()];
+    setup.until_reviewed();
+    assert_eq!(setup.world.state().asked[2], "two reviews c1+");
+    assert_eq!(approvals_kept(&setup), 0);
+}
+
+#[test]
+fn an_approval_is_kept_when_main_changes_the_context_of_the_patch() {
+    let setup = Setup::new();
+    setup.until_reviewed();
+    setup.world.state().blocked = vec![Blocked::Behind];
+    setup.world.state().moved = 1;
+    setup.world.state().changed_context = true;
+    setup.drive();
+    assert_eq!(setup.world.state().asked[2], "two reviews c1+");
+    assert_eq!(approvals_kept(&setup), 0);
+}
+
+#[test]
+fn an_approval_follows_the_same_patch_pushed_by_somebody_else() {
+    let setup = Setup::new();
+    setup.world.state().issues.clear();
+    for head in ["p1", "p2"] {
+        let mut offered = offer(head, "1");
+        offered.follow = true;
+        setup.world.state().offer = Some(offered);
+        setup.drive();
+    }
+    assert_eq!(setup.world.state().asked, ["three reviews p1", "three reviews p2"]);
+    assert_eq!(approvals_kept(&setup), 0);
 }
 
 #[test]

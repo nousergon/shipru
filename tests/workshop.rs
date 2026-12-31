@@ -1262,6 +1262,31 @@ fn a_push_over_the_work_of_someone_else() {
 }
 
 #[test]
+fn a_patch_id_counts_unrelated_edits_or_misses_changed_context() {
+    let setup = Setup::new("", "");
+    let origin = &setup.shop.source.0;
+    git(origin, &["checkout", "-qb", "shipru/test"]);
+    setup.publish("kept.txt", "one\ntwo\nthree\n");
+    let head = git(origin, &["rev-parse", "HEAD"]);
+    git(origin, &["checkout", "-q", "main"]);
+    let repo = Repo::open(&setup.shop.dir, setup.id.repo()).unwrap();
+    let remote = setup.shop.source.remote(setup.id.repo()).unwrap();
+    let patch = |head: &str| setup.shop.patch_id(&setup.id, head).unwrap().unwrap();
+    let base = repo.fetch(&remote).unwrap();
+    assert_eq!(repo.patch_id(&base).unwrap(), None);
+    let before = patch(head.trim());
+    let merge = |head: &str| {
+        let base = repo.fetch(&remote).unwrap();
+        repo.catch_up(&setup.id.key(), head, &base).unwrap().unwrap()
+    };
+    setup.publish("old.txt", "new\n");
+    let caught = merge(head.trim());
+    assert_eq!(patch(&caught), before);
+    setup.publish("kept.txt", "changed\ntwo\n");
+    assert_ne!(patch(&merge(&caught)), before);
+}
+
+#[test]
 fn a_reviewed_change_that_catches_up_without_the_newest_code_or_over_it() {
     let setup = Setup::new("echo ours > draft.txt", "Done");
     let head = setup.written().head;

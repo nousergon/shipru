@@ -202,6 +202,7 @@ fn an_event_that_can_not_happen_is_written_anyway() {
     drafting(&path);
     let mut ledger = Ledger::open(&path).unwrap();
     let approved = Event::Approved {
+        patch: None,
         head: "a".into(),
         by: "two".into(),
     };

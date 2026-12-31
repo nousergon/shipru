@@ -57,11 +57,18 @@ pub enum Event {
     /// The project's check passed on this commit.
     CheckPassed { head: String },
     /// A reviewer passed this commit.
-    Approved { head: String, by: String },
+    Approved {
+        head: String,
+        by: String,
+        /// Older approvals and reviews without a reusable patch have none.
+        #[serde(default)]
+        patch: Option<String>,
+    },
+    /// Only Shipru's catch-ups separate this checked commit from the one the reviewer read.
+    ApprovalKept { head: String, patch: String },
     /// The user's settings ask for no review of this commit.
     ReviewSkipped { head: String, why: Unreviewed },
-    /// The newest code was merged into a reviewed change, because GitHub takes only changes that have it.
-    /// It is a new commit, so it is checked and reviewed again.
+    /// The newest code was merged in by Shipru. The new commit must pass the checks again.
     CaughtUp { head: String },
     /// Whether this commit needs a person to merge it changed.
     MergeWait { head: String, waits_for_person: bool },
