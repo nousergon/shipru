@@ -60,10 +60,9 @@ impl Setup {
             places: vec![],
             env: env.to_vec(),
             hosts: vec![],
-            files: vec![],
+            pi: None,
             sign_in: None,
             knows_cost: true,
-            is_pi: false,
             is_claude: false,
         };
         let project = Project {

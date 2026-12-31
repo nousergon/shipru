@@ -131,7 +131,7 @@ fn a_model_that_can_reach_more_than_its_router() {
     let Program {
         hosts,
         env,
-        files,
+        pi,
         knows_cost,
         ..
     } = &shop.programs["deepseek"];
@@ -141,6 +141,8 @@ fn a_model_that_can_reach_more_than_its_router() {
     };
     assert_eq!(*hosts, [router]);
     assert_eq!(*env, [("ROUTER_KEY".into(), "the ROUTER_KEY".into())]);
+    let (router, price) = pi.as_ref().unwrap();
+    let files = shipru::pi::files(router, "deepseek", "m", *price, None);
     assert!(files.iter().all(|(_, text)| !text.contains("the ROUTER_KEY")));
     assert!(!knows_cost, "a cost of zero was believed");
     assert!(shop.projects.contains_key("owner/name"));
