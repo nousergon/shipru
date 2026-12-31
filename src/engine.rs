@@ -438,6 +438,26 @@ impl Shutdown {
     }
 }
 
+enum BeforePush {
+    Workflow,
+    Held,
+}
+
+struct Hold {
+    head: String,
+    issue: Issue,
+    answer: Result<Vec<String>, Failure>,
+}
+
+impl Hold {
+    fn matches(&self, head: &str, issue: &Issue) -> bool {
+        self.head == head
+            && self.issue.title == issue.title
+            && self.issue.body == issue.body
+            && self.issue.labels == issue.labels
+    }
+}
+
 pub struct Engine<H, W> {
     ledger: Mutex<Ledger>,
     hub: H,
@@ -448,6 +468,8 @@ pub struct Engine<H, W> {
     resting: Mutex<Resting>,
     /// The sessions now running with a budget: how many each agent has, and what they may still cost together.
     held: Mutex<HashMap<String, (usize, u64)>>,
+    /// Keep the hold through pending checks and review until the first landing check.
+    holds: Mutex<HashMap<ItemId, Hold>>,
     /// The labels of all that waits, by place, each from the last look that worked: a new priority counts at once.
     labels: Mutex<Labels>,
 }
@@ -493,6 +515,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             alerts,
             resting: Mutex::default(),
             held: Mutex::default(),
+            holds: Mutex::default(),
             labels: Mutex::default(),
         }
     }
@@ -784,6 +807,9 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         };
         match result {
             Ok(next) => {
+                if next == Next::Finished {
+                    lock(&self.holds).remove(id);
+                }
                 lock(&self.resting).0.remove(&id.to_string());
                 Ok(next)
             }
@@ -893,7 +919,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             if !self.can_review(item, head) {
                 return self.stop(id, item, StopReason::TurnedDown);
             }
-            return self.review(id, item, &offer.issue, head, false);
+            return self.review(id, item, &offer.issue, head, None);
         }
         let mark = match (&item.base, &item.base_change) {
             (Some(base), Some(change)) => format!("review-{}-{head}-{base}-{change}", item.label),
@@ -1152,13 +1178,22 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 self.record(id, &Event::CheckPassed { head: head.to_owned() })?;
                 Ok(Next::Again)
             }
-            Stage::Reviewing if item.no_change => self.review(id, item, &issue, head, false),
+            Stage::Reviewing if item.no_change => self.review(id, item, &issue, head, None),
             Stage::Reviewing => {
                 if pull.is_some_and(|pull| pull.state == PullState::Closed) {
                     return self.stop(id, item, StopReason::TakenOver);
                 }
                 let workflows = self.changes_workflows(id, head)?;
-                if !workflows {
+                let hold = (self.skips_review(&issue) == Some(Unreviewed::Label)).then(|| self.hold(id, &issue, head));
+                let before = match &hold {
+                    _ if workflows => Some(BeforePush::Workflow),
+                    None => None,
+                    Some(Ok(reasons)) if reasons.is_empty() => None,
+                    // An unsuccessful lookup cannot excuse a review either.
+                    Some(_) => Some(BeforePush::Held),
+                };
+                let mut pending = false;
+                if before.is_none() {
                     issue.pull = self.publish(id, &issue, head, false)?;
                     if issue.pull.is_none() {
                         return self.stop(id, item, StopReason::TakenOver);
@@ -1169,11 +1204,26 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                             return Err(Interrupted::Failed(Failure { fault, detail }, None));
                         }
                         Some(Blocked::Behind) => return self.catch_up(id, item, head),
-                        Some(Blocked::Pending) => return Ok(Next::Later),
+                        Some(Blocked::Pending) => pending = true,
                         Some(Blocked::TakenOver) | None => {}
                     }
                 }
-                self.review(id, item, &issue, head, workflows)
+                let next = if pending {
+                    Next::Later
+                } else {
+                    self.review(id, item, &issue, head, before)?
+                };
+                if next != Next::Finished
+                    && let Some(answer) = hold
+                {
+                    let hold = Hold {
+                        head: head.to_owned(),
+                        issue,
+                        answer,
+                    };
+                    lock(&self.holds).insert(id.clone(), hold);
+                }
+                Ok(next)
             }
             Stage::Landing if item.no_change => self.already_done(id, item, head),
             Stage::Landing => {
@@ -1181,14 +1231,19 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 let closed = pull.as_ref().is_some_and(|pull| pull.state == PullState::Closed);
                 let shown = pull.as_ref().map(|pull| pull.head.clone());
                 let Some(pull) = pull.filter(|pull| !closed && pull.head == head) else {
-                    if !closed && self.changes_workflows(id, head)? && self.publish(id, &issue, head, true)?.is_some() {
-                        return Ok(Next::Later);
-                    }
                     // For minutes after a push, GitHub may show the commit before it, or no pull request yet.
                     let ours = match &shown {
                         Some(shown) => self.ledger().has_head(id, shown)?,
                         None => true,
                     };
+                    let workflows = !closed && self.changes_workflows(id, head)?;
+                    let held = item.waits_for_person && matches!(item.review, Some(Review::By(_)));
+                    if !closed && (workflows || ours && held) {
+                        if self.publish(id, &issue, head, workflows)?.is_none() {
+                            return self.stop(id, item, StopReason::TakenOver);
+                        }
+                        return Ok(Next::Later);
+                    }
                     if ours && !closed {
                         if !self.let_go(id, item)? {
                             return Ok(Next::Again);
@@ -1202,7 +1257,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                     }
                     return self.stop(id, item, StopReason::TakenOver);
                 };
-                let held = self.workshop.held(id, &issue, head).map(|mut held| {
+                let held = self.hold(id, &issue, head).map(|mut held| {
                     // A stranger may have taken out what asked for a person.
                     use shipru_core::Issue::{ChangedAfterLabel, LabelledByStranger};
                     let stranger = issue
@@ -1260,7 +1315,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                         self.hub.write_verdict(id, head, &text, &issue.labels).map(|()| true)
                     },
                 )?;
-                let held = held.map_err(|failure| Interrupted::Failed(failure, None))?;
+                let held = held.map_err(|mut failure| {
+                    failure.detail = "Could not check who may merge in Workshop::held".into();
+                    Interrupted::Failed(failure, None)
+                })?;
                 let blocked = self.blocked(id, head)?.filter(|why| *why != Blocked::Pending);
                 // What comes next is another commit, and GitHub would merge that one before anyone reviewed it.
                 if blocked.is_some() && !self.let_go(id, item)? {
@@ -1286,7 +1344,12 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                     } else {
                         format!(", because of this:\n\n- `{}`", held.join("`\n- `"))
                     };
-                    let text = format!("This is reviewed and ready, but only a person may merge it{because}");
+                    let status = if reviewed {
+                        "This is reviewed and ready"
+                    } else {
+                        "Shipru skipped review"
+                    };
+                    let text = format!("{status}, but only a person may merge it{because}");
                     let told = || self.hub.has_comment(id, &mark);
                     self.once(id, Action::Comment, told, || {
                         self.hub.hand_over(id)?;
@@ -1419,9 +1482,15 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         Ok(Next::Again)
     }
 
-    /// `must` says that nothing excuses this change from a review.
-    fn review(&self, id: &ItemId, item: &Item, issue: &Issue, head: &str, must: bool) -> Result<Next, Interrupted> {
-        let skips = self.skips_review(issue).filter(|_| !must);
+    fn review(
+        &self,
+        id: &ItemId,
+        item: &Item,
+        issue: &Issue,
+        head: &str,
+        before: Option<BeforePush>,
+    ) -> Result<Next, Interrupted> {
+        let skips = self.skips_review(issue).filter(|_| before.is_none());
         let unready = match skips {
             Some(Unreviewed::Label) if issue.offered => {
                 Some("A change with this label needs no review. To ask for one, give it another complexity.".into())
@@ -1526,13 +1595,20 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         };
         match verdict? {
             Verdict::Pass => {
-                self.record(
-                    id,
-                    &Event::Approved {
+                let approved = Event::Approved {
+                    head: head.to_owned(),
+                    by: reviewer.name.clone(),
+                };
+                if let Some(BeforePush::Held) = before {
+                    // A restart between approval and the push must still publish this change.
+                    let wait = Event::MergeWait {
                         head: head.to_owned(),
-                        by: reviewer.name.clone(),
-                    },
-                )?;
+                        waits_for_person: true,
+                    };
+                    self.record_both(id, &approved, &wait)?;
+                } else {
+                    self.record(id, &approved)?;
+                }
                 Ok(Next::Again)
             }
             Verdict::Fail { findings } if findings.is_empty() => failed(
@@ -1661,6 +1737,14 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         // If no session ran, the agent had no part in the failure.
         let agent = ran.then(|| agent.to_owned());
         session.result.map_err(|failure| Interrupted::Failed(failure, agent))
+    }
+
+    fn hold(&self, id: &ItemId, issue: &Issue, head: &str) -> Result<Vec<String>, Failure> {
+        let hold = lock(&self.holds).remove(id);
+        match hold {
+            Some(hold) if hold.matches(head, issue) => hold.answer,
+            _ => self.workshop.held(id, issue, head),
+        }
     }
 
     fn skips_review(&self, issue: &Issue) -> Option<Unreviewed> {
