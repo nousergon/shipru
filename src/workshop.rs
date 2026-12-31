@@ -29,6 +29,7 @@ use crate::{
     git::{Extra, Remote, Repo, WORKFLOWS},
     pi, report,
     sandbox::{Host, Net, Output, Sandbox, room_left},
+    trace,
 };
 
 /// GitHub runs a workflow as soon as it is pushed, so this review is all that stands before that.
@@ -162,6 +163,7 @@ pub trait Source: Sync {
 }
 
 pub struct Shop<S> {
+    pub trace_store: Option<trace::Store>,
     pub dir: PathBuf,
     /// Where what the projects download is kept. Only what installs the default branch's packages, now or as it once was,
     /// may share it, because everything that runs for the project trusts it.
@@ -279,10 +281,11 @@ impl<S: Source> Workshop for Shop<S> {
             secrets.extend(self.secrets(id, writer, Role::Writer, &room));
             further(rules, &Self::answers(answers, &secrets), answers.len())
         };
-        let (work, answer) = self.ask(id, writer, &room, prompt, (Role::Writer, &further), budget);
+        let (mut work, answer) = self.ask(id, writer, &room, prompt, (Role::Writer, &further), budget);
         let mut secrets = secrets.into_inner();
         secrets.extend(self.secrets(id, writer, Role::Writer, &room));
         let answer = answer.map_err(|failure| Self::hide_refusal(failure, &secrets));
+        let mut commit = base.clone();
         let result = answer.and_then(|(text, answers)| {
             let answered = |change| Change {
                 answers: Self::answers(&answers, &secrets),
@@ -293,6 +296,7 @@ impl<S: Source> Workshop for Shop<S> {
             let change = repo.change(&default, head.clone().unwrap_or_else(|| base.clone()))?;
             // A commit that undoes the whole draft still changes where the next attempt starts.
             if let Some(head) = &head {
+                commit.clone_from(head);
                 if let Some(problem) = Self::forbidden(&repo, &secrets, &base, head, self.project(id)?.workflows)? {
                     return Err(Failure {
                         fault: Fault::Draft(Draft::Forbidden),
@@ -329,6 +333,12 @@ impl<S: Source> Workshop for Shop<S> {
                 }),
             }
         });
+        let head = result.as_ref().map_or(commit.as_str(), |change| change.head.as_str());
+        let outcome = result
+            .as_ref()
+            .map(|change| if change.files == 0 { "already_done" } else { "written" })
+            .map_err(|failure| failure.fault);
+        self.save(&room, &mut work, (id, issue.pull, head), outcome, secrets);
         Session { work, result }
     }
 
@@ -481,6 +491,12 @@ impl<S: Source> Workshop for Shop<S> {
                 Verdict::Fail { findings } => u32::try_from(findings.len()).unwrap_or(u32::MAX),
             });
         }
+        let outcome = match &result {
+            Ok(Verdict::Pass) => Ok("pass"),
+            Ok(Verdict::Fail { .. }) => Ok("fail"),
+            Err(failure) => Err(failure.fault),
+        };
+        self.save(&room, &mut work, (id, issue.pull, head), outcome, secrets);
         Session { work, result }
     }
 
@@ -730,6 +746,26 @@ impl<S: Source> Shop<S> {
 
     fn hide(&self, id: &ItemId, text: &str) -> String {
         Self::redact(text, &self.values(id))
+    }
+
+    fn save(
+        &self,
+        room: &Room,
+        work: &mut Option<Work>,
+        item: (&ItemId, Option<u64>, &str),
+        outcome: Result<&str, Fault>,
+        mut secrets: Vec<String>,
+    ) {
+        if let (Some(store), Some(work), Some(recording)) = (&self.trace_store, work, room.recording.take()) {
+            // A tool can print a single credential from a JSON provider configuration.
+            let mut values = Vec::new();
+            for value in secrets.iter().filter_map(|text| serde_json::from_str(text).ok()) {
+                words(&value, &mut values);
+            }
+            secrets.extend(values.into_iter().filter(|s| s.len() >= SECRET));
+            let redact = |text: &str| Self::redact(text, &secrets);
+            work.trace = Some(room.context.save(store, &recording, work, item, outcome, redact));
+        }
     }
 
     fn redact(text: &str, secrets: &[String]) -> String {
@@ -1015,6 +1051,20 @@ impl<S: Source> Shop<S> {
         let mut env = self.env(id);
         env.extend(program.env_for(&job.1));
         env.push(job);
+        let parent = room.context.parent();
+        env.push((crate::trace::TRACEPARENT_ENV.into(), parent.clone()));
+        let custom = crate::config::CUSTOM_HEADERS;
+        if let Some((_, headers)) = env.iter_mut().rfind(|(key, _)| key == custom) {
+            let keep = |line: &&str| {
+                !line
+                    .split_once(':')
+                    .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case(crate::trace::TRACEPARENT))
+            };
+            let header = format!("{}: {parent}", crate::trace::TRACEPARENT);
+            let mut lines: Vec<_> = headers.lines().filter(keep).collect();
+            lines.push(&header);
+            *headers = lines.join("\n");
+        }
         // Claude Code reads the file that this names. Pi's settings name it too, and Codex keeps keys back by itself.
         let forget = room.home.join(FORGET);
         env.push(("CLAUDE_ENV_FILE".into(), forget.to_string_lossy().into_owned()));
@@ -1039,6 +1089,7 @@ impl<S: Source> Shop<S> {
             (&program.review_mode, self.limits.review)
         };
         let ask = Ask {
+            record: self.trace_store.is_some(),
             command: &program.command,
             further,
             mode: mode.as_deref(),
@@ -1058,6 +1109,7 @@ impl<S: Source> Shop<S> {
         if !heard.started && heard.interrupted {
             return (None, result);
         }
+        room.recording.replace(heard.recording);
         let Heard {
             program: told,
             tokens,
@@ -1065,6 +1117,7 @@ impl<S: Source> Shop<S> {
             ..
         } = heard;
         let work = Work {
+            trace: None,
             role,
             agent: shipru_core::Agent {
                 name: name.to_owned(),
@@ -1198,6 +1251,8 @@ fn size(folder: &Path) -> io::Result<u64> {
 
 /// Two folders for one step, deleted when it ends.
 struct Room {
+    context: trace::Context,
+    recording: RefCell<Option<trace::Recording>>,
     root: PathBuf,
     code: PathBuf,
     home: PathBuf,
@@ -1212,6 +1267,8 @@ impl Room {
         // One may be left from before a crash.
         gone(&root).map_err(no_room)?;
         let room = Self {
+            context: trace::Context::new(),
+            recording: RefCell::default(),
             code: root.join("code"),
             home: root.join("home"),
             root,

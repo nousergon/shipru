@@ -3,11 +3,14 @@ always passes, and Codex's only if its commands could read that file. Prints its
 
 import http.server
 import json
+import re
 
 
 class Model(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         asked = self.rfile.read(int(self.headers["Content-Length"])).decode()
+        if not re.fullmatch(r"00-[0-9a-f]{32}-[0-9a-f]{16}-01", self.headers.get("traceparent", "")):
+            return self.send_error(400)
         if self.path.endswith("/responses"):
             return self.codex(json.loads(asked)["input"])
         if self.headers["Authorization"] != "Bearer made-up":
