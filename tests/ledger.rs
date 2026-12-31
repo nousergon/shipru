@@ -320,6 +320,7 @@ fn writes_until_killed() {
                 &Event::Settled {
                     action: Action::Push,
                     done: true,
+                    pull: None,
                 },
             )
             .unwrap();

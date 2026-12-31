@@ -74,6 +74,7 @@ Missing reports are excluded. Even a zero sum cannot tell you what unreported wo
 - `waits_for_person` flags a landing commit that needs a person to merge it. It is false without a recorded wait for that commit.
 - `ended` records when it finished.
 - `offered` flags outside review requests.
+- `pull` is the number of the pull request Shipru opened or was asked to review, or `null` if unknown. Older issue rounds use the number recorded when the verdict was delivered.
 - `stage` names the latest step. `why` explains a stop.
 - `trouble` names the latest unresolved fault of ours.
 - `tries` counts consecutive failures of ours without progress.
