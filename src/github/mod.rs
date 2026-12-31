@@ -389,6 +389,12 @@ impl Github {
             .collect()
     }
 
+    /// One that was deleted or moved, or that names another repository by now, is as good as closed.
+    fn tracked_issue(&self, id: &ItemId) -> Result<Option<IssueNode>, Trouble> {
+        let issue = self.look(id)?.issue;
+        Ok(issue.filter(|issue| self.id(id.tracker(), issue).as_ref() == Some(id)))
+    }
+
     fn problem(&self, id: &ItemId, issue: &IssueNode) -> Result<Option<shipru_core::Issue>, Trouble> {
         let Some(label) = issue.label(&self.labels.ready) else {
             return Ok(None);
@@ -470,9 +476,7 @@ impl Github {
 
     fn describe(&self, node: IssueNode, problem: Option<shipru_core::Issue>) -> Issue {
         Issue {
-            label: node
-                .label(&self.labels.ready)
-                .map(|event| format!("{} {}", event.created_at, event.id)),
+            label: node.label(&self.labels.ready).map(Happened::key),
             title: node.title,
             body: node.body,
             labels: node.labels.nodes.into_iter().map(|label| label.name).collect(),
@@ -580,7 +584,7 @@ impl Github {
             }
             let closes = node.closes.nodes.into_iter().map(|issue| issue.url).collect();
             let issue = Issue {
-                label: Some(format!("{} {}", event.created_at, event.id)),
+                label: Some(event.key()),
                 title: node.title,
                 body,
                 labels: node.labels.nodes.into_iter().map(|label| label.name).collect(),
@@ -729,13 +733,53 @@ impl Hub for &Github {
     }
 
     fn issue(&self, id: &ItemId) -> Result<Issue, Trouble> {
-        let issue = self.look(id)?.issue;
-        // One that was deleted or moved, or that names another repository by now, is as good as closed.
-        let Some(issue) = issue.filter(|issue| self.id(id.tracker(), issue).as_ref() == Some(id)) else {
+        let Some(issue) = self.tracked_issue(id)? else {
             return Ok(Issue::default());
         };
         let problem = self.problem(id, &issue)?;
         Ok(self.describe(issue, problem))
+    }
+
+    fn end_request(&self, id: &ItemId, label: &str) -> Result<(), Trouble> {
+        if id.tracker().starts_with(LINEAR) {
+            return Ok(());
+        }
+        let Some(issue) = self.tracked_issue(id)? else {
+            return Ok(());
+        };
+        let ready = &self.labels.ready;
+        if issue.state != "OPEN" || !has_label(ready, &issue.labels) {
+            return Ok(());
+        }
+        let before = issue.labelling(ready)?;
+        if before.key() != label {
+            return Ok(());
+        }
+        let token = self.token(id.tracker(), Purpose::Talk)?;
+        let name: String = url::form_urlencoded::byte_serialize(ready.as_bytes()).collect();
+        let name = name.replace('+', "%20");
+        let path = format!("/repos/{}/issues/{}/labels/{name}", id.tracker(), id.number());
+        self.http.delete(&token, &path)?;
+
+        // GitHub deletes by name. A new request between the look and the DELETE goes with it.
+        let Some(after) = self.look(id)?.issue else {
+            return Ok(());
+        };
+        let latest = after.labelling(ready)?;
+        if latest.created_at < before.created_at {
+            return Err(trouble(Ours::Unreachable, "GitHub returned stale label events".into()));
+        }
+        if !has_label(ready, &after.labels) && latest.id != before.id {
+            let mark = format!("lost-{}", latest.id);
+            if !self.has_comment(id, &mark)? {
+                self.comment(
+                    id,
+                    &mark,
+                    "Shipru took off the ready label just as you put it back. Please add it again.",
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn pushed(&self, id: &ItemId) -> Result<Option<String>, Trouble> {
@@ -1365,12 +1409,23 @@ struct Happened {
 }
 
 impl Happened {
+    fn key(&self) -> String {
+        format!("{} {}", self.created_at, self.id)
+    }
+
     fn is(&self, kind: &str) -> bool {
         self.kind == kind
     }
 }
 
 impl IssueNode {
+    // Removing a label leaves its event in the timeline.
+    fn labelling(&self, name: &str) -> Result<&Happened, Trouble> {
+        last_labelling(name, &self.timeline_items)
+            .filter(|event| !event.id.is_empty() && !event.created_at.is_empty())
+            .ok_or_else(|| trouble(Ours::Unreachable, "GitHub returned incomplete label events".into()))
+    }
+
     fn label(&self, name: &str) -> Option<&Happened> {
         labelled(name, &self.labels, &self.timeline_items)
     }
@@ -1386,10 +1441,24 @@ fn branch_item(pull: &ItemId, key: &str) -> Option<ItemId> {
 
 /// The latest act of putting a label on, if it is still on.
 fn labelled<'a>(name: &str, labels: &Nodes<Name>, happened: &'a Nodes<Happened>) -> Option<&'a Happened> {
-    let on = |label: &Name| label.name.eq_ignore_ascii_case(name);
-    labels.nodes.iter().find(|label| on(label))?;
-    let mut events = happened.nodes.iter().rev();
-    events.find(|event| event.is("LabeledEvent") && event.label.as_ref().is_some_and(on))
+    if !has_label(name, labels) {
+        return None;
+    }
+    last_labelling(name, happened)
+}
+
+fn has_label(name: &str, labels: &Nodes<Name>) -> bool {
+    labels.nodes.iter().any(|label| label.name.eq_ignore_ascii_case(name))
+}
+
+fn last_labelling<'a>(name: &str, happened: &'a Nodes<Happened>) -> Option<&'a Happened> {
+    happened.nodes.iter().rev().find(|event| {
+        event.is("LabeledEvent")
+            && event
+                .label
+                .as_ref()
+                .is_some_and(|label| label.name.eq_ignore_ascii_case(name))
+    })
 }
 
 /// What people who may change the repository want otherwise in this commit.

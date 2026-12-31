@@ -58,6 +58,15 @@ impl Http {
         self.read(path, signed(request, token).send_json(body))
     }
 
+    pub(super) fn delete(&self, token: &str, path: &str) -> Result<(), Trouble> {
+        let request = self.agent.delete(format!("{}{path}", self.api));
+        let answer = signed(request, token).call();
+        if answer.as_ref().is_ok_and(|response| response.status() == 404) {
+            return Ok(());
+        }
+        self.answered(path, answer).map(drop)
+    }
+
     pub(super) fn graphql(&self, token: &str, query: &str, variables: &Value) -> Result<Value, Trouble> {
         let mut answer = self.post(token, "/graphql", &json!({ "query": query, "variables": variables }))?;
         // It answers part of a question and lists what it couldn't. A missing issue is one of those.

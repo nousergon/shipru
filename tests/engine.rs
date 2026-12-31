@@ -92,6 +92,8 @@ struct State {
     dark: bool,
     /// The issue can be listed, but its details cannot be read.
     no_issue: bool,
+    fail_end_request: bool,
+    relabel_before_removal: Option<String>,
     /// The operator's program: what it got, whether there is one, and whether it fails.
     told: Vec<Told>,
     tells: bool,
@@ -186,6 +188,22 @@ impl Hub for &World {
             } else {
                 Ok(s.issues[id].clone())
             }
+        })
+    }
+    fn end_request(&self, id: &ItemId, label: &str) -> Result<(), Trouble> {
+        self.call(|s| {
+            let issue = s.issues.get_mut(id).unwrap();
+            if let Some(new) = s.relabel_before_removal.take() {
+                issue.label = Some(new);
+            }
+            if issue.open && issue.label.as_deref() == Some(label) {
+                if std::mem::take(&mut s.fail_end_request) {
+                    return Err(REFUSED);
+                }
+                issue.label = None;
+                issue.labels.retain(|name| name != "ready");
+            }
+            Ok(())
         })
     }
     fn offers(&self, place: &str) -> Result<Vec<(ItemId, Offer)>, Trouble> {
@@ -2285,6 +2303,65 @@ fn an_issue_stops_for_an_unknown_former_writer_although_anyone_may_review_it() {
     setup.world.state().issues.get_mut(&id()).unwrap().labels = vec!["small".into()];
     setup.drive();
     assert_eq!(setup.item().stage, Stage::Landed);
+}
+
+fn stopped_issue() -> Setup {
+    let mut setup = Setup::new();
+    setup.settings.reviewers.clear();
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Stopped);
+    setup
+}
+
+#[test]
+fn taking_the_label_off_a_stopped_issue_counts_as_a_withdrawal() {
+    let setup = stopped_issue();
+    let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+    let counts = || {
+        let total = Metrics::of(&reader.entries().unwrap(), 0, 0).total;
+        (total.stopped, total.withdrawn)
+    };
+    assert_eq!(counts(), (1, 0));
+    setup.drive();
+    assert_eq!(setup.world.state().issues[&id()].label, None);
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Stopped);
+    assert_eq!(counts(), (1, 0));
+
+    {
+        let mut state = setup.world.state();
+        let issue = state.issues.get_mut(&id()).unwrap();
+        issue.body = "A smaller change".into();
+        issue.label = Some("2".into());
+        issue.labels.push("ready".into());
+    }
+    setup.engine().admit().unwrap();
+    assert_eq!(setup.item().stage, Stage::Ready);
+    assert_eq!(setup.item().label, "2");
+}
+
+#[test]
+fn a_failed_label_removal_is_forgotten_or_holds_up_the_next_issue() {
+    let setup = stopped_issue();
+    let other = copy_issue(&setup, "acme/app#2", "Another change");
+    setup.world.state().fail_end_request = true;
+    setup.engine().admit().unwrap();
+    assert_eq!(setup.world.state().issues[&id()].label.as_deref(), Some("1"));
+    assert_eq!(setup.item_at(&other).stage, Stage::Ready);
+    setup.engine().admit().unwrap();
+    assert_eq!(setup.world.state().issues[&id()].label, None);
+}
+
+#[test]
+fn a_stop_takes_off_a_label_put_on_after_listing() {
+    let setup = stopped_issue();
+    setup.world.state().relabel_before_removal = Some("2".into());
+    setup.engine().admit().unwrap();
+    assert_eq!(setup.world.state().issues[&id()].label.as_deref(), Some("2"));
+    assert_eq!(setup.item().stage, Stage::Stopped);
+    setup.engine().admit().unwrap();
+    assert_eq!(setup.item().stage, Stage::Ready);
+    assert_eq!(setup.item().label, "2");
 }
 
 #[test]
