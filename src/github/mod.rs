@@ -741,16 +741,15 @@ impl Hub for &Github {
     }
 
     fn end_request(&self, id: &ItemId, label: &str) -> Result<(), Trouble> {
-        if id.tracker().starts_with(LINEAR) {
+        if !self.removes_ready(id) {
             return Ok(());
         }
-        let Some(issue) = self.tracked_issue(id)? else {
+        let ready = &self.labels.ready;
+        let open = |issue: &IssueNode| issue.state == "OPEN";
+        let issue = self.tracked_issue(id)?.filter(open);
+        let Some(issue) = issue.filter(|issue| has_label(ready, &issue.labels)) else {
             return Ok(());
         };
-        let ready = &self.labels.ready;
-        if issue.state != "OPEN" || !has_label(ready, &issue.labels) {
-            return Ok(());
-        }
         let before = issue.labelling(ready)?;
         if before.key() != label {
             return Ok(());
@@ -759,10 +758,12 @@ impl Hub for &Github {
         let name: String = url::form_urlencoded::byte_serialize(ready.as_bytes()).collect();
         let name = name.replace('+', "%20");
         let path = format!("/repos/{}/issues/{}/labels/{name}", id.tracker(), id.number());
-        self.http.delete(&token, &path)?;
+        if !self.http.delete(&token, &path)? {
+            return Ok(());
+        }
 
         // GitHub deletes by name. A new request between the look and the DELETE goes with it.
-        let Some(after) = self.look(id)?.issue else {
+        let Some(after) = self.tracked_issue(id)?.filter(open) else {
             return Ok(());
         };
         let latest = after.labelling(ready)?;
@@ -772,11 +773,7 @@ impl Hub for &Github {
         if !has_label(ready, &after.labels) && latest.id != before.id {
             let mark = format!("lost-{}", latest.id);
             if !self.has_comment(id, &mark)? {
-                self.comment(
-                    id,
-                    &mark,
-                    "Shipru took off the ready label just as you put it back. Please add it again.",
-                )?;
+                self.comment(id, &mark, "Shipru removed your new ready label. Please add it again.")?;
             }
         }
         Ok(())
@@ -1129,13 +1126,12 @@ impl Hub for &Github {
                 id.number()
             );
             let answer = self.http.get(&token, &path)?;
-            let comments = answer.as_array().map(Vec::as_slice).unwrap_or_default();
-            if comments.iter().any(|comment| {
-                comment["body"]
-                    .as_str()
-                    .is_some_and(|body| body.contains(&hidden(mark)))
-            }) {
-                return Ok(true);
+            let incomplete = || trouble(Ours::Unreachable, "GitHub returned incomplete comments".into());
+            let comments = answer.as_array().ok_or_else(incomplete)?;
+            for comment in comments {
+                if comment["body"].as_str().ok_or_else(incomplete)?.contains(&hidden(mark)) {
+                    return Ok(true);
+                }
             }
             if comments.len() < 100 {
                 break;
@@ -1452,13 +1448,9 @@ fn has_label(name: &str, labels: &Nodes<Name>) -> bool {
 }
 
 fn last_labelling<'a>(name: &str, happened: &'a Nodes<Happened>) -> Option<&'a Happened> {
-    happened.nodes.iter().rev().find(|event| {
-        event.is("LabeledEvent")
-            && event
-                .label
-                .as_ref()
-                .is_some_and(|label| label.name.eq_ignore_ascii_case(name))
-    })
+    let on = |label: &Name| label.name.eq_ignore_ascii_case(name);
+    let mut events = happened.nodes.iter().rev();
+    events.find(|event| event.is("LabeledEvent") && event.label.as_ref().is_some_and(on))
 }
 
 /// What people who may change the repository want otherwise in this commit.

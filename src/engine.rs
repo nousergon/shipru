@@ -170,6 +170,9 @@ pub trait Hub: Sync + Visibility {
     /// Every open issue with the ready label in one of them.
     fn ready(&self, place: &str) -> Result<Vec<(ItemId, Issue)>, Trouble>;
     fn issue(&self, id: &ItemId) -> Result<Issue, Trouble>;
+    fn removes_ready(&self, id: &ItemId) -> bool {
+        !id.tracker().starts_with(LINEAR)
+    }
     /// Take the ready label off an open issue only if the same labelling still stands.
     fn end_request(&self, id: &ItemId, label: &str) -> Result<(), Trouble>;
 
@@ -972,6 +975,14 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         self.is_turned_down(item) && item.rejected_words.is_none_or(|known| known == digest(title, body))
     }
 
+    fn retry(&self, id: &ItemId, item: &Item) -> &'static str {
+        if item.offered.is_none() && self.hub.removes_ready(id) {
+            "add the ready label again once it has come off"
+        } else {
+            "remove the label and add it again"
+        }
+    }
+
     fn decline_label(
         &self,
         id: &ItemId,
@@ -981,9 +992,12 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         body: &str,
     ) -> Result<(), Interrupted> {
         let mark = format!("unchanged-{label}");
-        let text = "Reviews turned this design down. A new label alone starts no work. Change the issue title or text \
-                    first, then add the label again.";
-        self.comment_once(id, &mark, text)?;
+        let retry = self.retry(id, item);
+        let text = format!(
+            "Reviews turned this design down. A new label alone starts no work. Change the issue title or text \
+             first, then {retry}."
+        );
+        self.comment_once(id, &mark, &text)?;
         let words = Event::RejectedWords {
             digest: digest(title, body),
             label,
@@ -1426,7 +1440,8 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         if let Some(lacks) = unready {
             let why = StopReason::Unready;
             let mark = format!("unready-{}-{head}", item.label);
-            return self.say_stop(id, item, why, &mark, &explain(item, why, &format!(" {lacks}")));
+            let text = explain(self.retry(id, item), why, &format!(" {lacks}"));
+            return self.say_stop(id, item, why, &mark, &text);
         }
         let families = match &item.offered {
             Some(families) => Some(families.clone()),
@@ -1824,7 +1839,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         reason: &str,
     ) -> Result<Next, Interrupted> {
         let why = StopReason::VerdictRefused;
-        let text = explain(item, why, &format!("\n\n{}", refused(reason)));
+        let text = explain(self.retry(id, item), why, &format!("\n\n{}", refused(reason)));
         let mark = format!("verdict-refused-{head}-{pull}");
         self.say_stop(id, item, why, &mark, &text)
     }
@@ -1849,7 +1864,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 "{} refused reviews and {} sessions",
                 item.refusals_ever, item.sessions_ever
             );
-            return self.say_stop(id, item, why, "used-up", &explain(item, why, &counts));
+            return self.say_stop(id, item, why, "used-up", &explain(self.retry(id, item), why, &counts));
         }
         let findings = if why == StopReason::ContentRefused {
             item.content_refused
@@ -1879,7 +1894,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             };
             format!("This version gets no further review.{last}\n\n{instead}")
         } else {
-            explain(item, why, &last)
+            explain(self.retry(id, item), why, &last)
         };
         self.say_stop(id, item, why, &format!("stopped-{}", item.label), &text)
     }
@@ -2056,12 +2071,7 @@ const ANEW: &str = "Reviews turned this version down as often as they may, so an
                     think that a finding is wrong, push nothing, remove the label and add it again: then a reviewer who has \
                     not judged this commit does.";
 
-fn explain(item: &Item, why: StopReason, last: &str) -> String {
-    let retry = if item.offered.is_some() {
-        "remove the label and add it again"
-    } else {
-        "add the label again"
-    };
+fn explain(retry: &str, why: StopReason, last: &str) -> String {
     let (what, next) = match why {
         StopReason::UsedUp => {
             return format!(
@@ -2077,7 +2087,7 @@ fn explain(item: &Item, why: StopReason, last: &str) -> String {
         StopReason::TurnedDown => {
             return format!(
                 "Shipru stopped because reviews turned this design down.{last}\n\nSplit the work or change the issue title \
-                 or text before adding the label again."
+                 or text, then {retry}."
             );
         }
         StopReason::NoAgent => (

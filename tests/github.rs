@@ -1,6 +1,7 @@
 //! What Shipru asks GitHub and makes of the answers, against a stand-in server.
 
 use std::{
+    cell::Cell,
     fs,
     os::unix::fs::PermissionsExt,
     process::Command,
@@ -45,7 +46,12 @@ impl Setup {
                     let what = format!("{} {}", request.method(), request.url());
                     let (status, reply) = answer(&what, &body);
                     asked.lock().unwrap().push((what, body));
-                    let mut response = Response::from_string(reply.to_string()).with_status_code(status);
+                    let text = if status == 204 {
+                        String::new()
+                    } else {
+                        reply.to_string()
+                    };
+                    let mut response = Response::from_string(text).with_status_code(status);
                     if let Some(left) = reply.get("left").and_then(Value::as_str) {
                         response.add_header(Header::from_bytes("x-ratelimit-remaining", left).unwrap());
                     }
@@ -199,42 +205,53 @@ fn a_label_put_back_during_removal_is_lost_without_a_word_or_reported_twice() {
     let before = issue(user("owner"), json!([]), &[]);
     let mut after = before.clone();
     after["labels"]["nodes"] = json!([]);
+    let removed = after.clone();
     // The two events can be in the same second.
     let mut new = before["timelineItems"]["nodes"][0].clone();
     new["id"] = json!("L0");
     after["timelineItems"]["nodes"].as_array_mut().unwrap().push(new);
-    let deleted = Mutex::new(false);
-    let comments = Mutex::new(Vec::new());
-    let setup = Setup::new(
-        SignIn::Token("t".into()),
-        Box::new(move |what, body| match what {
-            "POST /graphql" => {
-                // Replay the same pair of reads for a second poll that saw the old label.
-                let node = if std::mem::take(&mut *deleted.lock().unwrap()) {
-                    &after
-                } else {
-                    &before
-                };
-                (200, json!({"data": {"repository": {}, "tracker": {"issue": node}}}))
-            }
-            "DELETE /repos/o/r/issues/7/labels/ready" => {
-                *deleted.lock().unwrap() = true;
-                (200, json!([]))
-            }
-            "GET /repos/o/r/issues/7/comments?per_page=100&page=1" => (200, json!(*comments.lock().unwrap())),
-            "POST /repos/o/r/issues/7/comments" => {
-                comments.lock().unwrap().push(body.clone());
-                (201, body.clone())
-            }
-            _ => (404, Value::Null),
-        }),
-    );
-    for _ in 0..2 {
-        (&setup.github).end_request(&id(), "2026-01-05T00:00:00Z L1").unwrap();
+    let mut closed = after.clone();
+    closed["state"] = json!("CLOSED");
+    let mut moved = after.clone();
+    moved["body"] = json!("Repo: o/other");
+    let mut present = after.clone();
+    present["labels"] = before["labels"].clone();
+    let delete = "DELETE /repos/o/r/issues/7/labels/ready";
+    for (after, expected) in [(removed, 0), (closed, 0), (moved, 0), (present, 0), (after, 1)] {
+        let before = before.clone();
+        let deleted = Cell::new(false);
+        let comments = Mutex::new(Vec::new());
+        let setup = Setup::new(
+            SignIn::Token("t".into()),
+            Box::new(move |what, body| match what {
+                "POST /graphql" => {
+                    // Replay the same pair of reads for a second poll that saw the old label.
+                    let node = if deleted.replace(false) { &after } else { &before };
+                    (200, json!({"data": {"repository": {}, "tracker": {"issue": node}}}))
+                }
+                path if path == delete => {
+                    deleted.set(true);
+                    (204, Value::Null)
+                }
+                "GET /repos/o/r/issues/7/comments?per_page=100&page=1" => (200, json!(*comments.lock().unwrap())),
+                "POST /repos/o/r/issues/7/comments" => {
+                    comments.lock().unwrap().push(body.clone());
+                    (201, body.clone())
+                }
+                _ => (404, Value::Null),
+            }),
+        );
+        for _ in 0..2 {
+            (&setup.github).end_request(&id(), "2026-01-05T00:00:00Z L1").unwrap();
+        }
+        assert_eq!(setup.requests(delete).len(), 2);
+        let sent = setup.requests("POST /repos/o/r/issues/7/comments");
+        assert_eq!(sent.len(), expected);
+        if let Some(comment) = sent.first() {
+            let body = comment["body"].as_str().unwrap();
+            assert!(body.contains("add it again") && body.contains("<!-- shipru lost-L0 -->"));
+        }
     }
-    let sent = setup.requests("POST /repos/o/r/issues/7/comments");
-    assert_eq!(sent.len(), 1);
-    assert!(sent[0]["body"].as_str().unwrap().contains("add it again"));
 }
 
 #[test]
