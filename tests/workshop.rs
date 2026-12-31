@@ -1262,6 +1262,68 @@ fn a_push_over_the_work_of_someone_else() {
 }
 
 #[test]
+fn a_clean_merge_keeps_approval_despite_a_changed_patch_or_workflow() {
+    let setup = Setup::new("", "");
+    let origin = setup.dir.path().join("origin");
+    setup.publish("kept.txt", "one\ntwo\nthree\nfour\n");
+    git(&origin, &["checkout", "-qb", "shipru/7"]);
+    setup.publish("kept.txt", "ONE\ntwo\nthree\nfour\n");
+    let head = git(&origin, &["rev-parse", "HEAD"]).trim().to_owned();
+    git(&origin, &["checkout", "-q", "main"]);
+    let repo = Repo::open(&setup.shop.dir, "o/r").unwrap();
+    let remote = setup.shop.source.remote("o/r").unwrap();
+    let same = || {
+        let default = repo.fetch(&remote).unwrap();
+        let newer = repo.catch_up("7", &head, &default).unwrap().unwrap();
+        setup.shop.same_patch(&setup.id, &head, &newer)
+    };
+    setup.publish("old.txt", "newer\n");
+    assert!(same());
+    setup.publish("kept.txt", "one\ntwo\nTHREE\nfour\n");
+    assert!(!same());
+    setup.publish("kept.txt", "one\ntwo\nthree\nfour\n");
+    fs::create_dir_all(origin.join(".github/workflows")).unwrap();
+    setup.publish(".github/workflows/a.yml", "new\n");
+    assert!(!same());
+}
+
+#[test]
+fn a_commit_shipru_did_not_make_does_not_keep_an_approval() {
+    let setup = Setup::new("", "");
+    let origin = setup.dir.path().join("origin");
+    setup.publish("kept.txt", "one\ntwo\nthree\nfour\n");
+    git(&origin, &["checkout", "-qb", "shipru/7"]);
+    setup.publish("kept.txt", "ONE\ntwo\nthree\nfour\n");
+    let head = git(&origin, &["rev-parse", "HEAD"]).trim().to_owned();
+    git(&origin, &["checkout", "-q", "main"]);
+    setup.publish("old.txt", "newer\n");
+    let repo = Repo::open(&setup.shop.dir, "o/r").unwrap();
+    let remote = setup.shop.source.remote("o/r").unwrap();
+    let default = repo.fetch(&remote).unwrap();
+    let newer = repo.catch_up("7", &head, &default).unwrap().unwrap();
+    assert!(setup.shop.same_patch(&setup.id, &head, &newer));
+    let tree = git(repo.folder(), &["rev-parse", &format!("{newer}^{{tree}}")])
+        .trim()
+        .to_owned();
+    let theirs = git(
+        repo.folder(),
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &head,
+            "-p",
+            &default,
+            "-m",
+            "Merge the latest code",
+        ],
+    )
+    .trim()
+    .to_owned();
+    assert!(!setup.shop.same_patch(&setup.id, &head, &theirs));
+}
+
+#[test]
 fn a_reviewed_change_that_catches_up_without_the_newest_code_or_over_it() {
     let setup = Setup::new("echo ours > draft.txt", "Done");
     let head = setup.written().head;

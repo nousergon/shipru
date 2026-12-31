@@ -177,6 +177,10 @@ pub trait Hub: Sync {
     fn push(&self, id: &ItemId, head: &str, workflows: bool) -> Result<bool, Trouble>;
 
     fn pull(&self, id: &ItemId) -> Result<Option<Pull>, Trouble>;
+    /// Only an open pull still targeting its original default branch can keep an approval.
+    fn review_base(&self, _id: &ItemId, _head: &str) -> Result<Option<String>, Trouble> {
+        Ok(None)
+    }
     fn open_pull(&self, id: &ItemId, title: &str, text: &str, labels: &[String]) -> Result<(), Trouble>;
 
     /// Whether the operator has a program that wants each verdict.
@@ -240,6 +244,8 @@ pub trait Workshop: Sync {
     fn review(&self, id: &ItemId, issue: &Issue, head: &str, reviewer: &str, budget: Option<u64>) -> Session<Verdict>;
     /// The same change with the newest code merged into it.
     fn catch_up(&self, id: &ItemId, head: &str) -> Result<String, Failure>;
+    /// Whether our clean catch-up left the patch unchanged and touched no workflows.
+    fn same_patch(&self, id: &ItemId, head: &str, newer: &str) -> bool;
     /// How many lines a landed change added, and how many were still there at `then`, in seconds since 1970.
     fn kept(&self, id: &ItemId, commit: &str, then: u64) -> Result<(u32, u32), Trouble>;
     /// What only a person may merge: files in the change, and what a program finds in it or in its issue.
@@ -921,7 +927,13 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                         && let Ok(newer) = self.workshop.catch_up(id, head)
                         && newer != head
                     {
-                        self.record(id, &Event::CaughtUp { head: newer })?;
+                        self.record(
+                            id,
+                            &Event::CaughtUp {
+                                head: newer,
+                                same_patch: false,
+                            },
+                        )?;
                         return Ok(Next::Again);
                     }
                     return Err(Interrupted::Failed(failure, None));
@@ -978,6 +990,18 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                     }
                     return self.stop(id, item, StopReason::TakenOver);
                 };
+                // The base can change between recording the decision and publishing it, including across a restart.
+                if item.reviewed_head.is_some() {
+                    let base = self.review_base(id, head);
+                    if base.as_ref().ok() != Some(&item.base) {
+                        if !self.let_go(id, item)? {
+                            return Ok(Next::Again);
+                        }
+                        base?;
+                        self.record(id, &Event::ApprovalLost { head: head.to_owned() })?;
+                        return Ok(Next::Again);
+                    }
+                }
                 let held = self.workshop.held(id, &issue, head).map(|mut held| {
                     // A stranger may have taken out what asked for a person.
                     use shipru_core::Issue::{ChangedAfterLabel, LabelledByStranger};
@@ -1084,6 +1108,13 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         }
     }
 
+    fn review_base(&self, id: &ItemId, head: &str) -> Result<Option<String>, Trouble> {
+        self.hub.review_base(id, head).map_err(|error| Trouble {
+            what: error.what,
+            detail: "Could not check the pull request base in Engine::review_base".into(),
+        })
+    }
+
     fn blocked(&self, id: &ItemId, head: &str) -> Result<Option<Blocked>, Trouble> {
         self.hub.blocked(id, head).map_err(|error| Trouble {
             what: error.what,
@@ -1100,7 +1131,14 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         if newer == head {
             return Ok(Next::Later);
         }
-        self.record(id, &Event::CaughtUp { head: newer })?;
+        let same_patch = item.can_keep_approval() && self.workshop.same_patch(id, head, &newer);
+        self.record(
+            id,
+            &Event::CaughtUp {
+                head: newer,
+                same_patch,
+            },
+        )?;
         Ok(Next::Again)
     }
 
@@ -1223,6 +1261,15 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             let mark = format!("unready-{}-{head}", item.label);
             return self.say_stop(id, item, why, &mark, &explain(why, &format!(" {lacks}")));
         }
+        let base = if must || item.no_change || item.offered.is_some() {
+            None
+        } else {
+            self.review_base(id, head)?
+        };
+        if item.reviewed_head.is_some() && base.is_some() && item.base == base {
+            self.record(id, &Event::ApprovalKept { head: head.to_owned() })?;
+            return Ok(Next::Again);
+        }
         let families = match &item.offered {
             Some(families) => Some(families.clone()),
             None => self.barred(&self.writers(id, item)?),
@@ -1298,6 +1345,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                     &Event::Approved {
                         head: head.to_owned(),
                         by: reviewer.name.clone(),
+                        base,
                     },
                 )?;
                 Ok(Next::Again)
@@ -1511,7 +1559,11 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 };
                 let did = if item.no_change { "Found" } else { "Written" };
                 let writers = writers.join(" and ");
-                format!("{did} by {writers}. Reviewed and passed by {reviewer}, from {kin}.")
+                let verdict = format!("{did} by {writers}. Reviewed and passed by {reviewer}, from {kin}.");
+                match &item.reviewed_head {
+                    Some(read) => format!("Reviewed {read}. The patch is unchanged. {verdict}"),
+                    None => verdict,
+                }
             }
             Some(Review::Skipped(Unreviewed::Label)) => "Not reviewed. The issue's label says it needs none.".into(),
             Some(Review::Skipped(Unreviewed::Off)) => "Not reviewed. The settings turn review off.".into(),

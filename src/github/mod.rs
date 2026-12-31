@@ -132,7 +132,8 @@ query($owner: String!, $name: String!, $trackerOwner: String!, $tracker: String!
     defaultBranchRef { name }
     ref(qualifiedName: $ref) { target { oid } }
     pullRequests(headRefName: $branch, last: 20) { nodes {
-      id number state headRefOid closedAt isCrossRepository
+      id number state headRefOid closedAt isCrossRepository baseRefName
+      baseChanges: timelineItems(last: 1, itemTypes: [BASE_REF_CHANGED_EVENT]) { totalCount }
       mergeCommit { oid } mergedBy { login } autoMergeRequest { enabledAt } mergeQueueEntry { id }
     } }
   }
@@ -770,6 +771,13 @@ impl Hub for &Github {
         }))
     }
 
+    fn review_base(&self, id: &ItemId, head: &str) -> Result<Option<String>, Trouble> {
+        let at = self.look(id)?;
+        Ok(self
+            .current(&at)
+            .and_then(|pull| pull.review_base(head, at.default_branch_ref.as_ref())))
+    }
+
     fn open_pull(&self, id: &ItemId, title: &str, text: &str, labels: &[String]) -> Result<(), Trouble> {
         let base = self.look(id)?.default_branch_ref.map(|branch| branch.name);
         let pull = json!({ "title": title, "body": text, "head": git::branch(&id.key()), "base": base });
@@ -1247,12 +1255,26 @@ struct PullNode {
     number: u64,
     state: String,
     head_ref_oid: String,
+    base_ref_name: Option<String>,
+    base_changes: Option<Value>,
     closed_at: Option<String>,
     is_cross_repository: bool,
     merge_commit: Option<Commit>,
     merged_by: Option<Login>,
     auto_merge_request: Option<Value>,
     merge_queue_entry: Option<Value>,
+}
+
+impl PullNode {
+    fn review_base(&self, head: &str, default: Option<&Name>) -> Option<String> {
+        let branch = &default?.name;
+        (self.state == "OPEN"
+            && self.head_ref_oid == head
+            && !branch.is_empty()
+            && self.base_ref_name.as_ref() == Some(branch)
+            && self.base_changes.as_ref()?["totalCount"] == 0)
+            .then(|| branch.clone())
+    }
 }
 
 #[derive(Deserialize)]
@@ -1455,6 +1477,22 @@ fn check_page(commit: &Value, after: &mut Option<String>) -> Result<Vec<Check>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_retargeted_pull_keeps_its_approval_even_after_switching_back() {
+        let base = |name: &str, changes: Value| {
+            let pull: PullNode = serde_json::from_value(json!({
+                "id": "P1", "number": 1, "state": "OPEN", "headRefOid": "c1", "isCrossRepository": false,
+                "baseRefName": name, "baseChanges": changes
+            }))
+            .unwrap();
+            pull.review_base("c1", Some(&Name { name: "main".into() }))
+        };
+        assert_eq!(base("main", json!({"totalCount": 0})).as_deref(), Some("main"));
+        assert_eq!(base("other", json!({"totalCount": 0})), None);
+        assert_eq!(base("main", json!({"totalCount": 2})), None);
+        assert_eq!(base("main", Value::Null), None);
+    }
 
     #[test]
     fn a_missing_cursor_hides_the_remaining_checks() {

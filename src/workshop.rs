@@ -494,6 +494,10 @@ impl<S: Source> Workshop for Shop<S> {
         })
     }
 
+    fn same_patch(&self, id: &ItemId, head: &str, newer: &str) -> bool {
+        self.repo(id).is_ok_and(|repo| repo.same_patch(head, newer))
+    }
+
     fn kept(&self, id: &ItemId, commit: &str, then: u64) -> Result<(u32, u32), Trouble> {
         self.update(id)?.0.kept(commit, then)
     }
