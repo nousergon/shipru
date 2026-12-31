@@ -1,6 +1,7 @@
 //! What Shipru asks GitHub and makes of the answers, against a stand-in server.
 
 use std::{
+    cell::Cell,
     fs,
     os::unix::fs::PermissionsExt,
     process::Command,
@@ -31,6 +32,10 @@ struct Setup {
 
 impl Setup {
     fn new(sign_in: SignIn, answer: Answer) -> Self {
+        Self::with_label(sign_in, answer, "ready")
+    }
+
+    fn with_label(sign_in: SignIn, answer: Answer, ready: &str) -> Self {
         let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
         let asked = Asked::default();
         let thread = std::thread::spawn({
@@ -41,7 +46,12 @@ impl Setup {
                     let what = format!("{} {}", request.method(), request.url());
                     let (status, reply) = answer(&what, &body);
                     asked.lock().unwrap().push((what, body));
-                    let mut response = Response::from_string(reply.to_string()).with_status_code(status);
+                    let text = if status == 204 {
+                        String::new()
+                    } else {
+                        reply.to_string()
+                    };
+                    let mut response = Response::from_string(text).with_status_code(status);
                     if let Some(left) = reply.get("left").and_then(Value::as_str) {
                         response.add_header(Header::from_bytes("x-ratelimit-remaining", left).unwrap());
                     }
@@ -56,7 +66,7 @@ impl Setup {
             vec![("o/r".into(), vec![]), ("O/Other".into(), vec!["triage[bot]".into()])],
             Some("o/r"),
             Labels {
-                ready: "ready".into(),
+                ready: ready.into(),
                 held: Some("for a person".into()),
                 copied: vec!["easy".into(), "hard".into()],
                 review: Some("review".into()),
@@ -166,6 +176,82 @@ fn pull(number: u64, state: &str, ended: Option<&str>, fork: bool) -> Value {
         "mergedBy": (state == "MERGED").then(|| json!({ "login": "shipru-for-o" })),
         "autoMergeRequest": null, "mergeQueueEntry": null,
     })
+}
+
+#[test]
+fn a_stop_removes_a_new_label_or_fails_when_the_old_one_is_gone() {
+    let name = "shipru: ready";
+    let mut node = issue(user("owner"), json!([]), &[]);
+    node["labels"]["nodes"][0]["name"] = json!(name);
+    node["timelineItems"]["nodes"][0]["label"]["name"] = json!(name);
+    let setup = Setup::with_label(
+        SignIn::Token("t".into()),
+        Box::new(move |what, _| match what {
+            "POST /graphql" => (200, json!({"data": {"repository": {}, "tracker": {"issue": node}}})),
+            _ => (404, json!({"message": "Label does not exist"})),
+        }),
+        name,
+    );
+    let github = &setup.github;
+    let path = "DELETE /repos/o/r/issues/7/labels/shipru%3A%20ready";
+    github.end_request(&id(), "2026-01-05T00:00:00Z L0").unwrap();
+    assert!(setup.requests(path).is_empty());
+    github.end_request(&id(), "2026-01-05T00:00:00Z L1").unwrap();
+    assert_eq!(setup.requests(path).len(), 1);
+}
+
+#[test]
+fn a_label_put_back_during_removal_is_lost_without_a_word_or_reported_twice() {
+    let before = issue(user("owner"), json!([]), &[]);
+    let mut after = before.clone();
+    after["labels"]["nodes"] = json!([]);
+    let removed = after.clone();
+    // The two events can be in the same second.
+    let mut new = before["timelineItems"]["nodes"][0].clone();
+    new["id"] = json!("L0");
+    after["timelineItems"]["nodes"].as_array_mut().unwrap().push(new);
+    let mut closed = after.clone();
+    closed["state"] = json!("CLOSED");
+    let mut moved = after.clone();
+    moved["body"] = json!("Repo: o/other");
+    let mut present = after.clone();
+    present["labels"] = before["labels"].clone();
+    let delete = "DELETE /repos/o/r/issues/7/labels/ready";
+    for (after, expected) in [(removed, 0), (closed, 0), (moved, 0), (present, 0), (after, 1)] {
+        let before = before.clone();
+        let deleted = Cell::new(false);
+        let comments = Mutex::new(Vec::new());
+        let setup = Setup::new(
+            SignIn::Token("t".into()),
+            Box::new(move |what, body| match what {
+                "POST /graphql" => {
+                    // Replay the same pair of reads for a second poll that saw the old label.
+                    let node = if deleted.replace(false) { &after } else { &before };
+                    (200, json!({"data": {"repository": {}, "tracker": {"issue": node}}}))
+                }
+                path if path == delete => {
+                    deleted.set(true);
+                    (204, Value::Null)
+                }
+                "GET /repos/o/r/issues/7/comments?per_page=100&page=1" => (200, json!(*comments.lock().unwrap())),
+                "POST /repos/o/r/issues/7/comments" => {
+                    comments.lock().unwrap().push(body.clone());
+                    (201, body.clone())
+                }
+                _ => (404, Value::Null),
+            }),
+        );
+        for _ in 0..2 {
+            (&setup.github).end_request(&id(), "2026-01-05T00:00:00Z L1").unwrap();
+        }
+        assert_eq!(setup.requests(delete).len(), 2);
+        let sent = setup.requests("POST /repos/o/r/issues/7/comments");
+        assert_eq!(sent.len(), expected);
+        if let Some(comment) = sent.first() {
+            let body = comment["body"].as_str().unwrap();
+            assert!(body.contains("add it again") && body.contains("<!-- shipru lost-L0 -->"));
+        }
+    }
 }
 
 #[test]

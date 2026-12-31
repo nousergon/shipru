@@ -193,6 +193,12 @@ impl Hub for &Local {
     fn issue(&self, _: &ItemId) -> Result<Issue, Trouble> {
         Ok(self.issue.clone())
     }
+    fn removes_ready(&self, _: &ItemId) -> bool {
+        false
+    }
+    fn end_request(&self, _: &ItemId, _: &str) -> Result<(), Trouble> {
+        Ok(())
+    }
     fn offers(&self, _: &str) -> Result<Vec<(ItemId, Offer)>, Trouble> {
         Ok(self.offered.iter().cloned().collect())
     }

@@ -93,6 +93,7 @@ struct State {
     dark: bool,
     /// The issue can be listed, but its details cannot be read.
     no_issue: bool,
+    fail_end_request: bool,
     /// The operator's program: what it got, whether there is one, and whether it fails.
     told: Vec<Told>,
     tells: bool,
@@ -187,6 +188,19 @@ impl Hub for &World {
             } else {
                 Ok(s.issues[id].clone())
             }
+        })
+    }
+    fn end_request(&self, id: &ItemId, label: &str) -> Result<(), Trouble> {
+        self.call(|s| {
+            let issue = s.issues.get_mut(id).unwrap();
+            if self.removes_ready(id) && issue.open && issue.label.as_deref() == Some(label) {
+                if std::mem::take(&mut s.fail_end_request) {
+                    return Err(REFUSED);
+                }
+                issue.label = None;
+                issue.labels.retain(|name| name != "ready");
+            }
+            Ok(())
         })
     }
     fn offers(&self, place: &str) -> Result<Vec<(ItemId, Offer)>, Trouble> {
@@ -1263,6 +1277,7 @@ fn a_change_that_can_not_pass_costs_a_review_or_nobody_hears_why() {
             state.asked
         );
         assert!(state.comments[0].contains("It adds 301 lines."), "{:?}", state.comments);
+        assert_eq!(state.comments[0].contains("remove the label and add it again"), offered);
     }
 }
 
@@ -1341,6 +1356,7 @@ fn the_same_words_buy_another_round_after_two_refusals() {
         assert_eq!(state.asked.len(), 4);
         assert_eq!(state.comments.len(), if before_stop { 1 } else { 2 });
         assert!(state.comments.last().unwrap().contains("title or text"));
+        assert!(state.comments.iter().all(|text| text.contains("once it has come off")));
     }
 }
 
@@ -2198,7 +2214,7 @@ fn a_third_draft_is_started_after_two_refusals_or_the_author_is_not_told_why() {
     assert_eq!(state.comments.len(), 1);
     let comment = &state.comments[0];
     assert!(comment.contains(&words) && !comment.contains("too long"));
-    assert!(comment.contains("correct the rule") && comment.contains("label"));
+    assert!(comment.contains("correct the rule") && comment.contains("once it has come off"));
     let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
     assert!(matches!(
         reader.entries().unwrap().last().unwrap().event,
@@ -2291,6 +2307,65 @@ fn an_issue_stops_for_an_unknown_former_writer_although_anyone_may_review_it() {
     setup.world.state().issues.get_mut(&id()).unwrap().labels = vec!["small".into()];
     setup.drive();
     assert_eq!(setup.item().stage, Stage::Landed);
+}
+
+fn stopped_issue() -> Setup {
+    let mut setup = Setup::new();
+    setup.settings.reviewers.clear();
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Stopped);
+    setup
+}
+
+#[test]
+fn taking_the_label_off_a_stopped_issue_counts_as_a_withdrawal() {
+    let setup = stopped_issue();
+    let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+    let counts = || {
+        let total = Metrics::of(&reader.entries().unwrap(), 0, 0).total;
+        (total.stopped, total.withdrawn)
+    };
+    assert_eq!(counts(), (1, 0));
+    setup.drive();
+    assert_eq!(setup.world.state().issues[&id()].label, None);
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Stopped);
+    assert_eq!(counts(), (1, 0));
+
+    {
+        let mut state = setup.world.state();
+        let issue = state.issues.get_mut(&id()).unwrap();
+        issue.body = "A smaller change".into();
+        issue.label = Some("2".into());
+        issue.labels.push("ready".into());
+    }
+    setup.engine().admit().unwrap();
+    assert_eq!(setup.item().stage, Stage::Ready);
+    assert_eq!(setup.item().label, "2");
+}
+
+#[test]
+fn a_failed_label_removal_is_forgotten_or_holds_up_the_next_issue() {
+    let setup = stopped_issue();
+    let other = copy_issue(&setup, "acme/app#2", "Another change");
+    setup.world.state().fail_end_request = true;
+    setup.engine().admit().unwrap();
+    assert_eq!(setup.world.state().issues[&id()].label.as_deref(), Some("1"));
+    assert_eq!(setup.item_at(&other).stage, Stage::Ready);
+    setup.engine().admit().unwrap();
+    assert_eq!(setup.world.state().issues[&id()].label, None);
+}
+
+#[test]
+fn a_stopped_linear_issue_is_told_to_wait_for_a_label_that_stays_on() {
+    let mut setup = Setup::new();
+    setup.settings.reviewers.clear();
+    let linear = copy_issue(&setup, "linear.app/eng#1:acme/app", "A change");
+    setup.drive_item(&linear);
+    setup.engine().admit().unwrap();
+    let state = setup.world.state();
+    assert!(state.issues[&linear].label.is_some());
+    assert!(state.comments[0].contains("remove the label and add it again"));
 }
 
 #[test]
