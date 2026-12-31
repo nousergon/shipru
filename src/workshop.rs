@@ -46,6 +46,9 @@ const SAID: usize = 2_000;
 const ANSWERS: usize = 20_000;
 /// How many times a writer is asked about the rules. The second time only for what it left out.
 const ASKED: usize = 2;
+/// How many questions a writer gets until its handover is whole. The change is done by then, and without these lines all of
+/// it would be written again.
+const HANDOVER_ASKED: usize = 4;
 /// How many tests are told by name.
 const NAMED: usize = 20;
 /// The shortest value that may be a key. Shorter ones are settings, and would be found everywhere.
@@ -1503,12 +1506,13 @@ const CONSUMERS: &str = "Consumers:";
 const CALLERS: &str = "<changed function or format and its other callers or readers> (one line per changed \
     interface). If there are no other consumers or no changed interface, say so and add 'because' and a reason.";
 
+fn terms(text: &str) -> impl Iterator<Item = &str> + Clone {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+}
+
 /// Check the shape only. The reviewer judges the evidence and whether every interface is covered.
 fn handover(entries: &[(usize, &str)], answers: &str) -> Result<(), Failure> {
-    fn terms(text: &str) -> impl Iterator<Item = &str> + Clone {
-        text.split(|c: char| !c.is_alphanumeric())
-            .filter(|word| !word.is_empty())
-    }
     let mut lines = String::new();
     for (number, _) in entries {
         let label = format!("Acceptance {number}:");
@@ -1517,10 +1521,20 @@ fn handover(entries: &[(usize, &str)], answers: &str) -> Result<(), Failure> {
             let _ = writeln!(lines, "{label} {EVIDENCE}");
         }
     }
-    let mut consumers = answers
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix(CONSUMERS))
-        .peekable();
+    if !answers.lines().any(|line| line.trim().starts_with(CONSUMERS)) || incomplete(answers).next().is_some() {
+        let _ = write!(lines, "{CONSUMERS} {CALLERS} Give the full list again.");
+    }
+    if lines.is_empty() {
+        return Ok(());
+    }
+    Err(Failure {
+        fault: Fault::Draft(Draft::CheckFailed),
+        detail: format!("{INCOMPLETE}\n{lines}"),
+    })
+}
+
+/// The consumer lines that say nothing, or that something is absent and not why.
+fn incomplete(answers: &str) -> impl Iterator<Item = &str> {
     let complete = |report: &str| {
         let report = report.trim().to_lowercase();
         let mut words = terms(&report);
@@ -1533,27 +1547,26 @@ fn handover(entries: &[(usize, &str)], answers: &str) -> Result<(), Failure> {
         }
         words.nth(1).is_some()
     };
-    if consumers.peek().is_none() || !consumers.all(complete) {
-        let _ = write!(lines, "{CONSUMERS} {CALLERS} Give the full list again.");
-    }
-    if lines.is_empty() {
-        return Ok(());
-    }
-    Err(Failure {
-        fault: Fault::Draft(Draft::CheckFailed),
-        detail: format!("{INCOMPLETE}\n{lines}"),
-    })
+    let lines = answers.lines().map(str::trim);
+    lines.filter(move |line| line.strip_prefix(CONSUMERS).is_some_and(|report| !complete(report)))
 }
 
-/// Ask once for missing handover lines, together with any rules still unanswered.
+/// Asks for missing handover lines, together with any rules still unanswered.
 fn further(rules: Option<&str>, entries: &[(usize, &str)], answers: &str, asked: usize) -> Option<String> {
     let mut prompt = rules
         .and_then(|rules| rule_prompt(rules, answers, asked))
         .unwrap_or_default();
-    if asked == 0
+    if asked < HANDOVER_ASKED
         && let Err(failure) = handover(entries, answers)
     {
         let _ = writeln!(prompt, "\n{}", failure.detail);
+        // Not in the failure itself: that one may become a public comment.
+        for line in incomplete(answers) {
+            let _ = writeln!(
+                prompt,
+                "\nThis line says that something is absent and lacks 'because' and a reason: {line}"
+            );
+        }
     }
     (!prompt.is_empty()).then_some(prompt)
 }
@@ -1562,7 +1575,7 @@ fn further(rules: Option<&str>, entries: &[(usize, &str)], answers: &str, asked:
 fn rule_prompt(rules: &str, answers: &str, asked: usize) -> Option<String> {
     let left = spec::unanswered(rules, answers);
     info!(asked, unanswered = left.join(", "), "a writer's answers to the rules");
-    if left.is_empty() || asked == ASKED {
+    if left.is_empty() || asked >= ASKED {
         return None;
     }
     Some(format!(
@@ -1752,7 +1765,9 @@ mod tests {
         assert!(question.contains("reviewer: 1a.") && question.contains("Acceptance 2:"));
         assert!(!question.contains("Acceptance 1:") && !question.contains(CONSUMERS));
         let answers = format!("{first}\n1a: checked");
-        assert!(further(rules, &entries, &answers, 1).is_none());
+        // The rules are answered, and the change isn't written again for a line.
+        assert!(further(rules, &entries, &answers, HANDOVER_ASKED - 1).is_some_and(|asks| !asks.contains("1a")));
+        assert!(further(rules, &entries, &answers, HANDOVER_ASKED).is_none());
         let failure = handover(&entries, &answers).unwrap_err();
         assert_eq!(failure.fault, Fault::Draft(Draft::CheckFailed));
         assert!(handover(&entries, &format!("{answers}\nAcceptance 2: check passed")).is_ok());
@@ -1775,6 +1790,14 @@ mod tests {
         ] {
             let failure = handover(&[], answer).unwrap_err();
             assert!(failure.detail.contains(CONSUMERS) && !failure.detail.contains("Acceptance "));
+            // A writer that isn't told which line is meant gives the same one again.
+            let last = answer.lines().last().unwrap_or_default().trim();
+            assert_eq!(
+                further(None, &[], answer, 0)
+                    .unwrap()
+                    .contains(&format!("reason: {last}")),
+                !last.is_empty()
+            );
         }
         let corrected = "Consumers: parse has no other callers because it is local";
         let answers = Shop::<crate::compare::Past>::answers("Consumers: none", &[corrected.into()], &[]);
