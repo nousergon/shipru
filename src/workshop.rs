@@ -29,6 +29,7 @@ use crate::{
     git::{Extra, Remote, Repo, WORKFLOWS},
     pi, report,
     sandbox::{Host, Net, Output, Sandbox, room_left},
+    trace,
 };
 
 /// GitHub runs a workflow as soon as it is pushed, so this review is all that stands before that.
@@ -41,9 +42,9 @@ const SHOWN: usize = 60_000;
 const TAIL: usize = 6_000;
 /// How much of what a writer said that changed nothing.
 const SAID: usize = 2_000;
-/// How much of a writer's handover is kept.
+/// How much of a writer's answers to the rules is kept.
 const ANSWERS: usize = 20_000;
-/// How many times a writer is asked about the rules. The second time only for what it left out.
+/// How many times a writer is asked for them. The second time only for what it left out.
 const ASKED: usize = 2;
 /// How many tests are told by name.
 const NAMED: usize = 20;
@@ -53,6 +54,7 @@ const SECRET: usize = 16;
 const DONE: &str = "ALREADY DONE";
 /// In an agent's home folder. Read before each command that its model runs, so that `env` shows no key to the model.
 pub(crate) const FORGET: &str = ".forget";
+const CUSTOM_HEADERS: &str = "ANTHROPIC_CUSTOM_HEADERS";
 /// The largest report of a check that is read.
 const REPORT: u64 = 64 * 1024 * 1024;
 
@@ -85,6 +87,8 @@ pub struct Program {
     pub knows_cost: bool,
     /// Whether its tokens are in Pi's own log.
     pub is_pi: bool,
+    /// Claude needs a custom header even when neither the project nor the agent supplies any.
+    pub is_claude: bool,
 }
 
 impl Program {
@@ -92,6 +96,24 @@ impl Program {
         self.env
             .iter()
             .map(move |(name, value)| (name.clone(), value.replace("{job}", job)))
+    }
+
+    fn add_env(&self, env: &mut Vec<(String, String)>, job: (String, String), parent: String) {
+        env.extend(self.env_for(&job.1));
+        env.push(job);
+        let header = format!("{}: {parent}", trace::TRACEPARENT);
+        env.push((trace::TRACEPARENT_ENV.into(), parent));
+        if let Some((_, headers)) = env.iter_mut().rfind(|(key, _)| key == CUSTOM_HEADERS) {
+            let keep = |line: &&str| {
+                let key = line.split_once(':').map_or("", |(key, _)| key.trim());
+                !key.eq_ignore_ascii_case(trace::TRACEPARENT)
+            };
+            let mut lines: Vec<_> = headers.lines().filter(keep).collect();
+            lines.push(&header);
+            *headers = lines.join("\n");
+        } else if self.is_claude {
+            env.push((CUSTOM_HEADERS.into(), header));
+        }
     }
 }
 
@@ -162,6 +184,7 @@ pub trait Source: Sync {
 }
 
 pub struct Shop<S> {
+    pub trace_store: Option<trace::Store>,
     pub dir: PathBuf,
     /// Where what the projects download is kept. Only what installs the default branch's packages, now or as it once was,
     /// may share it, because everything that runs for the project trusts it.
@@ -252,8 +275,7 @@ impl<S: Source> Workshop for Shop<S> {
             Err(trouble) => return Session::failed(trouble.into()),
         };
         let rules = self.rules.as_deref();
-        let entries = spec::acceptance(&issue.body);
-        let mut prompt = writing(issue, findings, drafted, rules, &entries);
+        let mut prompt = writing(issue, findings, drafted, rules);
         if let Some(most) = self.limits.review_lines.filter(|_| !spec::may_be_large(&issue.body)) {
             let _ = writeln!(
                 prompt,
@@ -272,23 +294,30 @@ impl<S: Source> Workshop for Shop<S> {
                 .is_some_and(|line| line.trim_matches([' ', '*', '.']) == DONE)
         };
         let further = |text: &str, answers: &[String]| {
+            let rules = rules?;
             if says_done(text) {
                 return None;
             }
             let mut secrets = secrets.borrow_mut();
             secrets.extend(self.secrets(id, writer, Role::Writer, &room));
-            further(rules, &entries, &Self::answers(text, answers, &secrets), answers.len())
+            further(rules, &Self::answers(answers, &secrets), answers.len())
         };
-        let (work, answer) = self.ask(id, writer, &room, prompt, (Role::Writer, &further), budget);
+        let (mut work, answer) = self.ask(id, writer, &room, prompt, (Role::Writer, &further), budget);
         let mut secrets = secrets.into_inner();
         secrets.extend(self.secrets(id, writer, Role::Writer, &room));
         let answer = answer.map_err(|failure| Self::hide_refusal(failure, &secrets));
+        let mut commit = base.clone();
         let result = answer.and_then(|(text, answers)| {
+            let answered = |change| Change {
+                answers: Self::answers(&answers, &secrets),
+                ..change
+            };
             let head = repo.commit(&id.key(), &base, &room.code, &installed, &message, writer)?;
             // An earlier draft may be in the folder, so what counts is the difference from the default branch.
             let change = repo.change(&default, head.clone().unwrap_or_else(|| base.clone()))?;
             // A commit that undoes the whole draft still changes where the next attempt starts.
             if let Some(head) = &head {
+                commit.clone_from(head);
                 if let Some(problem) = Self::forbidden(&repo, &secrets, &base, head, self.project(id)?.workflows)? {
                     return Err(Failure {
                         fault: Fault::Draft(Draft::Forbidden),
@@ -297,22 +326,15 @@ impl<S: Source> Workshop for Shop<S> {
                 }
                 repo.keep(&id.key(), head)?;
             }
-            // The last draft may have lacked only its handover, a reason to leave a file alone or the newest code.
+            // The last draft may have lacked only the reason why a listed file stays as it is, or only the newest code.
             // To anything else that was wrong with it, the same draft is no answer.
             let lacked = || findings.is_none_or(|findings| findings.contains(LEFT_ALONE));
             let ready = head.is_none()
                 && change.files > 0
-                && (caught_up
-                    || findings.is_some_and(|why| why.starts_with(INCOMPLETE))
-                    || lacked() && unfinished(&repo, issue, &default, &base, "")?.is_some())
+                && (caught_up || lacked() && unfinished(&repo, issue, &default, &base, "")?.is_some())
                 && unfinished(&repo, issue, &default, &base, &text)?.is_none();
-            let answered = |change: Change| {
-                let answers = Self::answers(&text, &answers, &secrets);
-                handover(&entries, &answers)?;
-                Ok(Change { answers, ..change })
-            };
             match head {
-                _ if ready => answered(change),
+                _ if ready => Ok(answered(change)),
                 _ if change.files == 0 && says_done(&text) => Ok(Change {
                     head: default.clone(),
                     ..change
@@ -324,7 +346,7 @@ impl<S: Source> Workshop for Shop<S> {
                             detail: problem,
                         });
                     }
-                    answered(change)
+                    Ok(answered(change))
                 }
                 _ => Err(Failure {
                     fault: Fault::Draft(Draft::Empty),
@@ -332,6 +354,12 @@ impl<S: Source> Workshop for Shop<S> {
                 }),
             }
         });
+        let head = result.as_ref().map_or(commit.as_str(), |change| change.head.as_str());
+        let outcome = result
+            .as_ref()
+            .map(|change| if change.files == 0 { "already_done" } else { "written" })
+            .map_err(|failure| failure.fault);
+        self.save(&room, &mut work, (id, issue.pull, head), outcome, secrets);
         Session { work, result }
     }
 
@@ -484,6 +512,12 @@ impl<S: Source> Workshop for Shop<S> {
                 Verdict::Fail { findings } => u32::try_from(findings.len()).unwrap_or(u32::MAX),
             });
         }
+        let outcome = match &result {
+            Ok(Verdict::Pass) => Ok("pass"),
+            Ok(Verdict::Fail { .. }) => Ok("fail"),
+            Err(failure) => Err(failure.fault),
+        };
+        self.save(&room, &mut work, (id, issue.pull, head), outcome, secrets);
         Session { work, result }
     }
 
@@ -609,25 +643,12 @@ impl<S: Source> Shop<S> {
         *self.sound(id).lock().unwrap_or_else(PoisonError::into_inner) = Some(default.to_owned());
     }
 
-    /// Keep only handover lines from the first message. Reject a whole message before splitting it.
-    fn answers(text: &str, said: &[String], secrets: &[String]) -> String {
-        let safe = |text: &str| !secrets.iter().any(|secret| text.contains(secret));
-        let initial = text
-            .lines()
-            .map(str::trim)
-            .filter(|line| line.starts_with("Acceptance ") || line.starts_with(CONSUMERS));
-        let mut lines = vec![];
-        if safe(text) {
-            lines.extend(initial);
-        }
-        for answer in said.iter().filter(|answer| safe(answer)) {
-            // A corrected consumer report replaces the incomplete list.
-            if answer.lines().any(|line| line.trim_start().starts_with(CONSUMERS)) {
-                lines.retain(|line| !line.trim_start().starts_with(CONSUMERS));
-            }
-            lines.extend(answer.trim().lines());
-        }
-        let all = lines.join("\n");
+    /// What a writer said to the rules, for its reviewer. An answer with a secret in it goes nowhere.
+    fn answers(said: &[String], secrets: &[String]) -> String {
+        let safe = said
+            .iter()
+            .filter(|text| !secrets.iter().any(|secret| text.contains(secret)));
+        let all = safe.map(|text| text.trim()).collect::<Vec<_>>().join("\n");
         match tail(&all, ANSWERS) {
             end if end.len() < all.len() => format!("(The beginning is cut off.)\n{end}"),
             _ => all,
@@ -711,7 +732,13 @@ impl<S: Source> Shop<S> {
             return vec![];
         };
         let mut secrets = Vec::new();
-        for (_, value) in program.env_for(&self.agent_job(id, role).1) {
+        // Replacing traceparent changes the header block. A tool can also print a single header value.
+        let headers = self.env(id).into_iter().filter(|(key, _)| key == CUSTOM_HEADERS);
+        for (key, value) in program.env_for(&self.agent_job(id, role).1).chain(headers) {
+            if key == CUSTOM_HEADERS {
+                let fields = value.lines().filter_map(|line| line.split_once(':'));
+                secrets.extend(fields.map(|(_, field)| field.trim().to_owned()));
+            }
             if value.contains('\n') {
                 // Redact the whole value before a line can break up the match.
                 secrets.push(value.clone());
@@ -746,6 +773,26 @@ impl<S: Source> Shop<S> {
 
     fn hide(&self, id: &ItemId, text: &str) -> String {
         Self::redact(text, &self.values(id))
+    }
+
+    fn save(
+        &self,
+        room: &Room,
+        work: &mut Option<Work>,
+        item: (&ItemId, Option<u64>, &str),
+        outcome: Result<&str, Fault>,
+        mut secrets: Vec<String>,
+    ) {
+        if let (Some(store), Some(work), Some(recording)) = (&self.trace_store, work, room.recording.take()) {
+            // A tool can print a single credential from a JSON provider configuration.
+            let mut values = Vec::new();
+            for value in secrets.iter().filter_map(|text| serde_json::from_str(text).ok()) {
+                words(&value, &mut values);
+            }
+            secrets.extend(values.into_iter().filter(|s| s.len() >= SECRET));
+            let redact = |text: &str| Self::redact(text, &secrets);
+            work.trace = Some(room.context.save(store, &recording, work, item, outcome, redact));
+        }
     }
 
     fn redact(text: &str, secrets: &[String]) -> String {
@@ -1018,7 +1065,10 @@ impl<S: Source> Shop<S> {
             }
         }
         // Not the project's own: the tests that the model runs need those, and `PATH` may be one.
-        let names: Vec<_> = program.env.iter().map(|(name, _)| name.as_str()).collect();
+        let mut names: Vec<_> = program.env.iter().map(|(name, _)| name.as_str()).collect();
+        if program.is_claude && !names.contains(&CUSTOM_HEADERS) {
+            names.push(CUSTOM_HEADERS);
+        }
         if let Err(error) = room.put(Path::new(FORGET), &format!("unset {}\n", names.join(" "))) {
             return (None, Err(error.into()));
         }
@@ -1029,8 +1079,7 @@ impl<S: Source> Shop<S> {
         let writes = role == Role::Writer;
         let job = self.agent_job(id, role);
         let mut env = self.env(id);
-        env.extend(program.env_for(&job.1));
-        env.push(job);
+        program.add_env(&mut env, job, room.context.parent());
         // Claude Code reads the file that this names. Pi's settings name it too, and Codex keeps keys back by itself.
         let forget = room.home.join(FORGET);
         env.push(("CLAUDE_ENV_FILE".into(), forget.to_string_lossy().into_owned()));
@@ -1055,6 +1104,7 @@ impl<S: Source> Shop<S> {
             (&program.review_mode, self.limits.review)
         };
         let ask = Ask {
+            record: self.trace_store.is_some(),
             command: &program.command,
             further,
             mode: mode.as_deref(),
@@ -1074,6 +1124,7 @@ impl<S: Source> Shop<S> {
         if !heard.started && heard.interrupted {
             return (None, result);
         }
+        room.recording.replace(heard.recording);
         let Heard {
             program: told,
             tokens,
@@ -1081,6 +1132,7 @@ impl<S: Source> Shop<S> {
             ..
         } = heard;
         let work = Work {
+            trace: None,
             ended: Some(heard.ended),
             role,
             agent: shipru_core::Agent {
@@ -1215,6 +1267,8 @@ fn size(folder: &Path) -> io::Result<u64> {
 
 /// Two folders for one step, deleted when it ends.
 struct Room {
+    context: trace::Context,
+    recording: RefCell<Option<trace::Recording>>,
     root: PathBuf,
     code: PathBuf,
     home: PathBuf,
@@ -1229,6 +1283,8 @@ impl Room {
         // One may be left from before a crash.
         gone(&root).map_err(no_room)?;
         let room = Self {
+            context: trace::Context::new(),
+            recording: RefCell::default(),
             code: root.join("code"),
             home: root.join("home"),
             root,
@@ -1286,13 +1342,7 @@ fn task(issue: &Issue) -> String {
 }
 
 /// What is the same for every issue comes first, so that a model's cache can hold it. The same goes for `reviewing`.
-fn writing(
-    issue: &Issue,
-    findings: Option<&str>,
-    drafted: bool,
-    rules: Option<&str>,
-    entries: &[(usize, &str)],
-) -> String {
+fn writing(issue: &Issue, findings: Option<&str>, drafted: bool, rules: Option<&str>) -> String {
     let mut prompt = format!(
         "Make the change this issue asks for, in the current folder. Change only what it needs, \
          in the style of the code around it. Don't commit, push or open anything: that is done for you. \
@@ -1311,11 +1361,6 @@ fn writing(
         );
     }
     let _ = write!(prompt, "\n{}", task(issue));
-    let _ = writeln!(prompt, "\nFor a draft, include these lines in your answer:");
-    for (number, entry) in entries {
-        let _ = writeln!(prompt, "Acceptance {number}: {EVIDENCE} for {entry}");
-    }
-    let _ = writeln!(prompt, "{CONSUMERS} {CALLERS}");
     if !spec::files(&issue.body).is_empty() {
         let _ = writeln!(
             prompt,
@@ -1363,69 +1408,8 @@ fn once_more(text: &str, answers: &[String]) -> Option<String> {
     ))
 }
 
-const INCOMPLETE: &str = "The draft lacks these handover lines:";
-const EVIDENCE: &str = "<test or command and result>";
-const CONSUMERS: &str = "Consumers:";
-const CALLERS: &str = "<changed function or format and its other callers or readers> (one line per changed \
-    interface). If there are no other consumers or no changed interface, say so and add 'because' and a reason.";
-
-/// Check the shape only. The reviewer judges the evidence and whether every interface is covered.
-fn handover(entries: &[(usize, &str)], answers: &str) -> Result<(), Failure> {
-    fn terms(text: &str) -> impl Iterator<Item = &str> + Clone {
-        text.split(|c: char| !c.is_alphanumeric())
-            .filter(|word| !word.is_empty())
-    }
-    let mut lines = String::new();
-    for (number, _) in entries {
-        let label = format!("Acceptance {number}:");
-        let mut reports = answers.lines().filter_map(|line| line.trim().strip_prefix(&label));
-        if !reports.any(|report| terms(report).nth(1).is_some() && !report.trim().starts_with('<')) {
-            let _ = writeln!(lines, "{label} {EVIDENCE}");
-        }
-    }
-    let mut consumers = answers
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix(CONSUMERS))
-        .peekable();
-    let complete = |report: &str| {
-        let report = report.trim().to_lowercase();
-        let mut words = terms(&report);
-        let absent = ["none", "no", "nothing", "not", "nobody", "zero", "0", "unchanged"];
-        if report.starts_with('<') {
-            return false;
-        }
-        if report.starts_with("n/a") || words.clone().any(|word| absent.contains(&word)) {
-            return words.any(|word| word == "because") && words.next().is_some();
-        }
-        words.nth(1).is_some()
-    };
-    if consumers.peek().is_none() || !consumers.all(complete) {
-        let _ = write!(lines, "{CONSUMERS} {CALLERS} Give the full list again.");
-    }
-    if lines.is_empty() {
-        return Ok(());
-    }
-    Err(Failure {
-        fault: Fault::Draft(Draft::CheckFailed),
-        detail: format!("{INCOMPLETE}\n{lines}"),
-    })
-}
-
-/// Ask once for missing handover lines, together with any rules still unanswered.
-fn further(rules: Option<&str>, entries: &[(usize, &str)], answers: &str, asked: usize) -> Option<String> {
-    let mut prompt = rules
-        .and_then(|rules| rule_prompt(rules, answers, asked))
-        .unwrap_or_default();
-    if asked == 0
-        && let Err(failure) = handover(entries, answers)
-    {
-        let _ = writeln!(prompt, "\n{}", failure.detail);
-    }
-    (!prompt.is_empty()).then_some(prompt)
-}
-
 /// Asks the writer to mend its change and answer the rules still unanswered.
-fn rule_prompt(rules: &str, answers: &str, asked: usize) -> Option<String> {
+fn further(rules: &str, answers: &str, asked: usize) -> Option<String> {
     let left = spec::unanswered(rules, answers);
     info!(asked, unanswered = left.join(", "), "a writer's answers to the rules");
     if left.is_empty() || asked == ASKED {
@@ -1435,7 +1419,7 @@ fn rule_prompt(rules: &str, answers: &str, asked: usize) -> Option<String> {
         "Go through your change by the rules for every change. Mend what doesn't meet them and change nothing else. \
          Then answer these rules for the reviewer: {}. Say for each how the change meets it and where to see that, \
          why it can't apply, or what is missing. Give each one line that begins with its number and a colon, such as \
-         `1a: why`.",
+         `1a: why`, and say nothing else.",
         left.join(", ")
     ))
 }
@@ -1512,7 +1496,7 @@ fn reviewing(issue: &Issue, diff: &str, rules: Option<&str>, since: Option<&str>
     });
     let answers = match issue.answers.as_str() {
         "" => String::new(),
-        answers => format!("# What the author says about the change\n\n{answers}\n\n"),
+        answers => format!("# What the author says to the rules\n\n{answers}\n\n"),
     };
     let earlier = since.map_or_else(String::new, |since| {
         let heard = issue.heard.iter().fold(String::new(), |mut all, one| {
@@ -1555,46 +1539,39 @@ fn no_room(error: io::Error) -> Trouble {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_rule_answer_masks_missing_evidence_or_costs_another_question() {
-        let entries = spec::acceptance("## Acceptance\n- first\n- second");
-        let rules = Some("- **1a Whole.** Do both.");
-        let first = "Acceptance 1: check passed\nConsumers: read used by load";
-        let question = further(rules, &entries, first, 0).unwrap();
-        assert!(question.contains("reviewer: 1a.") && question.contains("Acceptance 2:"));
-        assert!(!question.contains("Acceptance 1:") && !question.contains(CONSUMERS));
-        let answers = format!("{first}\n1a: checked");
-        assert!(further(rules, &entries, &answers, 1).is_none());
-        let failure = handover(&entries, &answers).unwrap_err();
-        assert_eq!(failure.fault, Fault::Draft(Draft::CheckFailed));
-        assert!(handover(&entries, &format!("{answers}\nAcceptance 2: check passed")).is_ok());
-    }
-
-    #[test]
-    fn a_consumer_report_with_no_reason_counts() {
-        for answer in [
-            "",
-            "Consumers: ",
-            "Consumers: none",
-            "Consumers: N/A",
-            "Consumers: nothing changed",
-            "Consumers: not applicable",
-            "Consumers: nobody else calls it",
-            "Consumers: zero callers",
-            "Consumers: no changed interface",
-            "Consumers: parse has no other callers because",
-            "Consumers: read used by load\nConsumers: parse has no other callers",
-        ] {
-            let failure = handover(&[], answer).unwrap_err();
-            assert!(failure.detail.contains(CONSUMERS) && !failure.detail.contains("Acceptance "));
-        }
-        let corrected = "Consumers: parse has no other callers because it is local";
-        let answers = Shop::<crate::compare::Past>::answers("Consumers: none", &[corrected.into()], &[]);
-        assert_eq!(answers, corrected);
-        assert!(handover(&[], &answers).is_ok());
+#[test]
+fn claude_loses_the_projects_headers_or_sends_a_stale_parent() {
+    let config = crate::config::Config::read(
+        r#"
+        folder = "."
+        [[repo]]
+        name = "o/r"
+        check = "true"
+        env = { ANTHROPIC_CUSTOM_HEADERS = "krepis-call-site: project\nTraceparent: stale" }
+        [agents.claude]
+        family = "anthropic"
+        command = ["/bin/sh"]
+        [roles]
+        write = ["claude"]
+        review_by = "off"
+        "#,
+    )
+    .unwrap();
+    let shop = config
+        .shop(&config.with_a_role(), (), Arc::default(), |_| Some("made-up".into()))
+        .unwrap();
+    let mut env = shop.projects["o/r"].env.clone();
+    for expected in [
+        "krepis-call-site: project\ntraceparent: current",
+        "traceparent: current",
+    ] {
+        shop.programs["claude"].add_env(&mut env, job("writer", "o/r#7"), "current".into());
+        let headers: Vec<_> = env
+            .iter()
+            .filter(|(name, _)| name == "ANTHROPIC_CUSTOM_HEADERS")
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(headers, [expected]);
+        env.clear();
     }
 }

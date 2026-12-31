@@ -12,7 +12,7 @@ use std::{
 use shipru::{
     alone,
     compare::{self, Book, Comparison, Past},
-    engine::{Agent, Change, Failure, Issue, Session, Trouble, Workshop},
+    engine::{Agent, Change, Failure, Issue, Session, Trouble, Visibility, Workshop},
     git::{Remote, Repo},
     workshop::{Install, Limits, Program, Project, Shop, Source},
 };
@@ -20,6 +20,8 @@ use shipru_core::{Draft, Fault, Finding, ItemId, Ours, Tokens, TurnedDown, Verdi
 use tempfile::TempDir;
 
 struct Folder(PathBuf);
+
+impl Visibility for Folder {}
 
 impl Source for Folder {
     fn remote(&self, _: &str) -> Result<Remote, Trouble> {
@@ -62,6 +64,7 @@ impl Setup {
             sign_in: None,
             knows_cost: true,
             is_pi: false,
+            is_claude: false,
         };
         let project = Project {
             check: "echo checking; grep -q . kept.txt".into(),
@@ -79,6 +82,7 @@ impl Setup {
         };
         let minute = Duration::from_secs(60);
         let shop = Shop {
+            trace_store: None,
             dir: dir.path().join("shipru"),
             installed: dir.path().join("shipru/installed"),
             source: Folder(origin),
@@ -160,6 +164,7 @@ fn issue() -> Issue {
         label: None,
         problem: None,
         offered: false,
+        pull: None,
         wishes: vec![],
         given_up: vec![],
         answers: String::new(),
@@ -188,6 +193,119 @@ fn fault<T>(session: Session<T>) -> (Fault, String) {
         Err(Failure { fault, detail }) => (fault, detail),
         Ok(_) => panic!("it worked"),
     }
+}
+
+fn traced() -> (String, String) {
+    let mut setup = Setup::new(
+        r#"
+        printf '%s\n' "$ANTHROPIC_CUSTOM_HEADERS" | grep -Fxq "traceparent: $TRACEPARENT" || exit 1
+        printf '%s\n' "$ANTHROPIC_CUSTOM_HEADERS" | grep -Fxq "krepis-call-site: writer o/r#7" || exit 1
+        update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"looking"}}' >&3
+        update '{"sessionUpdate":"tool_call","toolCallId":"one","title":"read","rawInput":{"file":"kept.txt"}}' >&3
+        update '{"sessionUpdate":"tool_call_update","toolCallId":"one","status":"completed","rawOutput":{"text":"found '"$VALUE"'","config":'"$CODEX_CONFIG"',"parent":"'"$TRACEPARENT"'"}}' >&3
+        echo three >> kept.txt
+    "#,
+        "Done",
+    );
+    let value = uuid::Uuid::new_v4().to_string();
+    setup.agent().env.extend([
+        ("VALUE".into(), value.clone()),
+        ("CODEX_CONFIG".into(), r#"{"key":"nested-secret-value"}"#.into()),
+        ("ANTHROPIC_CUSTOM_HEADERS".into(), "krepis-call-site: {job}".into()),
+    ]);
+    setup.shop.trace_store = Some(shipru::trace::Store::Command(vec![
+        "sh".into(),
+        "-c".into(),
+        r#"cd "$0" && mkdir -p "$(dirname "$1")" && cat > "$1""#.into(),
+        path(&setup.dir, "."),
+    ]));
+    let session = setup.write();
+    let head = session.result.unwrap().head;
+    let trace = session.work.unwrap().trace.unwrap();
+    assert!(trace.saved);
+    assert!(!setup.shop.dir.join("rooms/o/r/7-write").exists());
+    let key = format!("date={}/{}.jsonl.gz", trace.date, trace.id);
+    let gzip = flate2::read::GzDecoder::new(fs::File::open(setup.dir.path().join(key)).unwrap());
+    let text = std::io::read_to_string(gzip).unwrap();
+    assert!(text.contains(&head));
+    (text, value)
+}
+
+#[test]
+fn deleting_the_room_loses_the_trace_of_messages_and_tools() {
+    let (text, _) = traced();
+    let spans: Vec<_> = text
+        .lines()
+        .map(|line| {
+            let mut request: serde_json::Value = serde_json::from_str(line).unwrap();
+            let resource = &mut request["resourceSpans"][0];
+            assert_eq!(resource["resource"]["attributes"][0]["key"], "service.name");
+            assert_eq!(resource["resource"]["attributes"][0]["value"]["stringValue"], "shipru");
+            let spans = resource["scopeSpans"][0]["spans"].as_array_mut().unwrap();
+            assert_eq!(spans.len(), 1);
+            spans[0].take()
+        })
+        .collect();
+    assert_eq!(spans.len(), 3);
+    let root = &spans[0];
+    let id = root["traceId"].as_str().unwrap();
+    let parent = root["spanId"].as_str().unwrap();
+    assert_eq!((id.len(), parent.len()), (32, 16));
+    assert!(text.contains(&format!("00-{id}-{parent}-01")));
+    assert_eq!(root["name"], "invoke_agent fake");
+    assert_eq!(spans[1]["name"], "chat made-up-1");
+    assert_eq!(spans[2]["name"], "execute_tool read");
+    for span in &spans[1..] {
+        assert_eq!(span["traceId"], id);
+        assert_eq!(span["parentSpanId"], parent);
+    }
+    assert!(root.to_string().contains("gen_ai.usage.input_tokens"));
+    for word in ["Say more", "looking", "Done", "kept.txt", "found"] {
+        assert!(text.contains(word), "{word}");
+    }
+}
+
+#[test]
+fn a_tool_result_leaks_a_known_value_in_the_trace() {
+    let (text, value) = traced();
+    assert!(!text.contains(&value));
+    assert!(text.contains("found ***"));
+    assert!(!text.contains("nested-"));
+}
+
+#[test]
+fn a_command_that_ignores_the_trace_claims_a_save() {
+    let mut setup = Setup::new("echo three >> kept.txt", "Done");
+    setup.shop.trace_store = Some(shipru::trace::Store::Command(vec!["true".into()]));
+    assert!(!setup.write().work.unwrap().trace.unwrap().saved);
+}
+
+#[test]
+fn an_unwritable_trace_store_stops_the_step_or_goes_uncounted() {
+    use shipru::{ledger::Ledger, metrics::Metrics};
+    use shipru_core::Event;
+    let mut setup = Setup::new("echo three >> kept.txt", "Done");
+    setup.shop.trace_store = Some(shipru::trace::Store::Command(vec!["false".into()]));
+    let session = setup.write();
+    session.result.unwrap();
+    let work = session.work.unwrap();
+    let date = work.trace.as_ref().unwrap().date.clone();
+    let mut ledger = Ledger::open(&setup.dir.path().join("ledger")).unwrap();
+    let admitted = Event::Admitted {
+        label: "1".into(),
+        labels: vec![],
+    };
+    let started = Event::Started {
+        writer: "fake".into(),
+        wishes: 0,
+        anew: false,
+    };
+    ledger.record_both(&setup.id, [&admitted, &started]).unwrap();
+    ledger.record(&setup.id, &Event::Worked(work)).unwrap();
+    let entries = ledger.entries().unwrap();
+    let metrics = Metrics::of(&entries, 0, entries[2].at);
+    let day = &metrics.traces[&date];
+    assert_eq!((day.failed, day.saved), (1, 0));
 }
 
 #[test]
@@ -224,6 +342,24 @@ fn a_draft_leaks_one_line_of_an_agents_variable() {
     let (what, detail) = fault(setup.write());
     assert_eq!(what, Fault::Draft(Draft::Forbidden));
     assert!(!detail.contains("x-key:"));
+}
+
+#[test]
+fn a_draft_leaks_a_project_header_after_claude_replaces_the_parent() {
+    let mut setup = Setup::new(
+        r#"printf '%s\n' "$ANTHROPIC_CUSTOM_HEADERS" | sed -n 's/^x-key: //p' > notes.txt"#,
+        "Done",
+    );
+    setup.agent().is_claude = true;
+    let headers = format!("x-key: {}\ntraceparent: stale", uuid::Uuid::new_v4());
+    setup
+        .shop
+        .projects
+        .get_mut("o/r")
+        .unwrap()
+        .env
+        .push(("ANTHROPIC_CUSTOM_HEADERS".into(), headers));
+    assert_eq!(fault(setup.write()).0, Fault::Draft(Draft::Forbidden));
 }
 
 #[test]
@@ -454,43 +590,6 @@ fn the_issue_overrules_what_a_person_asked_for_since() {
 }
 
 #[test]
-fn a_missing_handover_cannot_be_supplied_without_changing_the_draft_again() {
-    let mut setup = Setup::new("CUSTOM=yes; echo b > b.txt", "Done");
-    let (why, detail) = fault(setup.write());
-    assert_eq!(why, Fault::Draft(Draft::CheckFailed));
-    assert!(detail.contains("Consumers:"));
-    setup.act("CUSTOM=yes; SAY='Consumers: read used by load'");
-    let session = setup.shop.write(&setup.id, &issue(), "fake", Some(&detail), None);
-    assert_eq!(session.result.unwrap().files, 1);
-}
-
-#[test]
-fn a_private_consumer_report_reaches_the_reviewer() {
-    let mut setup = Setup::new(
-        r#"CUSTOM=yes
-        case $line in
-        *"For a draft, include"*"Acceptance 1:"*) echo b > b.txt; SAY="Consumers: read used by $KEY" ;;
-        *"Acceptance 1:"*"Consumers:"*) SAY="Acceptance 1: check passed\nConsumers: read used by load" ;;
-        esac"#,
-        "",
-    );
-    setup.agent().env.push(("KEY".into(), "only-for-this-test".into()));
-    let mut issue = Issue {
-        body: "## Acceptance\n- read works".into(),
-        ..issue()
-    };
-    let change = setup.shop.write(&setup.id, &issue, "fake", None, None).result.unwrap();
-    assert_eq!(
-        change.answers,
-        "Acceptance 1: check passed\nConsumers: read used by load"
-    );
-    issue.answers = change.answers;
-    setup.act(r#"grep -q 'check passed.*read used by load' "$HOME/prompt" && SAY='{\"verdict\":\"pass\"}'"#);
-    let session = setup.shop.review(&setup.id, &issue, &change.head, "fake", None);
-    assert_eq!(session.result.unwrap(), Verdict::Pass);
-}
-
-#[test]
 fn a_writer_or_reviewer_does_not_hear_the_rules_or_an_answer_is_missing() {
     let mut setup = Setup::new("", "");
     setup.shop.rules = Some("- **1a Small.** Do little.\n  - **1b:** Break nothing.\n".into());
@@ -507,11 +606,7 @@ fn a_writer_or_reviewer_does_not_hear_the_rules_or_an_answer_is_missing() {
     let change = session.result.unwrap();
     // The reviewer sees the correction the writer made while answering.
     assert_eq!(setup.show(&format!("{}:b.txt", change.head)), "late\n");
-    assert!(
-        change
-            .answers
-            .ends_with("\n- **1a**: one line\n1b: nothing else reads it")
-    );
+    assert_eq!(change.answers, "- **1a**: one line\n1b: nothing else reads it");
 
     let issue = Issue {
         answers: change.answers,
@@ -526,12 +621,12 @@ fn a_writer_or_reviewer_does_not_hear_the_rules_or_an_answer_is_missing() {
     // It runs out of time over an answer. The work was done by then.
     setup.act(r#"grep -q reviewer: "$HOME/prompt" && sleep 20; echo d > d.txt; SAY='1a: d'"#);
     setup.shop.limits.write = Duration::from_secs(3);
-    assert!(!setup.written().answers.contains("1a:"));
+    assert_eq!(setup.written().answers, "");
 
     // It repeats a setting that may be a key. The reviewer hears nothing of that.
     let mut setup = Setup::new("echo c > c.txt", "1a: the agent has this in a setting");
     setup.shop.rules = Some("- **1a Small.** Do little.\n".into());
-    assert!(!setup.written().answers.contains("1a:"));
+    assert_eq!(setup.written().answers, "");
 }
 
 #[test]
@@ -547,7 +642,7 @@ fn an_answer_with_a_secret_is_counted_as_given() {
     setup.shop.rules = Some("- **1a Small.** Do little.\n".into());
     let session = setup.write();
     assert_eq!(session.work.unwrap().tokens.unwrap().output, 30);
-    assert_eq!(session.result.unwrap().answers.split_once('\n').unwrap().1, "1a: safe");
+    assert_eq!(session.result.unwrap().answers, "1a: safe");
 }
 
 #[test]
@@ -1509,6 +1604,7 @@ fn a_model_that_is_graded_by_its_own_tests_or_finds_the_answer() {
     let folder = setup.dir.path().join("compare");
     fs::create_dir(&folder).unwrap();
     let shop = Shop {
+        trace_store: None,
         dir: folder.clone(),
         installed: setup.shop.installed.clone(),
         source: Past(folder.clone()),
@@ -1527,6 +1623,7 @@ fn a_model_that_is_graded_by_its_own_tests_or_finds_the_answer() {
         family: "x".into(),
         daily_cost: None,
         daily_tokens: None,
+        public_only: false,
         not_for: vec![],
     });
     let task = |number, commit: &str| format!(r#"{{"issue":"o/r#{number}","commit":"{}"}}"#, commit.trim());
@@ -1597,6 +1694,7 @@ fn a_refused_comparison_task_keeps_the_model_from_the_next_task() {
     let folder = setup.shop.dir;
     let model = setup.shop.programs["fake"].model.clone();
     let shop = Shop {
+        trace_store: None,
         dir: folder.clone(),
         source: Past(folder.clone()),
         installed: setup.shop.installed,
@@ -1615,6 +1713,7 @@ fn a_refused_comparison_task_keeps_the_model_from_the_next_task() {
         family: "x".into(),
         daily_cost: None,
         daily_tokens: None,
+        public_only: false,
         not_for: vec![],
     }];
     let tasks: Vec<_> = serde_json::from_value(serde_json::json!([

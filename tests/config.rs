@@ -35,6 +35,17 @@ fn refusal(text: &str) -> String {
 }
 
 #[test]
+fn public_only_is_lost_when_an_agent_gets_a_role() {
+    let text = WHOLE.replace("[agents.codex]", "[agents.codex]\npublic_only = true");
+    let config = Config::read(&text).unwrap();
+    let settings = config.settings().unwrap();
+    for agent in settings.writers.iter().chain(&settings.reviewers) {
+        assert_eq!(agent.public_only, agent.name == "codex");
+    }
+    assert!(config.writers(&["codex".into()]).unwrap()[0].public_only);
+}
+
+#[test]
 fn shutdown_waits_by_default_or_ignores_the_configured_minutes() {
     assert_eq!(Config::read(WHOLE).unwrap().drain(), Duration::ZERO);
     let text = WHOLE
@@ -60,6 +71,12 @@ fn lifetime_limits_are_ignored_or_missing_from_old_settings() {
         .replace("life_refusals = 6", "life_refusals = 0")
         .replace("life_sessions = 12", "life_sessions = 0");
     assert_eq!(limits(&zero), (0, 0));
+}
+
+#[test]
+fn a_rejected_trace_command_appears_in_the_error() {
+    let said = refusal(&format!("trace_store = ['private-value', 1]\n{WHOLE}"));
+    assert!(said.contains("trace_store") && !said.contains("private-value"));
 }
 
 #[test]

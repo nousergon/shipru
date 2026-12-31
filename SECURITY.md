@@ -25,6 +25,7 @@ Please [report it privately](https://github.com/nousergon/shipru/security/adviso
 
 - **A reviewer can be wrong,** or be talked into something by words in the code. Start with `level = "propose"`, where you merge.
 - **The sandbox is the operating system's own.** A hole in the kernel is a hole in it. Shipru is no virtual machine.
+- With `public_only = true`, an agent writes or reviews only when GitHub confirms both repositories are public before each session, so it skips Linear issues and `shipru try`.
 - **An agent can repeat what it can read** to its own model. Don't keep secrets in the code.
 - **On Ubuntu and on a Mac,** checks can't have a network of their own until you allow it. With `local_servers = true` they reach every server on the machine.
 - **On Linux before 6.12,** a check can also reach a server that listens on a socket file outside `/run`, if you may.

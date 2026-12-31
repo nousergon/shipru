@@ -1,5 +1,43 @@
 //! What an issue's text says in a form that can be checked without a model.
 
+/// The first unindented declaration outside a fenced example. An invalid one still overrides file matching.
+pub fn parent(body: &str) -> Option<&str> {
+    let mut fence = None;
+    for line in body.lines() {
+        let text = line.trim_start();
+        if let Some((mark, width)) = fence {
+            if text.trim_end().len() >= width && text.trim_end().trim_matches(mark).is_empty() {
+                fence = None;
+            }
+        } else if text.starts_with(['`', '~']) {
+            let mark = text.as_bytes()[0] as char;
+            let width = text.len() - text.trim_start_matches(mark).len();
+            if width >= 3 {
+                fence = Some((mark, width));
+            }
+        } else if let Some(value) = line.strip_prefix("Parent:") {
+            return Some(value.trim());
+        }
+    }
+    None
+}
+
+/// The decision made before an issue's first session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Lineage {
+    pub parent: Option<String>,
+    pub inherited_refusals: u32,
+    pub inherited_sessions: u32,
+    pub lineage_depth: u32,
+    pub parent_used_up: bool,
+}
+
+impl Lineage {
+    pub fn needs_person(&self) -> bool {
+        self.parent_used_up && self.lineage_depth > 1
+    }
+}
+
 /// The exact words under review, with the boundary between title and body unambiguous.
 pub fn words(title: &str, body: &str) -> String {
     format!("{}:{title}{body}", title.len())
@@ -107,38 +145,12 @@ pub fn left_alone<'a>(listed: &[&'a str], touched: impl Fn(&str) -> bool, answer
     left.copied().collect()
 }
 
-fn acceptance_lines(body: &str) -> impl Iterator<Item = &str> {
-    section(body, |title| title.contains("acceptance"))
-        .into_iter()
-        .flatten()
-}
-
-/// Number the outer list in reading order, even if every marker says "1.".
-pub fn acceptance(body: &str) -> Vec<(usize, &str)> {
-    let entry = |line: &str| {
-        let (mark, _) = line.trim_start().split_once(char::is_whitespace)?;
-        let number = mark.strip_suffix(['.', ')']);
-        (matches!(mark, "-" | "*" | "+")
-            || number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
-        .then_some(line.len() - line.trim_start().len())
-    };
-    let outer = acceptance_lines(body).filter_map(entry).min();
-    let mut start = true;
-    let entries = acceptance_lines(body).filter(|line| {
-        if let Some(indent) = outer {
-            return entry(line) == Some(indent);
-        }
-        // A prose section has paragraphs instead of list items.
-        let first = start && !line.is_empty();
-        start = line.is_empty();
-        first
-    });
-    (1..).zip(entries.map(str::trim_start)).collect()
-}
-
 /// The tests that "Acceptance" names as `file::test`: each one's file, and its own name.
 pub fn tests(body: &str) -> Vec<(&str, &str)> {
-    acceptance_lines(body)
+    let lines = section(body, |title| title.contains("acceptance"))
+        .into_iter()
+        .flatten();
+    lines
         .flat_map(quoted)
         .flat_map(str::split_whitespace)
         .filter_map(|word| {
@@ -156,9 +168,9 @@ pub(crate) fn heading(line: &str) -> String {
 
 /// The lines after the first heading that fits, up to the next one.
 pub(crate) fn section(body: &str, fits: impl Fn(&str) -> bool) -> Option<impl Iterator<Item = &str>> {
-    let mut lines = body.lines().map(str::trim_end);
-    lines.find(|line| line.trim_start().starts_with('#') && fits(&heading(line)))?;
-    Some(lines.take_while(|line| !line.trim_start().starts_with('#')))
+    let mut lines = body.lines().map(str::trim);
+    lines.find(|line| line.starts_with('#') && fits(&heading(line)))?;
+    Some(lines.take_while(|line| !line.starts_with('#')))
 }
 
 fn quoted(line: &str) -> impl Iterator<Item = &str> {
@@ -171,15 +183,6 @@ mod tests {
 
     const ISSUE: &str = "Do it in `src/z.py`\n\n## Files\n- `src/a.py` with `b`\n- `src/ab.py`\n- `src/c d`\n- `/etc/x`\n- `../x`\n- `src/n.py:12-20`\n\n\
         ### Acceptance\n1. `pytest -q tests/test_a.py::Kind::test_one[x-1] tests/test_b.py` passes, not `std::fs`\n";
-
-    #[test]
-    fn a_nested_example_or_another_section_gets_an_acceptance_number() {
-        let body = "## Acceptance criteria\n  1) one\n    * example\n    more\n  1) two\n  - last\n## Notes\n- three";
-        assert_eq!(acceptance(body), [(1, "1) one"), (2, "1) two"), (3, "- last")]);
-        assert_eq!(acceptance(ISSUE).len(), 1);
-        assert_eq!(acceptance("## Acceptance\nIt works\non two lines."), [(1, "It works")]);
-        assert!(acceptance("## Files\n- one").is_empty());
-    }
 
     #[test]
     fn a_draft_that_does_half_of_the_issue_passes() {

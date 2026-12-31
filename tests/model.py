@@ -3,14 +3,25 @@ always passes, and Codex's only if its commands could read that file. Prints its
 
 import http.server
 import json
-
-
-HANDOVER = "Acceptance 1: wrote hello.txt successfully\nConsumers: no interface changed because only a greeting was added"
+import re
+import sys
 
 
 class Model(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         asked = self.rfile.read(int(self.headers["Content-Length"])).decode()
+
+        def header(name, pattern):
+            values = self.headers.get_all(name, [])
+            if len(values) == 1 and re.fullmatch(pattern, values[0]):
+                return values[0]
+
+        parent = header("traceparent", r"00-[0-9a-f]{32}-[0-9a-f]{16}-01")
+        job = header("krepis-call-site", r"(writer|reviewer) o/r#[0-9]+")
+        with open(sys.argv[1], "a") as calls:
+            print(json.dumps([parent, job]), file=calls)
+        if not parent:
+            return self.send_error(400)
         if self.path.endswith("/responses"):
             return self.codex(json.loads(asked)["input"])
         if self.headers["Authorization"] != "Bearer made-up":
@@ -21,8 +32,7 @@ class Model(http.server.BaseHTTPRequestHandler):
             call = {"name": "write", "arguments": json.dumps({"path": "hello.txt", "content": "hello\n"})}
             delta, why = {"tool_calls": [{"index": 0, "id": "1", "type": "function", "function": call}]}, "tool_calls"
         else:
-            answer = '{"verdict":"pass"}' if '\\"verdict\\"' in asked else HANDOVER
-            delta, why = {"content": answer}, "stop"
+            delta, why = {"content": 'Done.\n{"verdict":"pass"}'}, "stop"
         usage = {"prompt_tokens": 1000, "completion_tokens": 10, "total_tokens": 1010}
         chunk = {"id": "1", "object": "chat.completion.chunk", "created": 0, "model": "stand-in"}
         parts = [
@@ -39,8 +49,7 @@ class Model(http.server.BaseHTTPRequestHandler):
             item = {"type": "custom_tool_call", "id": "1", "call_id": "1", "name": "exec", "input": script}
         else:
             verdict = "pass" if "hello" in said[-1] else "none"
-            answer = json.dumps({"verdict": verdict}) if '\\"verdict\\"' in json.dumps(talk) else HANDOVER
-            content = [{"type": "output_text", "text": answer}]
+            content = [{"type": "output_text", "text": json.dumps({"verdict": verdict})}]
             item = {"type": "message", "id": "1", "role": "assistant", "content": content}
         usage = {"input_tokens": 1000, "output_tokens": 10, "total_tokens": 1010}
         parts = [

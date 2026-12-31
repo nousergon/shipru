@@ -12,7 +12,7 @@ use shipru::{
     alert::Alerts,
     engine::{
         Agent, Blocked, Change, Delivery, Engine, Failure, Hub, Issue, Next, Offer, Pull, PullState, ReviewBy, Session,
-        Settings, Shutdown, Told, Trouble, Workshop,
+        Settings, Shutdown, Told, Trouble, Visibility, Workshop,
     },
     ledger::{Ledger, Reader},
     metrics::Metrics,
@@ -33,6 +33,7 @@ struct World {
 #[derive(Default)]
 struct State {
     issues: BTreeMap<ItemId, Issue>,
+    public: BTreeMap<String, bool>,
     omitted: Option<ItemId>,
     reads: Vec<ItemId>,
     offer: Option<Offer>,
@@ -70,6 +71,7 @@ struct State {
     heard: Vec<usize>,
     /// How many earlier reviews each reviewer was told of.
     earlier: Vec<usize>,
+    reviewed_pulls: Vec<Option<u64>>,
     /// A person merges, before GitHub does what it was asked to.
     clicked: bool,
     /// GitHub merges while it is being asked not to.
@@ -148,6 +150,13 @@ impl World {
             act(state);
         });
         Ok(())
+    }
+}
+
+impl Visibility for &World {
+    fn public(&self, repo: &str) -> Result<bool, Trouble> {
+        assert!(!repo.starts_with(shipru_core::LINEAR));
+        self.state().public.get(repo).copied().ok_or(REFUSED)
     }
 }
 
@@ -433,6 +442,7 @@ impl Workshop for &World {
         self.call(|s| {
             s.heard.push(issue.wishes.len());
             s.earlier.push(issue.heard.len());
+            s.reviewed_pulls.push(issue.pull);
             s.asked.push(format!("{reviewer} reviews {head}"));
             s.offer = s.pushed.take().or(s.offer.take());
             Session {
@@ -445,6 +455,7 @@ impl Workshop for &World {
 
 fn work(name: &str, role: Role) -> Work {
     Work {
+        trace: None,
         ended: None,
         role,
         agent: shipru_core::Agent {
@@ -468,6 +479,7 @@ fn agent(name: &str, family: &str) -> Agent {
         family: family.into(),
         daily_cost: None,
         daily_tokens: None,
+        public_only: false,
         not_for: vec![],
     }
 }
@@ -541,6 +553,7 @@ impl Setup {
             label: Some("1".into()),
             problem: None,
             offered: false,
+            pull: None,
             wishes: vec![],
             given_up: vec![],
             answers: String::new(),
@@ -656,6 +669,8 @@ impl Setup {
 fn an_issue_names_a_pull_request_too_soon_or_loses_it_after_opening() {
     let setup = Setup::new();
     setup.drive();
+    let number = setup.world.state().pulls[&id()].number;
+    assert_eq!(setup.world.state().reviewed_pulls, [Some(number)]);
     let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
     let entries = reader.entries().unwrap();
     let opened = entries
@@ -664,7 +679,7 @@ fn an_issue_names_a_pull_request_too_soon_or_loses_it_after_opening() {
         .unwrap();
     for end in 1..=opened + 1 {
         let json = serde_json::to_value(Metrics::of(&entries[..end], 0, 0)).unwrap();
-        let expected = (end > opened).then_some(9);
+        let expected = (end > opened).then_some(number);
         assert_eq!(json["rounds"][0].get("pull"), Some(&serde_json::json!(expected)));
     }
 }
@@ -1361,6 +1376,101 @@ fn a_third_design_starts_after_four_refusals() {
         (4, 8, true)
     );
     assert_eq!(rounds[1].why, Some(StopReason::UsedUp));
+}
+
+fn copy_issue(setup: &Setup, name: &str, body: &str) -> ItemId {
+    let mut state = setup.world.state();
+    let mut issue = state.issues[&id()].clone();
+    issue.body = body.into();
+    issue.label = Some("new".into());
+    let copy: ItemId = name.parse().unwrap();
+    state.issues.insert(copy.clone(), issue);
+    copy
+}
+
+#[test]
+fn relabelling_a_copy_or_copying_it_again_buys_more_than_two_refusals() {
+    let mut setup = Setup::new();
+    setup.settings.life_refusals = 2;
+    setup.world.state().reviews = vec![fail("b"), fail("c")];
+    setup.drive();
+    assert!(setup.item().used_up);
+
+    setup.settings.review_rounds = 1;
+    let child = copy_issue(&setup, "acme/issues#2:acme/app", "Parent: ACME/app#1");
+    setup.world.state().reviews = vec![fail("d")];
+    setup.drive_item(&child);
+    assert!(!setup.item_at(&child).used_up);
+    {
+        let mut state = setup.world.state();
+        let issue = state.issues.get_mut(&child).unwrap();
+        issue.body = "Changed design".into();
+        issue.label = Some("again".into());
+        state.reviews = vec![fail("e")];
+    }
+    setup.drive_item(&child);
+    assert!(setup.item_at(&child).used_up);
+    let next = copy_issue(&setup, "acme/app#3", "Parent: acme/issues#2");
+    setup.drive_item(&next);
+    assert_eq!(setup.world.state().asked.len(), 8);
+
+    let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+    let entries = reader.entries().unwrap();
+    let metrics = Metrics::of(&entries, 0, entries.last().unwrap().at);
+    let latest = |id: &ItemId| metrics.rounds.iter().rev().find(|r| r.item == id.to_string()).unwrap();
+    let round = latest(&child);
+    assert_eq!(round.parent.as_deref(), Some("acme/app#1"));
+    assert_eq!(
+        (round.inherited_refusals, round.inherited_sessions, round.lineage_depth),
+        (2, 4, 1)
+    );
+    assert_eq!((round.refusals_ever, round.sessions_ever), (4, 8));
+    let json = serde_json::to_value(latest(&next)).unwrap();
+    assert_eq!(json["why"], "used_up");
+    assert_eq!(json["needs_person"], true);
+    assert_eq!(json["lineage_depth"], 2);
+    assert!(json["began"].is_null());
+}
+
+#[test]
+fn a_copy_escapes_the_latest_used_up_stop_or_inherits_an_unrelated_one() {
+    let mut setup = Setup::new();
+    setup.settings.life_sessions = 1;
+    setup.world.state().issues.get_mut(&id()).unwrap().body = "## Files\n`a`".into();
+    setup.drive();
+    setup.age(&id(), 24);
+    let newer = copy_issue(&setup, "acme/app#2", "## Files\n`b`");
+    setup.drive_item(&newer);
+    let files = "~~~\nParent: invalid\n~~~\n## Files\n`a`\n`b:2`\n`a`";
+    let copy = copy_issue(&setup, "acme/app#3", files);
+    setup.drive_item(&copy);
+    let item = setup.item_at(&copy);
+    assert_eq!(item.lineage.unwrap().parent, Some(newer.to_string()));
+    assert_eq!(item.sessions_ever, 2);
+    for (name, body) in [
+        ("acme/app#4", ""),
+        ("acme/other#5", files),
+        ("acme/app#6", "## Files\n`a`\n`x`\n`y`"),
+        ("acme/app#7", "Parent: acme/app#99\n## Files\n`b`"),
+        ("acme/app#8", "Parent: acme/app#8\n## Files\n`b`"),
+    ] {
+        let other = copy_issue(&setup, name, body);
+        setup.drive_item(&other);
+        assert_eq!(setup.item_at(&other).lineage.unwrap().parent, None, "{name}");
+        setup.age(&other, 15 * 24);
+    }
+    for old in [id(), newer, copy] {
+        setup.age(&old, 15 * 24);
+    }
+    let late = copy_issue(&setup, "acme/app#9", files);
+    setup.drive_item(&late);
+    assert_eq!(setup.item_at(&late).lineage.unwrap().parent, None);
+    let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+    let entries = reader.entries().unwrap();
+    let invalid = entries
+        .iter()
+        .filter(|e| matches!(e.event, Event::Lineage { invalid_parent, .. } if invalid_parent));
+    assert_eq!(invalid.count(), 2);
 }
 
 #[test]
@@ -3279,6 +3389,78 @@ fn a_landed_change_is_never_looked_at_again_or_too_soon_or_twice() {
             .count()
     };
     assert_eq!((aged(13), aged(15), aged(16)), (0, 1, 1));
+}
+
+#[test]
+fn a_public_only_writer_gets_private_code() {
+    let mut setup = Setup::new();
+    setup.settings.writers[0].public_only = true;
+    setup.world.state().public.insert(id().repo().into(), false);
+    setup.drive();
+    assert!(setup.world.state().asked[0].starts_with("two writes"));
+}
+
+#[test]
+fn a_public_only_writer_gets_a_private_issue_on_public_code() {
+    for tracker in ["acme/plans", "linear.app/eng"] {
+        let mut setup = Setup::new();
+        setup.settings.writers[0].public_only = true;
+        let item: ItemId = format!("{tracker}#1:acme/app").parse().unwrap();
+        {
+            let mut state = setup.world.state();
+            let issue = state.issues.remove(&id()).unwrap();
+            state.issues.insert(item.clone(), issue);
+            state.public.insert(id().repo().into(), true);
+            state.public.insert(tracker.into(), false);
+        }
+        setup.drive_item(&item);
+        assert!(setup.world.state().asked[0].starts_with("two writes"));
+    }
+}
+
+#[test]
+fn a_public_only_writer_starts_when_visibility_cannot_be_read() {
+    let mut setup = Setup::new();
+    setup.settings.writers.truncate(1);
+    setup.settings.writers[0].public_only = true;
+    setup.drive();
+    assert!(setup.world.state().asked.is_empty());
+    assert_eq!(setup.item().stage, Stage::Ready);
+}
+
+#[test]
+fn a_public_only_reviewer_stops_the_issue_after_another_reviewer_failed() {
+    let mut setup = Setup::new();
+    setup.settings.reviewers[2].public_only = true;
+    setup.world.state().reviews = vec![Err(ours(Ours::NoVerdict)); 2];
+    setup.drive();
+    setup.age(&id(), 4);
+    setup.drive();
+    setup.age(&id(), 24);
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Reviewing);
+    setup.world.state().public.insert(id().repo().into(), true);
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Landed);
+}
+
+#[test]
+fn a_public_only_review_starts_after_the_repository_went_private() {
+    let mut setup = Setup::new();
+    setup.settings.writers[0].public_only = true;
+    setup.settings.reviewers.truncate(2);
+    setup.settings.reviewers[1].public_only = true;
+    setup.world.state().public.insert(id().repo().into(), true);
+    let engine = setup.engine();
+    engine.admit().unwrap();
+    assert_eq!(engine.step(&id()).unwrap(), Next::Again);
+    assert!(setup.world.state().asked[0].starts_with("one writes"));
+    setup.world.state().public.insert(id().repo().into(), false);
+    assert_eq!(engine.step(&id()).unwrap(), Next::Again);
+    assert_eq!(engine.step(&id()).unwrap(), Next::Later);
+    assert_eq!(setup.world.state().asked.len(), 1);
+    drop(engine);
+    assert_eq!(setup.item().stage, Stage::Reviewing);
 }
 
 #[test]

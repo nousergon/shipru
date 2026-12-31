@@ -8,6 +8,11 @@ use crate::{Fault, Issue, Note};
 pub enum Event {
     /// A labelled issue was accepted. `label` is the act of labelling, so doing it again is seen.
     Admitted { label: String, labels: Vec<String> },
+    Lineage {
+        lineage: crate::spec::Lineage,
+        files: Vec<String>,
+        invalid_parent: bool,
+    },
     /// The label was put on again, whatever happened before.
     Relabelled { label: String, labels: Vec<String> },
     /// The title and body turned down by reviews, or a new label asking for the same work.
@@ -191,9 +196,18 @@ pub struct Agent {
     pub family: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Trace {
+    pub id: String,
+    pub date: String,
+    pub saved: bool,
+}
+
 /// One agent session. `None` means the agent did not say, which is never zero.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Work {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<Trace>,
     /// Whether the session ended by itself. Older ledgers only have the following failure to tell us.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<bool>,

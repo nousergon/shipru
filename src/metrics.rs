@@ -17,10 +17,17 @@ const FORMAT: u32 = 2;
 #[derive(Debug, Serialize)]
 pub struct Metrics {
     pub format: u32,
+    pub traces: BTreeMap<String, Traces>,
     pub total: Total,
     /// What each model did, as a writer and as a reviewer.
     pub models: Vec<Model>,
     pub rounds: Vec<Round>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Traces {
+    pub saved: u64,
+    pub failed: u64,
 }
 
 /// An issue from being labelled to its end. Labelling it again starts another round.
@@ -36,9 +43,16 @@ pub struct Round {
     /// It is somebody else's pull request, and only its review was asked for.
     pub offered: bool,
     pub pull: Option<u64>,
+    /// The commit on the default branch when Shipru merged the draft.
+    pub shipru_merge_commit: Option<String>,
     pub stage: Stage,
     pub waits_for_person: bool,
     pub why: Option<StopReason>,
+    pub parent: Option<String>,
+    pub inherited_refusals: u32,
+    pub inherited_sessions: u32,
+    pub lineage_depth: u32,
+    pub needs_person: bool,
     pub refusals_ever: u32,
     pub sessions_ever: u32,
     pub used_up: bool,
@@ -236,8 +250,17 @@ impl Faults {
 impl Metrics {
     /// `entries` are in order within each item. Only rounds taken at `since` or later count.
     pub fn of(entries: &[Entry], since: u64, now: u64) -> Self {
+        let mut traces = BTreeMap::<String, Traces>::new();
         let mut rounds: Vec<Round> = vec![];
         for (n, entry) in entries.iter().enumerate() {
+            if entry.at >= since
+                && let Event::Worked(work) = &entry.event
+                && let Some(trace) = &work.trace
+            {
+                let day = traces.entry(trace.date.clone()).or_default();
+                day.saved += u64::from(trace.saved);
+                day.failed += u64::from(!trace.saved);
+            }
             if let Event::Admitted { labels, .. } | Event::Relabelled { labels, .. } = &entry.event {
                 let mut round = Round::new(entry, labels);
                 round.again = rounds.last().is_some_and(|last| {
@@ -269,6 +292,7 @@ impl Metrics {
         rounds.retain(|round| round.taken >= since);
         Self {
             format: FORMAT,
+            traces,
             total: total(&rounds, now),
             models: models(&rounds),
             rounds,
@@ -319,8 +343,14 @@ impl Round {
             ended: None,
             offered: entry.after.offered.is_some(),
             pull: entry.after.offered.as_ref().map(|_| entry.id.number()),
+            shipru_merge_commit: None,
             stage: entry.after.stage,
             why: None,
+            parent: None,
+            inherited_refusals: 0,
+            inherited_sessions: 0,
+            lineage_depth: 0,
+            needs_person: false,
             refusals_ever: 0,
             sessions_ever: 0,
             used_up: false,
@@ -376,6 +406,13 @@ impl Round {
 
     fn note(&mut self, entry: &Entry, until: u64) {
         self.waits_for_person = entry.after.waits_for_person;
+        if let Some(lineage) = &entry.after.lineage {
+            self.parent.clone_from(&lineage.parent);
+            self.inherited_refusals = lineage.inherited_refusals;
+            self.inherited_sessions = lineage.inherited_sessions;
+            self.lineage_depth = lineage.lineage_depth;
+            self.needs_person = entry.after.used_up && lineage.needs_person();
+        }
         self.refusals_ever = entry.after.refusals_ever;
         self.sessions_ever = entry.after.sessions_ever;
         self.used_up = entry.after.used_up;
@@ -475,8 +512,10 @@ impl Round {
                     });
                 }
             }
-            Event::Merged { by, head, .. } => {
-                self.unaided = *by == MergedBy::Shipru && !self.again;
+            Event::Merged { by, head, commit } => {
+                let shipru = *by == MergedBy::Shipru;
+                self.shipru_merge_commit = shipru.then(|| commit.clone());
+                self.unaided = shipru && !self.again;
                 let ours = self.versions.iter().find(|one| one.head == *head).cloned();
                 self.edited = ours.is_none();
                 // The newest one may still have been on its way.
@@ -769,6 +808,7 @@ mod tests {
 
     fn work(role: Role, model: &str, cost: Option<u64>) -> Event {
         Event::Worked(Work {
+            trace: None,
             ended: None,
             role,
             agent: Agent {
@@ -962,6 +1002,57 @@ mod tests {
             let good = metrics.models.iter().find(|one| one.model == "good").unwrap();
             assert_eq!((good.ended, good.landed), (1, 1));
         }
+    }
+
+    #[test]
+    fn a_round_exports_the_wrong_shipru_merge_commit() {
+        let started = Event::Started {
+            writer: "a".into(),
+            wishes: 0,
+            anew: false,
+        };
+        let mut events = vec![
+            Event::Admitted {
+                label: "1".into(),
+                labels: vec![],
+            },
+            started.clone(),
+            committed("draft"),
+        ];
+        let mut all = entries("o/r#1", &events);
+        let merged = |by| Event::Merged {
+            head: "draft".into(),
+            commit: "squash".into(),
+            by,
+        };
+        events.push(merged(MergedBy::Person));
+        all.extend(entries("o/r#2", &events));
+        events.pop();
+        // The next writer hands in the same draft, so both rounds fold into the first.
+        events.extend([
+            Event::Withdrawn {
+                why: Cancelled::Unlabelled,
+            },
+            Event::Relabelled {
+                label: "2".into(),
+                labels: vec![],
+            },
+            started,
+            committed("draft"),
+            Event::CheckPassed { head: "draft".into() },
+            Event::Approved {
+                head: "draft".into(),
+                by: "x".into(),
+            },
+            merged(MergedBy::Shipru),
+        ]);
+        all.extend(entries("o/r#3", &events));
+        let rounds = serde_json::to_value(Metrics::of(&all, 0, 11000).rounds).unwrap();
+        assert_eq!(rounds.as_array().unwrap().len(), 3);
+        for index in [0, 1] {
+            assert_eq!(rounds[index].get("shipru_merge_commit"), Some(&serde_json::Value::Null));
+        }
+        assert_eq!(rounds[2]["shipru_merge_commit"], "squash");
     }
 
     #[test]

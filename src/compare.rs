@@ -1,5 +1,5 @@
 //! Which model is best at this code: each one gets issues that people already solved, starts from the code as it
-//! was, and is graded by the tests of the change that solved it. Nothing here reaches GitHub.
+//! was, and is graded by the tests of the change that solved it.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -14,7 +14,7 @@ use shipru_core::{Draft, Fault, ItemId, Ours, Work};
 use tracing::{info, warn};
 
 use crate::{
-    engine::{Agent, Failure, Issue, Trouble, Workshop},
+    engine::{Agent, Failure, Issue, Trouble, Visibility, Workshop},
     git::{Remote, Repo},
     report,
     workshop::{Shop, Source},
@@ -187,7 +187,7 @@ fn lines<T: for<'a> Deserialize<'a>>(text: &str) -> io::Result<Vec<T>> {
 /// Gives each task to each agent until it was graded `times` times. `origin` is where the real code is, and `read` finds
 /// an issue's text.
 /// What is on record already is not done again, so it can be stopped and started.
-pub fn run<O: Source>(
+pub fn run<O: Source + Visibility>(
     origin: &O,
     read: impl Fn(&ItemId) -> Result<Issue, Trouble>,
     shop: &Shop<Past>,
@@ -252,6 +252,9 @@ pub fn run<O: Source>(
                 out.insert(name);
                 continue;
             };
+            if !agent.may_see(&id, origin) {
+                continue;
+            }
             let (work, result) = exam.sit(shop, &issue, name, budget);
             let fault = result.as_ref().err().map(|failure| failure.fault);
             let solved = match fault {
@@ -588,6 +591,7 @@ mod tests {
             labels: vec![kind.into()],
             outcome: Outcome::Tried {
                 work: Box::new(Work {
+                    trace: None,
                     ended: None,
                     role: Role::Writer,
                     agent: shipru_core::Agent {
@@ -617,6 +621,7 @@ mod tests {
             family: "f".into(),
             daily_cost: None,
             daily_tokens: None,
+            public_only: false,
             not_for: vec![],
         });
         let models = agents.iter().map(|agent| (agent.name.clone(), "now".into())).collect();
