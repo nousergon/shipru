@@ -95,7 +95,7 @@ pub struct Config {
     github: GithubSettings,
     linear: Option<LinearSettings>,
     repo: Vec<Repository>,
-    router: Option<Router>,
+    router: Option<pi::Router>,
     agents: BTreeMap<String, AgentSettings>,
     roles: Roles,
     #[serde(default)]
@@ -185,15 +185,6 @@ struct InstallSettings {
     lists: Vec<String>,
     /// Where it may download from, such as `pypi.org`.
     hosts: Vec<String>,
-}
-
-/// Anything that speaks the OpenAI-compatible interface.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Router {
-    url: String,
-    key_env: Option<String>,
-    headers: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -761,10 +752,9 @@ impl Config {
             places: vec![],
             env: vec![],
             hosts: vec![],
-            files: vec![],
+            pi: None,
             sign_in: None,
             knows_cost: true,
-            is_pi: false,
             is_claude: false,
         };
         let mut variables = agent.env.clone();
@@ -807,7 +797,7 @@ impl Config {
                 });
             }
             "pi" => {
-                let (Some(router), Some(model)) = (&self.router, &agent.model) else {
+                let (Some(router), Some(_)) = (&self.router, &agent.model) else {
                     return Err(wrong(format!("{name} runs in Pi, so it needs a model and a [router]")));
                 };
                 program.command = vec!["pi-acp".into()];
@@ -815,17 +805,7 @@ impl Config {
                 also = Some("pi".to_owned());
                 program.hosts = vec![self.router_host()?];
                 program.knows_cost = agent.price.is_some();
-                program.files = pi::files(
-                    &router.url,
-                    router.key_env.as_deref(),
-                    router.headers.as_ref(),
-                    &agent.family,
-                    model,
-                    agent.price,
-                )
-                .map(|(path, text)| (path.into(), text))
-                .into();
-                program.is_pi = true;
+                program.pi = Some((router.clone(), agent.price));
                 variables.extend(router.key_env.clone());
             }
             _ if agent.command.is_some() => {}

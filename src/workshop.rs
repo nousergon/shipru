@@ -80,13 +80,10 @@ pub struct Program {
     pub places: Vec<PathBuf>,
     pub env: Vec<(String, String)>,
     pub hosts: Vec<Host>,
-    /// Files it finds in its home folder, such as its settings.
-    pub files: Vec<(PathBuf, String)>,
+    pub pi: Option<(pi::Router, Option<pi::Price>)>,
     pub sign_in: Option<SignInFile>,
     /// Whether the cost it reports is real. An agent that doesn't know its model's price says zero.
     pub knows_cost: bool,
-    /// Whether its tokens are in Pi's own log.
-    pub is_pi: bool,
     /// Claude needs a custom header even when neither the project nor the agent supplies any.
     pub is_claude: bool,
 }
@@ -1059,9 +1056,14 @@ impl<S: Source> Shop<S> {
             };
             return (None, Err(failure));
         };
-        for (path, text) in &program.files {
-            if let Err(error) = room.put(path, text) {
-                return (None, Err(error.into()));
+        let mut env = self.env(id);
+        program.add_env(&mut env, self.agent_job(id, role), room.context.parent());
+        if let Some((router, price)) = &program.pi {
+            let models = router.models(&env);
+            for (path, text) in pi::files(router, &program.family, &program.model, *price, models) {
+                if let Err(error) = room.put(Path::new(path), &text) {
+                    return (None, Err(error.into()));
+                }
             }
         }
         // Not the project's own: the tests that the model runs need those, and `PATH` may be one.
@@ -1077,9 +1079,6 @@ impl<S: Source> Shop<S> {
             Err(error) => return (None, Err(error.into())),
         };
         let writes = role == Role::Writer;
-        let job = self.agent_job(id, role);
-        let mut env = self.env(id);
-        program.add_env(&mut env, job, room.context.parent());
         // Claude Code reads the file that this names. Pi's settings name it too, and Codex keeps keys back by itself.
         let forget = room.home.join(FORGET);
         env.push(("CLAUDE_ENV_FILE".into(), forget.to_string_lossy().into_owned()));
@@ -1143,7 +1142,7 @@ impl<S: Source> Shop<S> {
             },
             instructions,
             took: Seconds(u32::try_from(began.elapsed().as_secs()).unwrap_or(u32::MAX)),
-            tokens: tokens.or_else(|| program.is_pi.then(|| pi::tokens(&room.home)).flatten()),
+            tokens: tokens.or_else(|| program.pi.is_some().then(|| pi::tokens(&room.home)).flatten()),
             cost: cost.filter(|_| program.knows_cost),
             findings: None,
             notes: Vec::new(),
