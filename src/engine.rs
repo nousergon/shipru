@@ -83,6 +83,7 @@ pub struct Issue {
     pub problem: Option<shipru_core::Issue>,
     /// It is a pull request that somebody else offers for review.
     pub offered: bool,
+    pub pull: Option<u64>,
     /// What people who may change the repository asked for on its pull request, oldest first.
     pub wishes: Vec<String>,
     /// What reviews found in an earlier version, which was given up.
@@ -1012,6 +1013,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         } else {
             item
         };
+        issue.pull = pull.as_ref().map(|pull| pull.number);
         let offered = pull.is_some();
         if let Some(Pull {
             head,
@@ -1128,7 +1130,8 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 }
                 let workflows = self.changes_workflows(id, head)?;
                 if !workflows {
-                    if !self.publish(id, &issue, head, false)? {
+                    issue.pull = self.publish(id, &issue, head, false)?;
+                    if issue.pull.is_none() {
                         return self.stop(id, item, StopReason::TakenOver);
                     }
                     match self.blocked(id, head)? {
@@ -1149,7 +1152,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 let closed = pull.as_ref().is_some_and(|pull| pull.state == PullState::Closed);
                 let shown = pull.as_ref().map(|pull| pull.head.clone());
                 let Some(pull) = pull.filter(|pull| !closed && pull.head == head) else {
-                    if !closed && self.changes_workflows(id, head)? && self.publish(id, &issue, head, true)? {
+                    if !closed && self.changes_workflows(id, head)? && self.publish(id, &issue, head, true)?.is_some() {
                         return Ok(Next::Later);
                     }
                     // For minutes after a push, GitHub may show the commit before it, or no pull request yet.
@@ -1585,21 +1588,27 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         known.map_err(|failure| Interrupted::Failed(failure, None))
     }
 
-    /// Pushes a change and opens its pull request. `false` if someone else's commits are there.
-    fn publish(&self, id: &ItemId, issue: &Issue, head: &str, workflows: bool) -> Result<bool, Interrupted> {
+    /// Pushes a change and returns its pull request number. `None` if someone else's commits are there.
+    fn publish(&self, id: &ItemId, issue: &Issue, head: &str, workflows: bool) -> Result<Option<u64>, Interrupted> {
         let pushed = self.once(
             id,
             Action::Push,
             || Ok(self.hub.pushed(id)?.as_deref() == Some(head)),
             || self.hub.push(id, head, workflows),
         )?;
-        if pushed && self.hub.pull(id)?.is_none() {
+        if !pushed {
+            return Ok(None);
+        }
+        let number = if let Some(pull) = self.hub.pull(id)? {
+            pull.number
+        } else {
             let action = Action::OpenPullRequest;
             self.record(id, &Event::Intended { action })?;
             let number = self.hub.open_pull(id, &issue.title, &introduce(id), &issue.labels)?;
             self.settle(id, action, true, Some(number))?;
-        }
-        Ok(pushed)
+            number
+        };
+        Ok(Some(number))
     }
 
     /// Record the outcome with the cost, even if a base change makes the verdict obsolete.
@@ -1608,7 +1617,11 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         if let Some(mut work) = session.work {
             work.ended
                 .get_or_insert_with(|| !session.result.as_ref().is_err_and(|failure| failure.fault.cut_short()));
+            let failed = work.trace.as_ref().is_some_and(|trace| !trace.saved);
             self.record(id, &Event::Worked(work))?;
+            if failed {
+                self.alerts.trace_failed();
+            }
         }
         if session.result.is_ok() {
             let mut resting = lock(&self.resting);

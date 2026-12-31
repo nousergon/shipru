@@ -105,6 +105,11 @@ async function look() {
     tile(dollars(total.used.cost, total.used.unknown_cost, total.used.sessions) || "$0.00", "spent, failed drafts included"),
     tile(total.aged ? `${total.standing} of ${total.aged}` : "none yet", "still stand two weeks after landing"),
   );
+  const latest = Object.entries(data.metrics.traces).at(-1);
+  if (latest) {
+    const [date, { saved, failed }] = latest;
+    at("tiles").append(tile(`${saved} saved, ${failed} failed`, `agent traces on ${date} UTC`));
+  }
   days(rounds, period);
 
   table("now", ["Issue", "Stage", "Taken", "Writer", "Drafts", "What holds it up"],

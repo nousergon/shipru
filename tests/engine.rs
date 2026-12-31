@@ -71,6 +71,7 @@ struct State {
     heard: Vec<usize>,
     /// How many earlier reviews each reviewer was told of.
     earlier: Vec<usize>,
+    reviewed_pulls: Vec<Option<u64>>,
     /// A person merges, before GitHub does what it was asked to.
     clicked: bool,
     /// GitHub merges while it is being asked not to.
@@ -441,6 +442,7 @@ impl Workshop for &World {
         self.call(|s| {
             s.heard.push(issue.wishes.len());
             s.earlier.push(issue.heard.len());
+            s.reviewed_pulls.push(issue.pull);
             s.asked.push(format!("{reviewer} reviews {head}"));
             s.offer = s.pushed.take().or(s.offer.take());
             Session {
@@ -453,6 +455,7 @@ impl Workshop for &World {
 
 fn work(name: &str, role: Role) -> Work {
     Work {
+        trace: None,
         ended: None,
         role,
         agent: shipru_core::Agent {
@@ -550,6 +553,7 @@ impl Setup {
             label: Some("1".into()),
             problem: None,
             offered: false,
+            pull: None,
             wishes: vec![],
             given_up: vec![],
             answers: String::new(),
@@ -665,6 +669,8 @@ impl Setup {
 fn an_issue_names_a_pull_request_too_soon_or_loses_it_after_opening() {
     let setup = Setup::new();
     setup.drive();
+    let number = setup.world.state().pulls[&id()].number;
+    assert_eq!(setup.world.state().reviewed_pulls, [Some(number)]);
     let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
     let entries = reader.entries().unwrap();
     let opened = entries
@@ -673,7 +679,7 @@ fn an_issue_names_a_pull_request_too_soon_or_loses_it_after_opening() {
         .unwrap();
     for end in 1..=opened + 1 {
         let json = serde_json::to_value(Metrics::of(&entries[..end], 0, 0)).unwrap();
-        let expected = (end > opened).then_some(9);
+        let expected = (end > opened).then_some(number);
         assert_eq!(json["rounds"][0].get("pull"), Some(&serde_json::json!(expected)));
     }
 }

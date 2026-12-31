@@ -591,6 +591,7 @@ mod tests {
             labels: vec![kind.into()],
             outcome: Outcome::Tried {
                 work: Box::new(Work {
+                    trace: None,
                     ended: None,
                     role: Role::Writer,
                     agent: shipru_core::Agent {

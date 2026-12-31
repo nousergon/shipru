@@ -74,6 +74,12 @@ fn lifetime_limits_are_ignored_or_missing_from_old_settings() {
 }
 
 #[test]
+fn a_rejected_trace_command_appears_in_the_error() {
+    let said = refusal(&format!("trace_store = ['private-value', 1]\n{WHOLE}"));
+    assert!(said.contains("trace_store") && !said.contains("private-value"));
+}
+
+#[test]
 fn a_setting_that_is_misspelled_or_can_not_work() {
     shop(WHOLE).unwrap();
     for (from, to, says) in [

@@ -54,6 +54,7 @@ pub enum Level {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    trace_store: Option<crate::trace::Store>,
     /// For every repository that doesn't set its own.
     #[serde(default = "observe")]
     level: Level,
@@ -406,6 +407,9 @@ impl Config {
     }
 
     fn checked(self) -> Result<Self, Error> {
+        if self.trace_store.as_ref().is_some_and(|store| !store.valid()) {
+            return Err(wrong("trace_store needs a command and its arguments or an S3 prefix"));
+        }
         let config = self;
         for name in config.roles.write.iter().chain(&config.roles.review) {
             config.agent(name)?;
@@ -702,6 +706,7 @@ impl Config {
         };
         let minutes = |minutes: u64| Duration::from_secs(minutes * 60);
         Ok(Shop {
+            trace_store: self.trace_store.clone(),
             rules,
             dir: self.folder.clone(),
             installed: self.folder.join("installed"),
@@ -760,6 +765,7 @@ impl Config {
             sign_in: None,
             knows_cost: true,
             is_pi: false,
+            is_claude: false,
         };
         let mut variables = agent.env.clone();
         // What to install when a program is missing.
@@ -767,6 +773,7 @@ impl Config {
         let mut also = None;
         match runs {
             "claude" => {
+                program.is_claude = true;
                 program.command = vec!["claude-agent-acp".into()];
                 from = Some("@agentclientprotocol/claude-agent-acp");
                 program.write_mode = Some("auto".into());
@@ -856,11 +863,34 @@ impl Config {
             });
         }
         for wanted in variables {
-            let value = variable(&wanted).ok_or_else(|| wrong(format!("{name} needs the variable {wanted}")))?;
+            let mut value = variable(&wanted).ok_or_else(|| wrong(format!("{name} needs the variable {wanted}")))?;
+            if runs == "codex" && wanted == "CODEX_CONFIG" {
+                value = codex_headers(&value)?;
+            }
             program.env.push((wanted, value));
         }
         Ok(program)
     }
+}
+
+fn codex_headers(value: &str) -> Result<String, Error> {
+    let invalid = || wrong("invalid provider headers in CODEX_CONFIG");
+    let mut config: serde_json::Value = serde_json::from_str(value).map_err(|_| invalid())?;
+    let Some(providers) = config.get_mut("model_providers") else {
+        return Ok(value.into());
+    };
+    for provider in providers.as_object_mut().ok_or_else(invalid)?.values_mut() {
+        let fields = provider.as_object_mut().ok_or_else(invalid)?;
+        fields.entry("env_http_headers").or_insert(serde_json::json!({}));
+        for field in ["http_headers", "env_http_headers"] {
+            if let Some(headers) = fields.get_mut(field) {
+                let headers = headers.as_object_mut().ok_or_else(invalid)?;
+                headers.retain(|name, _| !name.eq_ignore_ascii_case(crate::trace::TRACEPARENT));
+            }
+        }
+        provider["env_http_headers"][crate::trace::TRACEPARENT] = crate::trace::TRACEPARENT_ENV.into();
+    }
+    Ok(config.to_string())
 }
 
 fn hosts(names: &[&str]) -> Result<Vec<Host>, Error> {
