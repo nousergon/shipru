@@ -16,7 +16,14 @@ while read -r line; do
   *'"method":"session/prompt"'*)
     [ -z "$UNPAID" ] || { reply "\"error\":$UNPAID"; continue; }
     printf '%s' "$line" > "$HOME/prompt"
-    eval "$ACT" >&2
+    # Most tests exercise something else. Give those drafts a complete handover.
+    report='Consumers: no changed interface because only test data changed'
+    case $line in *'Acceptance 1:'*) report="Acceptance 1: fixture check passed\n$report" ;; esac
+    case $line in
+      *'For a draft, include'*) eval "$ACT" >&2; [ -n "$CUSTOM" ] || SAY="$report\n$SAY" ;;
+      *'The draft lacks these handover lines:'*) if [ -n "$CUSTOM" ]; then eval "$ACT" >&2; else SAY=$report; fi ;;
+      *) eval "$ACT" >&2 ;;
+    esac
     update '{"sessionUpdate":"usage_update","used":10,"size":100,"cost":{"amount":0.25,"currency":"USD"}}'
     update "{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"$SAY\"}}"
     reply '"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"cachedReadTokens":80,"outputTokens":10,"totalTokens":100}}' ;;
