@@ -632,6 +632,20 @@ fn a_missing_handover_cannot_be_supplied_without_changing_the_draft_again() {
 }
 
 #[test]
+fn a_finished_change_is_thrown_away_for_a_word_in_its_handover() {
+    let setup = Setup::new(
+        r#"CUSTOM=yes
+        case $line in
+        *"For a draft, include"*) echo b > b.txt; SAY="Consumers: read is used by load, whose output does not change" ;;
+        *"lacks 'because'"*"whose output does not change"*) test -f asked && SAY="Consumers: read is used by load" || touch asked ;;
+        esac"#,
+        "Done",
+    );
+    let change = setup.written();
+    assert_eq!(change.answers, "Consumers: read is used by load");
+}
+
+#[test]
 fn a_private_consumer_report_reaches_the_reviewer() {
     let mut setup = Setup::new(
         r#"CUSTOM=yes
