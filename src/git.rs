@@ -24,6 +24,8 @@ use crate::engine::{Change, Trouble};
 
 /// How much history an agent gets to read.
 const HISTORY: &str = "50";
+/// The author of drafts made here.
+const AUTHOR: &str = "shipru@localhost";
 /// Who wrote a commit that doesn't say it, such as a person's.
 const UNKNOWN: &str = "?";
 /// Git's own name for a folder with nothing in it.
@@ -104,6 +106,7 @@ impl Repo {
         sign_in(&mut command, remote);
         let pushed = command.output().map_err(broken)?;
         if pushed.status.success() {
+            self.draft_git(["update-ref", &sent_ref(key), commit])?;
             return Ok(true);
         }
         // The form that programs may rely on: a line that starts with "!" and ends with the reason.
@@ -123,14 +126,14 @@ impl Repo {
 
     /// Where the next draft of an issue starts: the last draft with the newest
     /// code merged in. If the two conflict, the new code wins and the draft is
-    /// written again on top, so the branch only ever moves forward.
+    /// written again on top. The published branch only ever moves forward.
     pub fn start(&self, key: &str, default: &str) -> Result<String, Trouble> {
         let Some(last) = self.last(key)? else {
             return Ok(default.to_owned());
         };
         match self.catch_up(key, &last, default)? {
             Some(merged) => Ok(merged),
-            None => self.over(&last, default),
+            None => self.with_latest(key, &format!("{default}^{{tree}}"), &last, default),
         }
     }
 
@@ -154,7 +157,12 @@ impl Repo {
         if writers.is_empty() {
             return Ok(true);
         }
-        self.forget(key, &self.over(&last, default)?)?;
+        let fresh = match self.replace(key, &last)? {
+            Some((parent, _)) if self.contains(default, &parent)? => default.to_owned(),
+            Some((parent, _)) => self.over(&parent, default)?,
+            None => self.over(&last, default)?,
+        };
+        self.forget(key, &fresh)?;
         Ok(true)
     }
 
@@ -178,13 +186,17 @@ impl Repo {
             }
         }
         let since = format!("^{since}");
-        let names = self.git([
+        self.written_by(&range, &since)
+    }
+
+    fn written_by(&self, range: &str, limit: &str) -> Result<Vec<String>, Trouble> {
+        let names = self.draft_git([
             "log",
             "--reverse",
             "--no-merges",
-            "--format=by %(trailers:key=Written-by,valueonly,separator=%x20)",
-            &range,
-            &since,
+            "--format=by %(trailers:key=Written-by,valueonly,separator=%x0aby%x20)",
+            limit,
+            range,
         ])?;
         let mut writers: Vec<String> = Vec::new();
         for line in names.lines() {
@@ -200,7 +212,7 @@ impl Repo {
 
     /// The last draft of an issue.
     pub fn last(&self, key: &str) -> Result<Option<String>, Trouble> {
-        let pushed = self.find(&format!("refs/shipru/pushed/{key}"))?;
+        let pushed = self.find(&pushed_ref(key))?;
         let ours = self.find(&draft_ref(key))?;
         Ok(match (pushed, ours) {
             (Some(pushed), Some(ours)) if self.contains(&ours, &pushed)? => Some(ours),
@@ -214,17 +226,38 @@ impl Repo {
         if self.contains(commit, default)? {
             return Ok(Some(commit.to_owned()));
         }
-        let Ok(tree) = self.git(["merge-tree", "--write-tree", "--name-only", commit, default]) else {
+        let Some(tree) = self.merge_tree(commit, default)? else {
             return Ok(None);
         };
-        let merged = self.join(&tree, commit, default)?;
-        self.keep(key, &merged)?;
-        Ok(Some(merged))
+        self.with_latest(key, &tree, commit, default).map(Some)
+    }
+
+    fn merge_tree(&self, left: &str, right: &str) -> Result<Option<String>, Trouble> {
+        self.try_git(["merge-tree", "--write-tree", "--name-only", left, right])
+    }
+
+    fn with_latest(&self, key: &str, tree: &str, last: &str, default: &str) -> Result<String, Trouble> {
+        let head = if let Some((parent, _)) = self.replace(key, last)? {
+            // Merge below the draft so the next repair can still replace it.
+            let base = if self.contains(default, &parent)? {
+                default.to_owned()
+            } else if let Some(tree) = self.merge_tree(&parent, default)? {
+                self.join(&tree, &parent, default)?
+            } else {
+                self.over(&parent, default)?
+            };
+            let message = self.draft_git(["show", "-s", "--format=%B", last])?;
+            self.draft_git(["commit-tree", tree, "-p", &base, "-m", &message])?
+        } else {
+            self.join(tree, last, default)?
+        };
+        self.keep(key, &head)?;
+        Ok(head)
     }
 
     fn join(&self, tree: &str, commit: &str, default: &str) -> Result<String, Trouble> {
         let message = "Merge the latest code";
-        self.git(["commit-tree", tree, "-p", commit, "-p", default, "-m", message])
+        self.draft_git(["commit-tree", tree, "-p", commit, "-p", default, "-m", message])
     }
 
     /// Fills an empty folder with one commit and some history. The folder
@@ -275,7 +308,50 @@ impl Repo {
         files.collect::<io::Result<_>>().map_err(broken)
     }
 
-    /// Commits what a folder holds now, on top of `parent`, without the files of `extra` that are still the same.
+    /// Git can skip a broken ref with only a warning. Never decide what to publish from a partial answer.
+    fn draft_git<const N: usize>(&self, args: [&str; N]) -> Result<String, Trouble> {
+        self.try_git(args)?.ok_or_else(|| Trouble {
+            what: Ours::Git,
+            detail: format!("git {} failed in Repo::draft_git", args[0]),
+        })
+    }
+
+    // For merge-base, merge-tree and diff --quiet, exit 1 is a negative answer.
+    fn try_git<const N: usize>(&self, args: [&str; N]) -> Result<Option<String>, Trouble> {
+        let failed = || Trouble {
+            what: Ours::Git,
+            detail: format!("git {} failed in Repo::try_git", args[0]),
+        };
+        let result = self.command(args).output().map_err(|_| failed())?;
+        match (result.status.code(), result.stderr.as_slice()) {
+            // A patch can contain arbitrary bytes, even with --text.
+            (Some(0), []) if args[0] == "diff" => Ok(Some(String::from_utf8_lossy(&result.stdout).into_owned())),
+            (Some(0), []) => {
+                let text = String::from_utf8(result.stdout).map_err(|_| failed())?;
+                Ok(Some(text.trim_end().to_owned()))
+            }
+            (Some(1), []) => Ok(None),
+            _ => Err(failed()),
+        }
+    }
+
+    /// The fetched branch covers a crash between pushing and recording the push.
+    fn replace(&self, key: &str, base: &str) -> Result<Option<(String, Vec<String>)>, Trouble> {
+        let (sent, pushed, default) = (sent_ref(key), pushed_ref(key), "refs/shipru/default");
+        let refs = self.draft_git(["for-each-ref", "--contains", base, &sent, &pushed, default])?;
+        if !refs.is_empty() {
+            return Ok(None);
+        }
+        let about = self.draft_git(["show", "-s", "--format=%ae %P", base])?;
+        let [AUTHOR, parent] = about.split(' ').collect::<Vec<_>>()[..] else {
+            return Ok(None);
+        };
+        let writers = self.written_by(base, "--no-walk")?;
+        let known = !writers.is_empty() && writers.iter().all(|name| name != UNKNOWN);
+        Ok(known.then(|| (parent.to_owned(), writers)))
+    }
+
+    /// Commits what a folder holds now, without the files of `extra` that are still the same.
     /// `None` if nothing changed. Does not move the draft ref; call `keep` after checking the commit.
     pub fn commit(
         &self,
@@ -284,6 +360,7 @@ impl Repo {
         from: &Path,
         extra: &Extra,
         message: &str,
+        writer: &str,
     ) -> Result<Option<String>, Trouble> {
         let index = self.dir.join(format!("index-{}", key.replace('/', "-")));
         let at = |args: &[&str]| output(self.on(from, &index, args));
@@ -308,13 +385,22 @@ impl Repo {
         if tree == self.git(["rev-parse", &format!("{parent}^{{tree}}")])? {
             return Ok(None);
         }
-        let head = self.git(["commit-tree", &tree, "-p", parent, "-m", message])?;
+        let draft = self.replace(key, parent)?;
+        let (parent, mut writers) = draft.unwrap_or_else(|| (parent.to_owned(), vec![]));
+        if !writers.iter().any(|name| name == writer) {
+            writers.push(writer.to_owned());
+        }
+        let mut message = format!("{message}\n");
+        for name in writers {
+            let _ = write!(message, "\nWritten-by: {name}");
+        }
+        let head = self.draft_git(["commit-tree", &tree, "-p", &parent, "-m", &message])?;
         Ok(Some(head))
     }
 
     /// Makes a checked commit the starting point for the next draft.
     pub fn keep(&self, key: &str, head: &str) -> Result<(), Trouble> {
-        self.git(["update-ref", &draft_ref(key), head]).map(drop)
+        self.draft_git(["update-ref", &draft_ref(key), head]).map(drop)
     }
 
     /// Drops the last draft, history and all. The next one starts at `base` again.
@@ -322,10 +408,19 @@ impl Repo {
         self.keep(key, base)
     }
 
+    pub fn parent(&self, head: &str) -> Result<String, Trouble> {
+        self.draft_git(["rev-parse", "--verify", &format!("{head}^")])
+    }
+
     /// Whether any of these words is in what a commit adds or removes.
     pub fn mentions(&self, base: &str, head: &str, words: &[String]) -> Result<bool, Trouble> {
-        let diff = self.git(["diff", "--no-ext-diff", "--no-textconv", "--text", base, head])?;
+        let diff = self.draft_git(["diff", "--no-ext-diff", "--no-textconv", "--text", base, head])?;
         Ok(words.iter().any(|word| diff.contains(word)))
+    }
+
+    pub fn changes_workflows(&self, base: &str, head: &str) -> Result<bool, Trouble> {
+        let same = self.try_git(["diff", "--quiet", "--no-renames", base, head, "--", WORKFLOWS])?;
+        Ok(same.is_none())
     }
 
     /// All that the issue's branch changes, seen from where it left the default branch.
@@ -551,8 +646,8 @@ impl Repo {
     }
 
     fn contains(&self, commit: &str, earlier: &str) -> Result<bool, Trouble> {
-        let mut command = self.command(["merge-base", "--is-ancestor", earlier, commit]);
-        Ok(command.status().map_err(broken)?.success())
+        let result = self.try_git(["merge-base", "--is-ancestor", earlier, commit])?;
+        Ok(result.is_some())
     }
 
     fn git<'a>(&self, args: impl IntoIterator<Item = &'a str>) -> Result<String, Trouble> {
@@ -609,6 +704,14 @@ pub fn free_number(code: &Path) -> Result<u64, Trouble> {
     Ok(taken.max().unwrap_or(0) + 1)
 }
 
+fn pushed_ref(key: &str) -> String {
+    format!("refs/shipru/pushed/{key}")
+}
+
+fn sent_ref(key: &str) -> String {
+    format!("refs/shipru/sent/{key}")
+}
+
 fn draft_ref(key: &str) -> String {
     format!("refs/shipru/draft/{key}")
 }
@@ -629,9 +732,9 @@ fn git() -> Command {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_AUTHOR_NAME", "Shipru")
-        .env("GIT_AUTHOR_EMAIL", "shipru@localhost")
+        .env("GIT_AUTHOR_EMAIL", AUTHOR)
         .env("GIT_COMMITTER_NAME", "Shipru")
-        .env("GIT_COMMITTER_EMAIL", "shipru@localhost")
+        .env("GIT_COMMITTER_EMAIL", AUTHOR)
         .stdin(Stdio::null());
     command
 }

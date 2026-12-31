@@ -373,7 +373,12 @@ impl Workshop for &World {
             let anew = issue.given_up.iter().map(|text| format!(" and {text}"));
             let anew: String = anew.collect();
             s.asked.push(format!("{writer} writes, told {findings:?}{anew}"));
-            if let Some(failure) = s.writes.pop() {
+            if let Some(mut failure) = s.writes.pop() {
+                if failure.fault == Fault::Draft(Draft::Empty)
+                    && let Some(before) = findings
+                {
+                    failure.detail.push_str(&format!("\n\n{before}"));
+                }
                 return Session {
                     work: Some(work(writer, Role::Writer)),
                     result: Err(failure),
@@ -567,6 +572,17 @@ impl Setup {
             }
         }
         panic!("it never settles");
+    }
+
+    fn age(&self, id: &ItemId, hours: i64) {
+        let db = rusqlite::Connection::open(self.dir.path().join("shipru.db")).unwrap();
+        db.execute_batch("DROP TRIGGER IF EXISTS entry_is_never_changed")
+            .unwrap();
+        db.execute(
+            "UPDATE entry SET at = at - ?1 WHERE item = ?2",
+            (hours * 3_600_000, id.to_string()),
+        )
+        .unwrap();
     }
 
     fn item(&self) -> Item {
@@ -1461,6 +1477,43 @@ fn work_on_another_issue_is_taken_for_one_more_version_because_both_change_the_r
 }
 
 #[test]
+fn rejections_without_an_issue_use_up_the_versions_of_a_named_issue() {
+    let setup = two_rejected_offers();
+    let offer_version = |number, head: &str| {
+        let id = offer_files(&setup, number, head, &["src/a.rs", "src/b.rs"], &["red"]);
+        setup.world.state().offer.as_mut().unwrap().closes = vec!["issue 9".into()];
+        setup.world.state().reviews = vec![fail("wrong")];
+        setup.drive_item(&id);
+        setup.item_at(&id)
+    };
+    for number in [102, 103] {
+        for round in 1..=2 {
+            let item = offer_version(number, &format!("{number}-{round}"));
+            assert_eq!(item.turned_down.len(), round);
+        }
+    }
+    let asked = setup.world.state().asked.len();
+    assert_eq!(offer_version(104, "e1").stage, Stage::Stopped);
+    assert_eq!(setup.world.state().asked.len(), asked);
+}
+
+#[test]
+fn a_stopped_offer_stays_stopped_after_naming_an_issue_and_adding_the_label_again() {
+    let setup = two_rejected_offers();
+    let id = offer_files(&setup, 102, "c1", &["src/a.rs", "src/b.rs"], &["green"]);
+    setup.drive_item(&id);
+    assert_eq!(setup.item_at(&id).stage, Stage::Stopped);
+    let asked = setup.world.state().asked.len();
+    assert!(setup.world.state().comments.last().unwrap().contains("Closes #12"));
+    setup.world.state().offer.as_mut().unwrap().closes = vec!["issue 12".into()];
+    setup.world.state().offer.as_mut().unwrap().issue.label = Some("again".into());
+    setup.world.state().reviews = vec![Ok(Verdict::Pass)];
+    setup.drive_item(&id);
+    assert_eq!(setup.item_at(&id).stage, Stage::Reviewed);
+    assert_eq!(setup.world.state().asked.len(), asked + 1);
+}
+
+#[test]
 fn the_same_files_without_a_closing_issue_get_fresh_rounds_in_every_pull_request() {
     let setup = two_rejected_offers();
     let asked = setup.world.state().asked.len();
@@ -1510,14 +1563,7 @@ fn a_merged_or_old_offer_uses_up_a_version() {
                 automatic: false,
             };
         } else {
-            let db = rusqlite::Connection::open(setup.dir.path().join("shipru.db")).unwrap();
-            db.execute_batch("DROP TRIGGER entry_is_never_changed").unwrap();
-            let age = i64::try_from(Duration::from_secs(15 * 24 * 60 * 60).as_millis()).unwrap();
-            db.execute(
-                "UPDATE entry SET at = at - ?1 WHERE item = ?2",
-                (age, rival.to_string()),
-            )
-            .unwrap();
+            setup.age(&rival, 15 * 24);
         }
         let id = offer_files(&setup, 102, "c1", &["src/a.rs", "src/b.rs"], &["green"]);
         setup.drive_item(&id);
@@ -1560,15 +1606,87 @@ fn a_fail_without_a_defect_costs_the_draft_an_attempt() {
 }
 
 #[test]
+fn a_refused_reviewer_never_gets_another_turn_while_the_other_is_at_its_limit() {
+    let setup = Setup::new();
+    setup.world.state().resting = vec!["three".into()];
+    setup.world.state().reviews = vec![Err(ours(Ours::ContentRefused))];
+    setup.drive();
+    setup.age(&id(), 3);
+    setup.drive();
+    assert_eq!(setup.world.state().asked[1..], ["two reviews c1"]);
+    assert_eq!(setup.item().stage, Stage::Reviewing);
+    setup.age(&id(), 1);
+    setup.drive();
+    assert_eq!(setup.world.state().asked[1..], ["two reviews c1", "two reviews c1"]);
+    assert_eq!(setup.item().stage, Stage::Landed);
+}
+
+#[test]
+fn a_second_refusal_leaves_the_item_waiting_forever_for_the_other_reviewer() {
+    let setup = Setup::new();
+    setup.world.state().resting = vec!["three".into()];
+    setup.world.state().reviews = vec![Err(ours(Ours::ContentRefused)); 2];
+    setup.drive();
+    setup.age(&id(), 4);
+    setup.drive();
+    setup.age(&id(), 23);
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Reviewing);
+    setup.age(&id(), 1);
+    setup.drive();
+    setup.drive();
+    let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+    assert!(matches!(
+        reader.entries().unwrap().last().unwrap().event,
+        Event::Stopped {
+            why: StopReason::ContentRefused
+        }
+    ));
+    let state = setup.world.state();
+    assert_eq!(state.asked[1..], ["two reviews c1", "two reviews c1"]);
+    assert_eq!(state.comments.len(), 1);
+    assert!(state.comments[0].contains("router or provider refused the text"));
+}
+
+#[test]
+fn a_single_refusal_stops_the_item_when_both_reviewers_reach_their_limits() {
+    let setup = Setup::new();
+    setup.world.state().resting = vec!["three".into()];
+    setup.world.state().reviews = vec![Err(ours(Ours::ContentRefused))];
+    setup.drive();
+    setup.world.state().resting.push("two".into());
+    setup.age(&id(), 24);
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Reviewing);
+    assert!(setup.world.state().comments.is_empty());
+}
+
+#[test]
+fn a_wait_for_reviewers_at_their_limits_stops_the_item() {
+    let setup = Setup::new();
+    setup.world.state().resting = vec!["two".into(), "three".into()];
+    setup.drive();
+    setup.age(&id(), 48);
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Reviewing);
+    assert!(setup.world.state().comments.is_empty());
+}
+
+#[test]
 fn the_only_reviewer_is_asked_for_ever_when_it_runs_out_of_time() {
     for what in [Ours::NoVerdict, Ours::OutOfTime] {
         let mut setup = Setup::new();
         setup.settings.reviewers.truncate(2);
         setup.world.state().reviews = vec![Err(ours(what)); 2];
         setup.drive();
-        assert_eq!(setup.world.state().asked[1..], ["two reviews c1"], "{what:?}");
-        let item = setup.item();
-        assert_eq!((item.stage, item.no_verdict), (Stage::Stopped, vec!["two".to_owned()]));
+        setup.age(&id(), 4);
+        setup.drive();
+        assert_eq!(
+            setup.world.state().asked[1..],
+            ["two reviews c1", "two reviews c1"],
+            "{what:?}"
+        );
+        assert_eq!(setup.item().stage, Stage::Stopped);
         let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
         assert!(matches!(
             reader.entries().unwrap().last().unwrap().event,
@@ -1586,9 +1704,11 @@ fn a_refused_review_is_repeated_forever_or_its_reason_is_not_safe_to_tell() {
     let mut failure = ours(Ours::ContentRefused);
     failure.detail = "private refusal text".into();
     setup.world.state().leaks = true;
-    setup.world.state().reviews = vec![Err(failure); 3];
+    setup.world.state().reviews = vec![Err(failure); 4];
     setup.drive();
     assert_eq!(setup.world.state().asked[1..], ["two reviews c1", "three reviews c1"]);
+    setup.age(&id(), 4);
+    setup.drive();
     assert_eq!(setup.item().stage, Stage::Stopped);
     setup.drive();
     let state = setup.world.state();
@@ -1615,7 +1735,11 @@ fn a_refused_review_is_repeated_forever_or_its_reason_is_not_safe_to_tell() {
 #[test]
 fn a_refusal_hides_the_last_reviewers_failure() {
     let setup = Setup::new();
-    setup.world.state().reviews = vec![Err(ours(Ours::NoVerdict)), Err(ours(Ours::ContentRefused))];
+    let failures = vec![Err(ours(Ours::NoVerdict)), Err(ours(Ours::ContentRefused))];
+    setup.world.state().reviews = failures.clone();
+    setup.drive();
+    setup.age(&id(), 4);
+    setup.world.state().reviews = failures;
     setup.drive();
     let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
     assert!(matches!(
@@ -1670,6 +1794,74 @@ fn reopening_an_old_ledger_publishes_the_agents_diagnostics() {
     assert_eq!(state.asked.len(), 2);
     assert!(state.comments[0].contains("refused the text"));
     assert!(!state.comments[0].contains("private stderr"));
+}
+
+fn empty(why: &str) -> Failure {
+    Failure {
+        fault: Fault::Draft(Draft::Empty),
+        detail: why.into(),
+    }
+}
+
+#[test]
+fn a_third_writer_starts_after_two_empty_drafts_or_either_answer_is_lost() {
+    let mut setup = Setup::new();
+    setup.settings.attempts = 4;
+    setup.world.state().writes = vec![empty("needs access"), empty("missing package")];
+    setup.drive();
+    let state = setup.world.state();
+    assert_eq!(state.asked.len(), 2);
+    assert_eq!(state.comments.len(), 1);
+    let comment = &state.comments[0];
+    assert!(comment.contains("two writers in a row changed nothing and said why"));
+    assert!(comment.contains("missing package") && comment.contains("needs access"));
+    let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+    assert!(matches!(
+        reader.entries().unwrap().last().unwrap().event,
+        Event::Stopped {
+            why: StopReason::Unwritable
+        }
+    ));
+}
+
+#[test]
+fn empty_drafts_separated_by_a_failed_check_stop_the_item() {
+    let mut setup = Setup::new();
+    setup.settings.attempts = 4;
+    setup.world.state().writes.push(empty("needs access"));
+    setup.world.state().checks.push(Err(Failure {
+        fault: Fault::Draft(Draft::CheckFailed),
+        detail: "red".into(),
+    }));
+    {
+        let engine = setup.engine();
+        engine.admit().unwrap();
+        engine.step(&id()).unwrap();
+        engine.step(&id()).unwrap();
+    }
+    setup.world.state().writes.push(empty("missing package"));
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Landed);
+}
+
+#[test]
+fn empty_drafts_still_count_after_labelling_again() {
+    let mut setup = Setup::new();
+    setup.settings.attempts = 4;
+    setup.world.state().reviews.push(fail("missing test"));
+    {
+        let engine = setup.engine();
+        engine.admit().unwrap();
+        engine.step(&id()).unwrap();
+    }
+    setup.world.state().writes = vec![empty("needs access"); 2];
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Stopped);
+    assert_eq!(setup.item().failed_drafts, 3);
+    setup.world.state().issues.get_mut(&id()).unwrap().label = Some("2".into());
+    setup.world.state().writes.push(empty("missing package"));
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Landed);
 }
 
 #[test]

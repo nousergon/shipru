@@ -1016,6 +1016,9 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
     }
 
     fn draft(&self, id: &ItemId, item: &Item, issue: &Issue) -> Result<Next, Interrupted> {
+        if item.empty_drafts >= 2 {
+            return self.stop(id, item, StopReason::Unwritable);
+        }
         // A version that needs another repair has the wrong design, and an agent that begins anew from the same words mostly
         // fails again. So whoever wrote the issue thinks it through first. The next round builds on this version only if a
         // person wrote into it.
@@ -1143,14 +1146,30 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             let same = item.turned_down.iter().filter(|one| one.head == head);
             same.filter_map(|one| one.by.as_ref()).any(|by| *by == agent.name)
         };
-        let mut left = self
-            .reviewers(&families)
-            .filter(|agent| !item.no_verdict.contains(&agent.name) && !judged(agent))
-            .peekable();
-        if left.peek().is_none() {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let since = |at| now.saturating_sub(Duration::from_millis(at));
+        let mut waiting = false;
+        let mut ruled_out = false;
+        let mut left = self.reviewers(&families).filter(|agent| !judged(agent));
+        let Some((reviewer, allowance)) = left.find_map(|agent| {
+            let failure = item.no_verdict.get(&agent.name);
+            if failure.is_some_and(|&(_, count)| count >= 2) {
+                ruled_out = true;
+                return None;
+            }
+            waiting = true;
+            if failure.is_some_and(|&(at, _)| since(at) < HOUR * 4) {
+                return None;
+            }
+            Some((agent, self.allow(agent, id.repo())?))
+        }) else {
+            // Limits alone never stop a review. Once a reviewer is ruled out, give the others a day to begin.
+            if waiting && (!ruled_out || item.last_review.is_none_or(|at| since(at) < DAY)) {
+                return Ok(Next::Later);
+            }
             let why = if item.content_refused.is_some() {
                 StopReason::ContentRefused
-            } else if item.turned_down.iter().any(|one| one.head == head) {
+            } else if !waiting && item.turned_down.iter().any(|one| one.head == head) {
                 StopReason::TurnedDown
             } else if item.no_verdict.is_empty() {
                 StopReason::NoAgent
@@ -1158,9 +1177,6 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 StopReason::NoVerdict
             };
             return self.stop(id, item, why);
-        }
-        let Some((reviewer, allowance)) = left.find_map(|agent| Some((agent, self.allow(agent, id.repo())?))) else {
-            return Ok(Next::Later);
         };
 
         info!(item = %id, agent = reviewer.name, "a review begins");
@@ -1674,8 +1690,9 @@ fn introduce(id: &ItemId) -> String {
 const VERSIONS: usize = 2;
 
 const RETHINK: &str = "Reviews turned down more than one version of this work, so no other version is reviewed. \
-                       Adding the review label again won't help. Split the work into smaller pull requests that change \
-                       other files, or have a person merge it.";
+                       Adding the review label again won't help on its own. If this is different work, name the issue \
+                       it closes in the pull request description (`Closes #12`) and add the review label again. \
+                       Otherwise, split the work into smaller pull requests that change other files, or have a person merge it.";
 
 /// What the author of a pull request reads once its reviews are used up.
 const ANEW: &str = "Reviews turned this version down as often as they may, so another repair is not reviewed. First find what \
@@ -1687,6 +1704,10 @@ const ANEW: &str = "Reviews turned this version down as often as they may, so an
 fn explain(why: StopReason, last: &str) -> String {
     let (what, next) = match why {
         StopReason::OutOfAttempts => ("every draft failed", "Make the issue clearer or smaller"),
+        StopReason::Unwritable => (
+            "two writers in a row changed nothing and said why",
+            "Answer them in the issue, or take out what can't be done without a person",
+        ),
         StopReason::TurnedDown => (
             "reviews turned this change down as often as they may",
             "First find what in the issue led there, and write a simpler design into it or split it",
