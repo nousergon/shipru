@@ -64,6 +64,7 @@ impl Setup {
             sign_in: None,
             knows_cost: true,
             is_pi: false,
+            is_claude: false,
         };
         let project = Project {
             check: "echo checking; grep -q . kept.txt".into(),
@@ -341,6 +342,24 @@ fn a_draft_leaks_one_line_of_an_agents_variable() {
     let (what, detail) = fault(setup.write());
     assert_eq!(what, Fault::Draft(Draft::Forbidden));
     assert!(!detail.contains("x-key:"));
+}
+
+#[test]
+fn a_draft_leaks_a_project_header_after_claude_replaces_the_parent() {
+    let mut setup = Setup::new(
+        r#"printf '%s\n' "$ANTHROPIC_CUSTOM_HEADERS" | sed -n 's/^x-key: //p' > notes.txt"#,
+        "Done",
+    );
+    setup.agent().is_claude = true;
+    let headers = format!("x-key: {}\ntraceparent: stale", uuid::Uuid::new_v4());
+    setup
+        .shop
+        .projects
+        .get_mut("o/r")
+        .unwrap()
+        .env
+        .push(("ANTHROPIC_CUSTOM_HEADERS".into(), headers));
+    assert_eq!(fault(setup.write()).0, Fault::Draft(Draft::Forbidden));
 }
 
 #[test]

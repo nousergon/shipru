@@ -54,6 +54,7 @@ const SECRET: usize = 16;
 const DONE: &str = "ALREADY DONE";
 /// In an agent's home folder. Read before each command that its model runs, so that `env` shows no key to the model.
 pub(crate) const FORGET: &str = ".forget";
+const CUSTOM_HEADERS: &str = "ANTHROPIC_CUSTOM_HEADERS";
 /// The largest report of a check that is read.
 const REPORT: u64 = 64 * 1024 * 1024;
 
@@ -86,6 +87,8 @@ pub struct Program {
     pub knows_cost: bool,
     /// Whether its tokens are in Pi's own log.
     pub is_pi: bool,
+    /// Claude needs a custom header even when neither the project nor the agent supplies any.
+    pub is_claude: bool,
 }
 
 impl Program {
@@ -93,6 +96,24 @@ impl Program {
         self.env
             .iter()
             .map(move |(name, value)| (name.clone(), value.replace("{job}", job)))
+    }
+
+    fn add_env(&self, env: &mut Vec<(String, String)>, job: (String, String), parent: String) {
+        env.extend(self.env_for(&job.1));
+        env.push(job);
+        let header = format!("{}: {parent}", trace::TRACEPARENT);
+        env.push((trace::TRACEPARENT_ENV.into(), parent));
+        if let Some((_, headers)) = env.iter_mut().rfind(|(key, _)| key == CUSTOM_HEADERS) {
+            let keep = |line: &&str| {
+                let key = line.split_once(':').map_or("", |(key, _)| key.trim());
+                !key.eq_ignore_ascii_case(trace::TRACEPARENT)
+            };
+            let mut lines: Vec<_> = headers.lines().filter(keep).collect();
+            lines.push(&header);
+            *headers = lines.join("\n");
+        } else if self.is_claude {
+            env.push((CUSTOM_HEADERS.into(), header));
+        }
     }
 }
 
@@ -711,7 +732,13 @@ impl<S: Source> Shop<S> {
             return vec![];
         };
         let mut secrets = Vec::new();
-        for (_, value) in program.env_for(&self.agent_job(id, role).1) {
+        // Replacing traceparent changes the header block. A tool can also print a single header value.
+        let headers = self.env(id).into_iter().filter(|(key, _)| key == CUSTOM_HEADERS);
+        for (key, value) in program.env_for(&self.agent_job(id, role).1).chain(headers) {
+            if key == CUSTOM_HEADERS {
+                let fields = value.lines().filter_map(|line| line.split_once(':'));
+                secrets.extend(fields.map(|(_, field)| field.trim().to_owned()));
+            }
             if value.contains('\n') {
                 // Redact the whole value before a line can break up the match.
                 secrets.push(value.clone());
@@ -1038,7 +1065,10 @@ impl<S: Source> Shop<S> {
             }
         }
         // Not the project's own: the tests that the model runs need those, and `PATH` may be one.
-        let names: Vec<_> = program.env.iter().map(|(name, _)| name.as_str()).collect();
+        let mut names: Vec<_> = program.env.iter().map(|(name, _)| name.as_str()).collect();
+        if program.is_claude && !names.contains(&CUSTOM_HEADERS) {
+            names.push(CUSTOM_HEADERS);
+        }
         if let Err(error) = room.put(Path::new(FORGET), &format!("unset {}\n", names.join(" "))) {
             return (None, Err(error.into()));
         }
@@ -1049,21 +1079,7 @@ impl<S: Source> Shop<S> {
         let writes = role == Role::Writer;
         let job = self.agent_job(id, role);
         let mut env = self.env(id);
-        env.extend(program.env_for(&job.1));
-        env.push(job);
-        let parent = room.context.parent();
-        env.push((trace::TRACEPARENT_ENV.into(), parent.clone()));
-        let custom = crate::config::CUSTOM_HEADERS;
-        if let Some((_, headers)) = env.iter_mut().rfind(|(key, _)| key == custom) {
-            let keep = |line: &&str| {
-                let key = line.split_once(':').map_or("", |(key, _)| key.trim());
-                !key.eq_ignore_ascii_case(trace::TRACEPARENT)
-            };
-            let header = format!("{}: {parent}", trace::TRACEPARENT);
-            let mut lines: Vec<_> = headers.lines().filter(keep).collect();
-            lines.push(&header);
-            *headers = lines.join("\n");
-        }
+        program.add_env(&mut env, job, room.context.parent());
         // Claude Code reads the file that this names. Pi's settings name it too, and Codex keeps keys back by itself.
         let forget = room.home.join(FORGET);
         env.push(("CLAUDE_ENV_FILE".into(), forget.to_string_lossy().into_owned()));
@@ -1520,5 +1536,42 @@ fn no_room(error: io::Error) -> Trouble {
     Trouble {
         what: Ours::Git,
         detail: format!("the folder for this step could not be made: {error}"),
+    }
+}
+
+#[test]
+fn claude_loses_the_projects_headers_or_sends_a_stale_parent() {
+    let config = crate::config::Config::read(
+        r#"
+        folder = "."
+        [[repo]]
+        name = "o/r"
+        check = "true"
+        env = { ANTHROPIC_CUSTOM_HEADERS = "krepis-call-site: project\nTraceparent: stale" }
+        [agents.claude]
+        family = "anthropic"
+        command = ["/bin/sh"]
+        [roles]
+        write = ["claude"]
+        review_by = "off"
+        "#,
+    )
+    .unwrap();
+    let shop = config
+        .shop(&config.with_a_role(), (), Arc::default(), |_| Some("made-up".into()))
+        .unwrap();
+    let mut env = shop.projects["o/r"].env.clone();
+    for expected in [
+        "krepis-call-site: project\ntraceparent: current",
+        "traceparent: current",
+    ] {
+        shop.programs["claude"].add_env(&mut env, job("writer", "o/r#7"), "current".into());
+        let headers: Vec<_> = env
+            .iter()
+            .filter(|(name, _)| name == "ANTHROPIC_CUSTOM_HEADERS")
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(headers, [expected]);
+        env.clear();
     }
 }

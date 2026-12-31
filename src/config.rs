@@ -29,8 +29,6 @@ use crate::{
     workshop::{Install, Limits, Program, Project, Shop, SignInFile},
 };
 
-pub(crate) const CUSTOM_HEADERS: &str = "ANTHROPIC_CUSTOM_HEADERS";
-
 /// Files that decide what may merge, so no agent's change to them merges by itself. The same goes for `.github`.
 const ALWAYS_HELD: [&str; 4] = ["CODEOWNERS", "docs/CODEOWNERS", "shipru.toml", "**/shipru.toml"];
 
@@ -767,6 +765,7 @@ impl Config {
             sign_in: None,
             knows_cost: true,
             is_pi: false,
+            is_claude: false,
         };
         let mut variables = agent.env.clone();
         // What to install when a program is missing.
@@ -774,10 +773,8 @@ impl Config {
         let mut also = None;
         match runs {
             "claude" => {
+                program.is_claude = true;
                 program.command = vec!["claude-agent-acp".into()];
-                if !variables.iter().any(|name| name == CUSTOM_HEADERS) {
-                    program.env.push((CUSTOM_HEADERS.into(), String::new()));
-                }
                 from = Some("@agentclientprotocol/claude-agent-acp");
                 program.write_mode = Some("auto".into());
                 program.review_mode = Some("plan".into());
