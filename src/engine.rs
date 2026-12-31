@@ -260,6 +260,8 @@ pub trait Workshop: Sync {
     fn start_again(&self, id: &ItemId) -> Result<bool, Trouble>;
     /// What a change lacks to be worth a review, if anything, and what to do about it.
     fn unready(&self, id: &ItemId, issue: &Issue, head: &str) -> Result<Option<String>, Failure>;
+    /// Git's stable patch id, absent for an empty change.
+    fn patch_id(&self, id: &ItemId, head: &str) -> Result<Option<String>, Trouble>;
     /// Whether it changes workflow files. GitHub runs those with the repository's secrets as soon as they are pushed, so
     /// nothing may leave this machine before a review has passed it.
     fn changes_workflows(&self, id: &ItemId, head: &str) -> Result<bool, Failure>;
@@ -339,7 +341,7 @@ pub enum Blocked {
     Draft(Draft, String),
     /// It lacks the newest code, and the repository's rules ask for that.
     Behind,
-    /// Someone else told GitHub not to merge it.
+    /// Someone else changed its base or told GitHub not to merge it.
     TakenOver,
 }
 
@@ -349,6 +351,12 @@ pub enum Next {
     Again,
     Later,
     Finished,
+}
+
+enum ReviewMode {
+    Ordinary,
+    ChecksPassed,
+    Workflows,
 }
 
 enum Interrupted {
@@ -875,7 +883,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             if !self.can_review(item, head) {
                 return self.stop(id, item, StopReason::TurnedDown);
             }
-            return self.review(id, item, &offer.issue, head, false);
+            return self.review(id, item, &offer.issue, head, ReviewMode::Ordinary);
         }
         let mark = match (&item.base, &item.base_change) {
             (Some(base), Some(change)) => format!("review-{}-{head}-{base}-{change}", item.label),
@@ -1123,13 +1131,14 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 self.record(id, &Event::CheckPassed { head: head.to_owned() })?;
                 Ok(Next::Again)
             }
-            Stage::Reviewing if item.no_change => self.review(id, item, &issue, head, false),
+            Stage::Reviewing if item.no_change => self.review(id, item, &issue, head, ReviewMode::Ordinary),
             Stage::Reviewing => {
                 if pull.is_some_and(|pull| pull.state == PullState::Closed) {
                     return self.stop(id, item, StopReason::TakenOver);
                 }
-                let workflows = self.changes_workflows(id, head)?;
-                if !workflows {
+                let mode = if self.changes_workflows(id, head)? {
+                    ReviewMode::Workflows
+                } else {
                     issue.pull = self.publish(id, &issue, head, false)?;
                     if issue.pull.is_none() {
                         return self.stop(id, item, StopReason::TakenOver);
@@ -1141,10 +1150,16 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                         }
                         Some(Blocked::Behind) => return self.catch_up(id, item, head),
                         Some(Blocked::Pending) => return Ok(Next::Later),
-                        Some(Blocked::TakenOver) | None => {}
+                        Some(Blocked::TakenOver) => {
+                            if item.approval.is_some() {
+                                self.record(id, &Event::ApprovalCleared { head: head.to_owned() })?;
+                            }
+                            ReviewMode::Ordinary
+                        }
+                        None => ReviewMode::ChecksPassed,
                     }
-                }
-                self.review(id, item, &issue, head, workflows)
+                };
+                self.review(id, item, &issue, head, mode)
             }
             Stage::Landing if item.no_change => self.already_done(id, item, head),
             Stage::Landing => {
@@ -1390,9 +1405,17 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         Ok(Next::Again)
     }
 
-    /// `must` says that nothing excuses this change from a review.
-    fn review(&self, id: &ItemId, item: &Item, issue: &Issue, head: &str, must: bool) -> Result<Next, Interrupted> {
-        let skips = self.skips_review(issue).filter(|_| !must);
+    fn review(
+        &self,
+        id: &ItemId,
+        item: &Item,
+        issue: &Issue,
+        head: &str,
+        mode: ReviewMode,
+    ) -> Result<Next, Interrupted> {
+        let skips = self
+            .skips_review(issue)
+            .filter(|_| !matches!(mode, ReviewMode::Workflows));
         let unready = match skips {
             Some(Unreviewed::Label) if issue.offered => {
                 Some("A change with this label needs no review. To ask for one, give it another complexity.".into())
@@ -1417,6 +1440,23 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             let why = StopReason::Unready;
             let mark = format!("unready-{}-{head}", item.label);
             return self.say_stop(id, item, why, &mark, &explain(why, &format!(" {lacks}")));
+        }
+        let patch = if matches!(mode, ReviewMode::ChecksPassed) {
+            self.workshop.patch_id(id, head)?
+        } else {
+            None
+        };
+        if let Some(patch) = &patch
+            && item.approval_for(head, patch).is_some()
+        {
+            self.record(
+                id,
+                &Event::ApprovalKept {
+                    head: head.to_owned(),
+                    patch: patch.clone(),
+                },
+            )?;
+            return Ok(Next::Again);
         }
         let families = match &item.offered {
             Some(families) => Some(families.clone()),
@@ -1499,6 +1539,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 self.record(
                     id,
                     &Event::Approved {
+                        patch,
                         head: head.to_owned(),
                         by: reviewer.name.clone(),
                     },
@@ -1751,6 +1792,14 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 };
                 let did = if item.no_change { "Found" } else { "Written" };
                 let writers = writers.join(" and ");
+                if let Some(read) = &item.approval
+                    && item.head.as_ref() != Some(&read.head)
+                {
+                    return format!(
+                        "{did} by {writers}. {reviewer}, from {kin}, reviewed and passed {}. The change is the same.",
+                        read.head
+                    );
+                }
                 format!("{did} by {writers}. Reviewed and passed by {reviewer}, from {kin}.")
             }
             Some(Review::Skipped(Unreviewed::Label)) => "Not reviewed. The issue's label says it needs none.".into(),

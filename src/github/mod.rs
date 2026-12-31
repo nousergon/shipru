@@ -150,7 +150,7 @@ const CHECKS: &str = "
 query($pull: ID!, $after: String) {
   viewer { login }
   node(id: $pull) { ... on PullRequest {
-    mergeable mergeStateStatus baseRefOid
+    mergeable mergeStateStatus baseRefOid baseRefName
     latestOpinionatedReviews(first: 50, writersOnly: true) { nodes {
       state body commit { oid } author { login } comments(first: 50) { nodes { path line body } }
     } }
@@ -971,12 +971,17 @@ impl Hub for &Github {
         let token = self.token(id.repo(), Purpose::Read)?;
         let mut checks = vec![];
         let mut after = None;
+        let mut base = None;
         let answer = loop {
             let variables = json!({ "pull": current.id, "after": after });
             let answer = self.http.graphql(&token, CHECKS, &variables)?;
             let commit = &answer["node"]["commits"]["nodes"][0]["commit"];
             if commit["oid"] != head {
                 return Ok(Some(Blocked::Pending));
+            }
+            // GitHub determines which checks are required for each page's target branch.
+            if !same_base(&answer["node"], &mut base)? {
+                return Ok(Some(Blocked::TakenOver));
             }
             for check in check_page(commit, &mut after)? {
                 if check.required.ok_or_else(incomplete_checks)? && check.name != VERDICT {
@@ -1017,11 +1022,8 @@ impl Hub for &Github {
             if pull["mergeable"] != "MERGEABLE" {
                 return Ok(Some(Blocked::Pending));
             }
-            let (_, rules) = self.rules(id.repo())?;
-            if !rules.passed(&checks) {
-                return Ok(Some(Blocked::Pending));
-            }
-            return Ok((pull["mergeStateStatus"] == "BEHIND").then_some(Blocked::Behind));
+            let (default, rules) = self.rules(id.repo())?;
+            return after_checks(pull, base.as_deref(), &default, rules.passed(&checks));
         }
         let (owner, name) = id.repo().split_once('/').unwrap_or_default();
         let asked = json!({ "owner": owner, "name": name, "base": pull["baseRefOid"] });
@@ -1443,6 +1445,31 @@ impl Check {
     }
 }
 
+fn same_base(pull: &Value, base: &mut Option<String>) -> Result<bool, Trouble> {
+    let name = pull["baseRefName"]
+        .as_str()
+        .filter(|name| !name.is_empty())
+        .ok_or_else(incomplete_checks)?;
+    Ok(base.get_or_insert_with(|| name.to_owned()) == name)
+}
+
+// The patch and the required checks are both for the default branch.
+fn after_checks(pull: &Value, base: Option<&str>, default: &str, passed: bool) -> Result<Option<Blocked>, Trouble> {
+    if base.ok_or_else(incomplete_checks)? != default {
+        return Ok(Some(Blocked::TakenOver));
+    }
+    if !passed {
+        return Ok(Some(Blocked::Pending));
+    }
+    match pull["mergeStateStatus"].as_str() {
+        Some("BEHIND") => Ok(Some(Blocked::Behind)),
+        Some("UNKNOWN" | "DIRTY") => Ok(Some(Blocked::Pending)),
+        // Our verdict may itself be the last required check.
+        Some("BLOCKED" | "CLEAN" | "HAS_HOOKS" | "UNSTABLE" | "DRAFT") => Ok(None),
+        _ => Err(incomplete_checks()),
+    }
+}
+
 fn incomplete_checks() -> Trouble {
     trouble(Ours::Unreachable, "GitHub returned incomplete checks".into())
 }
@@ -1476,6 +1503,35 @@ mod tests {
             assert_eq!(error.what, Ours::Unreachable);
         }
         assert_eq!(pull_number(Some(9)).unwrap(), 9);
+    }
+
+    #[test]
+    fn checks_for_another_base_allow_an_approval_to_be_kept() {
+        let pull = json!({ "baseRefName": "release", "mergeStateStatus": "CLEAN" });
+        let mut base = None;
+        assert!(same_base(&Value::Null, &mut base).is_err());
+        assert!(same_base(&pull, &mut base).unwrap());
+        assert!(!same_base(&json!({"baseRefName": "main"}), &mut base).unwrap());
+        let blocked = |default, passed| after_checks(&pull, base.as_deref(), default, passed).unwrap();
+        assert_eq!(blocked("main", true), Some(Blocked::TakenOver));
+        assert_eq!(blocked("release", false), Some(Blocked::Pending));
+        assert_eq!(blocked("release", true), None);
+    }
+
+    #[test]
+    fn an_unknown_merge_state_counts_as_caught_up() {
+        let mut pull = json!({ "baseRefName": "main" });
+        assert!(after_checks(&pull, Some("main"), "main", true).is_err());
+        pull["mergeStateStatus"] = json!("UNKNOWN");
+        assert_eq!(
+            after_checks(&pull, Some("main"), "main", true).unwrap(),
+            Some(Blocked::Pending)
+        );
+        pull["mergeStateStatus"] = json!("BEHIND");
+        assert_eq!(
+            after_checks(&pull, Some("main"), "main", true).unwrap(),
+            Some(Blocked::Behind)
+        );
     }
 
     #[test]

@@ -22,6 +22,7 @@ Counts cover issue rounds. Outside pull requests contribute only to `reviewed`, 
 - `unaided` counts rounds Shipru merged without anyone sending the work back or requesting changes.
 - `redone` counts rounds where repeated review refusals made the writer start over.
 - `already_done` counts rounds where a reviewer agreed nothing needed changing.
+- `approvals_kept` counts checked commits that kept an earlier approval after Shipru merged in the latest code.
 - `reviewed` counts outside pull request rounds that reached a verdict.
 - `stopped` counts rounds Shipru gave up on.
 - `withdrawn` counts rounds cancelled by closing or unlabelling.
@@ -101,4 +102,5 @@ Missing reports are excluded. Even a zero sum cannot tell you what unreported wo
 - `faults` counts failures as above.
 - `failures` records each failure’s time (`at`), `stage`, responsibility (`whose`), cause (`what`) and `agent`. `said` holds the words of a writer that changed nothing.
 - `sessions` lists each `role`, `agent` (`name`, `program`, `model`, `family`), `instructions` hash and reported `tokens` and `cost` as above. When recorded, the session’s `ended` flag says whether it ended by itself. `took` measures session duration in seconds. `findings` counts defects. Optional `notes` give `file`, `line` number, `problem` and `rule`.
+- `approvals_kept` counts approvals kept in this round. Keeping an approval adds no session to `sessions` and no verdict to `reviews`.
 - `reviews` lists verdict times (`at`), `writer` or outside families, `reviewer` and the verdict. `added` counts lines inserted in the reviewed draft (unknown for outside requests). `first` flags the item’s first verdict across rounds. `refused` flags rejection, and `findings` then holds what the review said: one line each, with file, line and problem. `began` is when the draft's writer began, and `answers` what it answered to your rules, both unknown for outside requests.

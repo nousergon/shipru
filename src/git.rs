@@ -30,6 +30,8 @@ const AUTHOR: &str = "shipru@localhost";
 const UNKNOWN: &str = "?";
 /// Git's own name for a folder with nothing in it.
 const EMPTY: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+/// Our local ref for the fetched default branch.
+const DEFAULT_REF: &str = "refs/shipru/default";
 /// Where GitHub's workflow files are.
 pub const WORKFLOWS: &str = ".github/workflows";
 
@@ -77,7 +79,7 @@ impl Repo {
             "--quiet",
             "--no-tags",
             &remote.url,
-            &format!("+{default}:refs/shipru/default"),
+            &format!("+{default}:{DEFAULT_REF}"),
             "+refs/heads/shipru/*:refs/shipru/pushed/*",
         ]);
         sign_in(&mut command, remote);
@@ -85,7 +87,7 @@ impl Repo {
             what: Ours::Unreachable,
             ..error
         })?;
-        self.git(["rev-parse", "refs/shipru/default"])
+        self.git(["rev-parse", DEFAULT_REF])
     }
 
     /// Gets the newest commit of a pull request, which may come from a fork.
@@ -172,10 +174,10 @@ impl Repo {
         let Some(last) = self.last(key)? else {
             return Ok(vec![]);
         };
-        let range = format!("refs/shipru/default..{last}");
+        let range = format!("{DEFAULT_REF}..{last}");
         // Where the branch began again from the default branch, nothing of what came before is left.
         let merges = self.git(["log", "--merges", "--format=%H %T %P", &range])?;
-        let mut since = "refs/shipru/default";
+        let mut since = DEFAULT_REF;
         for merge in merges.lines() {
             let [commit, tree, _, default] = merge.split(' ').collect::<Vec<_>>()[..] else {
                 continue;
@@ -337,8 +339,8 @@ impl Repo {
 
     /// The fetched branch covers a crash between pushing and recording the push.
     fn replace(&self, key: &str, base: &str) -> Result<Option<(String, Vec<String>)>, Trouble> {
-        let (sent, pushed, default) = (sent_ref(key), pushed_ref(key), "refs/shipru/default");
-        let refs = self.draft_git(["for-each-ref", "--contains", base, &sent, &pushed, default])?;
+        let (sent, pushed) = (sent_ref(key), pushed_ref(key));
+        let refs = self.draft_git(["for-each-ref", "--contains", base, &sent, &pushed, DEFAULT_REF])?;
         if !refs.is_empty() {
             return Ok(None);
         }
@@ -421,6 +423,60 @@ impl Repo {
     pub fn changes_workflows(&self, base: &str, head: &str) -> Result<bool, Trouble> {
         let same = self.try_git(["diff", "--quiet", "--no-renames", base, head, "--", WORKFLOWS])?;
         Ok(same.is_none())
+    }
+
+    /// The patch against the merge base, using the default branch fetched for the workflow check.
+    pub fn patch_id(&self, head: &str) -> Result<Option<String>, Trouble> {
+        let failed = || Trouble {
+            what: Ours::Git,
+            detail: "Could not identify the patch in Repo::patch_id".into(),
+        };
+        let mut diff = self
+            .command([
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--binary",
+                "--exit-code",
+                "--merge-base",
+                DEFAULT_REF,
+                head,
+                "--",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|_| failed())?;
+        let input = diff.stdout.take().ok_or_else(failed)?;
+        let patch = self
+            .command(["patch-id", "--stable"])
+            .stdin(input)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        let done = diff.wait_with_output();
+        let result = patch.and_then(|child| child.wait_with_output()).map_err(|_| failed())?;
+        let done = done.map_err(|_| failed())?;
+        if !done.stderr.is_empty() || !result.status.success() || !result.stderr.is_empty() {
+            return Err(failed());
+        }
+        match done.status.code() {
+            Some(0) if result.stdout.is_empty() => return Ok(None),
+            Some(1) => {}
+            _ => return Err(failed()),
+        }
+        let text = std::str::from_utf8(&result.stdout).map_err(|_| failed())?;
+        let Some((patch, commit)) = text.trim_end().split_once(' ') else {
+            return Err(failed());
+        };
+        if !matches!(patch.len(), 40 | 64)
+            || !patch.bytes().all(|b| b.is_ascii_hexdigit())
+            || commit != "0".repeat(patch.len())
+        {
+            return Err(failed());
+        }
+        Ok(Some(patch.to_owned()))
     }
 
     /// All that the issue's branch changes, seen from where it left the default branch.
@@ -518,9 +574,8 @@ impl Repo {
     /// How many lines a landed change added, and how many of those the default branch still had at `then`, in
     /// seconds since 1970. A line that moved with its file counts as kept.
     pub fn kept(&self, commit: &str, then: u64) -> Result<(u32, u32), Trouble> {
-        let default = "refs/shipru/default";
         let before = format!("--before=@{then}");
-        let end = self.git(["rev-list", "-1", "--first-parent", &before, default])?;
+        let end = self.git(["rev-list", "-1", "--first-parent", &before, DEFAULT_REF])?;
         // A merge commit brings several, and each line names the one it came from.
         let range = format!("{commit}^1..{commit}");
         let ours = self.git(["rev-list", &range])?;
@@ -553,7 +608,7 @@ impl Repo {
 
     /// A commit of the default branch, in full, and the one before it.
     pub fn step(&self, commit: &str) -> Result<(String, String), Trouble> {
-        if !self.contains("refs/shipru/default", commit)? {
+        if !self.contains(DEFAULT_REF, commit)? {
             return Err(broken(io::Error::other(format!(
                 "{commit} is not on the default branch"
             ))));
