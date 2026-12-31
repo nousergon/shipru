@@ -12,7 +12,7 @@ use std::{
 use shipru::{
     alone,
     compare::{self, Book, Comparison, Past},
-    engine::{Agent, Change, Failure, Issue, Session, Trouble, Workshop},
+    engine::{Agent, Change, Failure, Issue, Session, Trouble, Visibility, Workshop},
     git::{Remote, Repo},
     workshop::{Install, Limits, Program, Project, Shop, Source},
 };
@@ -20,6 +20,8 @@ use shipru_core::{Draft, Fault, Finding, ItemId, Ours, Tokens, TurnedDown, Verdi
 use tempfile::TempDir;
 
 struct Folder(PathBuf);
+
+impl Visibility for Folder {}
 
 impl Source for Folder {
     fn remote(&self, _: &str) -> Result<Remote, Trouble> {
@@ -1486,6 +1488,7 @@ fn a_model_that_is_graded_by_its_own_tests_or_finds_the_answer() {
         family: "x".into(),
         daily_cost: None,
         daily_tokens: None,
+        public_only: false,
         not_for: vec![],
     });
     let task = |number, commit: &str| format!(r#"{{"issue":"o/r#{number}","commit":"{}"}}"#, commit.trim());
@@ -1574,6 +1577,7 @@ fn a_refused_comparison_task_keeps_the_model_from_the_next_task() {
         family: "x".into(),
         daily_cost: None,
         daily_tokens: None,
+        public_only: false,
         not_for: vec![],
     }];
     let tasks: Vec<_> = serde_json::from_value(serde_json::json!([

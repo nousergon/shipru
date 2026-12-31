@@ -98,6 +98,7 @@ key_env = "ROUTER_KEY"
 # Uses your own Codex sign-in.
 [agents.codex]
 family = "openai"
+# Set public_only = true to require public GitHub repositories for both the code and the issue before each session.
 # If it uses the router too, by settings of its own, it has to be allowed to reach it. Another host can
 # stand here too, such as "example.com" or "example.com:8443".
 # hosts = ["router"]

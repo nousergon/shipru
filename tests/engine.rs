@@ -12,7 +12,7 @@ use shipru::{
     alert::Alerts,
     engine::{
         Agent, Blocked, Change, Delivery, Engine, Failure, Hub, Issue, Next, Offer, Pull, PullState, ReviewBy, Session,
-        Settings, Shutdown, Told, Trouble, Workshop,
+        Settings, Shutdown, Told, Trouble, Visibility, Workshop,
     },
     ledger::{Ledger, Reader},
     metrics::Metrics,
@@ -33,6 +33,7 @@ struct World {
 #[derive(Default)]
 struct State {
     issues: BTreeMap<ItemId, Issue>,
+    public: BTreeMap<String, bool>,
     omitted: Option<ItemId>,
     reads: Vec<ItemId>,
     offer: Option<Offer>,
@@ -148,6 +149,13 @@ impl World {
             act(state);
         });
         Ok(())
+    }
+}
+
+impl Visibility for &World {
+    fn public(&self, repo: &str) -> Result<bool, Trouble> {
+        assert!(!repo.starts_with(shipru_core::LINEAR));
+        self.state().public.get(repo).copied().ok_or(REFUSED)
     }
 }
 
@@ -468,6 +476,7 @@ fn agent(name: &str, family: &str) -> Agent {
         family: family.into(),
         daily_cost: None,
         daily_tokens: None,
+        public_only: false,
         not_for: vec![],
     }
 }
@@ -3374,6 +3383,78 @@ fn a_landed_change_is_never_looked_at_again_or_too_soon_or_twice() {
             .count()
     };
     assert_eq!((aged(13), aged(15), aged(16)), (0, 1, 1));
+}
+
+#[test]
+fn a_public_only_writer_gets_private_code() {
+    let mut setup = Setup::new();
+    setup.settings.writers[0].public_only = true;
+    setup.world.state().public.insert(id().repo().into(), false);
+    setup.drive();
+    assert!(setup.world.state().asked[0].starts_with("two writes"));
+}
+
+#[test]
+fn a_public_only_writer_gets_a_private_issue_on_public_code() {
+    for tracker in ["acme/plans", "linear.app/eng"] {
+        let mut setup = Setup::new();
+        setup.settings.writers[0].public_only = true;
+        let item: ItemId = format!("{tracker}#1:acme/app").parse().unwrap();
+        {
+            let mut state = setup.world.state();
+            let issue = state.issues.remove(&id()).unwrap();
+            state.issues.insert(item.clone(), issue);
+            state.public.insert(id().repo().into(), true);
+            state.public.insert(tracker.into(), false);
+        }
+        setup.drive_item(&item);
+        assert!(setup.world.state().asked[0].starts_with("two writes"));
+    }
+}
+
+#[test]
+fn a_public_only_writer_starts_when_visibility_cannot_be_read() {
+    let mut setup = Setup::new();
+    setup.settings.writers.truncate(1);
+    setup.settings.writers[0].public_only = true;
+    setup.drive();
+    assert!(setup.world.state().asked.is_empty());
+    assert_eq!(setup.item().stage, Stage::Ready);
+}
+
+#[test]
+fn a_public_only_reviewer_stops_the_issue_after_another_reviewer_failed() {
+    let mut setup = Setup::new();
+    setup.settings.reviewers[2].public_only = true;
+    setup.world.state().reviews = vec![Err(ours(Ours::NoVerdict)); 2];
+    setup.drive();
+    setup.age(&id(), 4);
+    setup.drive();
+    setup.age(&id(), 24);
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Reviewing);
+    setup.world.state().public.insert(id().repo().into(), true);
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Landed);
+}
+
+#[test]
+fn a_public_only_review_starts_after_the_repository_went_private() {
+    let mut setup = Setup::new();
+    setup.settings.writers[0].public_only = true;
+    setup.settings.reviewers.truncate(2);
+    setup.settings.reviewers[1].public_only = true;
+    setup.world.state().public.insert(id().repo().into(), true);
+    let engine = setup.engine();
+    engine.admit().unwrap();
+    assert_eq!(engine.step(&id()).unwrap(), Next::Again);
+    assert!(setup.world.state().asked[0].starts_with("one writes"));
+    setup.world.state().public.insert(id().repo().into(), false);
+    assert_eq!(engine.step(&id()).unwrap(), Next::Again);
+    assert_eq!(engine.step(&id()).unwrap(), Next::Later);
+    assert_eq!(setup.world.state().asked.len(), 1);
+    drop(engine);
+    assert_eq!(setup.item().stage, Stage::Reviewing);
 }
 
 #[test]
