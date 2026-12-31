@@ -590,6 +590,43 @@ fn the_issue_overrules_what_a_person_asked_for_since() {
 }
 
 #[test]
+fn a_missing_handover_cannot_be_supplied_without_changing_the_draft_again() {
+    let mut setup = Setup::new("CUSTOM=yes; echo b > b.txt", "Done");
+    let (why, detail) = fault(setup.write());
+    assert_eq!(why, Fault::Draft(Draft::CheckFailed));
+    assert!(detail.contains("Consumers:"));
+    setup.act("CUSTOM=yes; SAY='Consumers: read used by load'");
+    let session = setup.shop.write(&setup.id, &issue(), "fake", Some(&detail), None);
+    assert_eq!(session.result.unwrap().files, 1);
+}
+
+#[test]
+fn a_private_consumer_report_reaches_the_reviewer() {
+    let mut setup = Setup::new(
+        r#"CUSTOM=yes
+        case $line in
+        *"For a draft, include"*"Acceptance 1:"*) echo b > b.txt; SAY="Consumers: read used by $KEY" ;;
+        *"Acceptance 1:"*"Consumers:"*) SAY="Acceptance 1: check passed\nConsumers: read used by load" ;;
+        esac"#,
+        "",
+    );
+    setup.agent().env.push(("KEY".into(), "only-for-this-test".into()));
+    let mut issue = Issue {
+        body: "## Acceptance\n- read works".into(),
+        ..issue()
+    };
+    let change = setup.shop.write(&setup.id, &issue, "fake", None, None).result.unwrap();
+    assert_eq!(
+        change.answers,
+        "Acceptance 1: check passed\nConsumers: read used by load"
+    );
+    issue.answers = change.answers;
+    setup.act(r#"grep -q 'check passed.*read used by load' "$HOME/prompt" && SAY='{\"verdict\":\"pass\"}'"#);
+    let session = setup.shop.review(&setup.id, &issue, &change.head, "fake", None);
+    assert_eq!(session.result.unwrap(), Verdict::Pass);
+}
+
+#[test]
 fn a_writer_or_reviewer_does_not_hear_the_rules_or_an_answer_is_missing() {
     let mut setup = Setup::new("", "");
     setup.shop.rules = Some("- **1a Small.** Do little.\n  - **1b:** Break nothing.\n".into());
@@ -606,7 +643,11 @@ fn a_writer_or_reviewer_does_not_hear_the_rules_or_an_answer_is_missing() {
     let change = session.result.unwrap();
     // The reviewer sees the correction the writer made while answering.
     assert_eq!(setup.show(&format!("{}:b.txt", change.head)), "late\n");
-    assert_eq!(change.answers, "- **1a**: one line\n1b: nothing else reads it");
+    assert!(
+        change
+            .answers
+            .ends_with("\n- **1a**: one line\n1b: nothing else reads it")
+    );
 
     let issue = Issue {
         answers: change.answers,
@@ -621,12 +662,12 @@ fn a_writer_or_reviewer_does_not_hear_the_rules_or_an_answer_is_missing() {
     // It runs out of time over an answer. The work was done by then.
     setup.act(r#"grep -q reviewer: "$HOME/prompt" && sleep 20; echo d > d.txt; SAY='1a: d'"#);
     setup.shop.limits.write = Duration::from_secs(3);
-    assert_eq!(setup.written().answers, "");
+    assert!(!setup.written().answers.contains("1a:"));
 
     // It repeats a setting that may be a key. The reviewer hears nothing of that.
     let mut setup = Setup::new("echo c > c.txt", "1a: the agent has this in a setting");
     setup.shop.rules = Some("- **1a Small.** Do little.\n".into());
-    assert_eq!(setup.written().answers, "");
+    assert!(!setup.written().answers.contains("1a:"));
 }
 
 #[test]
@@ -642,12 +683,12 @@ fn an_answer_with_a_secret_is_counted_as_given() {
     setup.shop.rules = Some("- **1a Small.** Do little.\n".into());
     let session = setup.write();
     assert_eq!(session.work.unwrap().tokens.unwrap().output, 30);
-    assert_eq!(session.result.unwrap().answers, "1a: safe");
+    assert_eq!(session.result.unwrap().answers.split_once('\n').unwrap().1, "1a: safe");
 }
 
 #[test]
 fn a_claim_that_nothing_has_to_change_is_lost_or_covers_up_a_draft() {
-    let mut setup = Setup::new("", "It is there. \\n\\n**ALREADY DONE**");
+    let mut setup = Setup::new("CUSTOM=yes", "It is there. \\n\\n**ALREADY DONE**");
     setup.shop.rules = Some("- **1a Small.** Do little.\n".into());
     let session = setup.write();
     assert_eq!(session.work.unwrap().tokens.unwrap().output, 10);
