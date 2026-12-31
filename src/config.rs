@@ -875,6 +875,7 @@ fn codex_headers(value: &str) -> Result<String, Error> {
     };
     for provider in providers.as_object_mut().ok_or_else(invalid)?.values_mut() {
         let fields = provider.as_object_mut().ok_or_else(invalid)?;
+        fields.entry("env_http_headers").or_insert(serde_json::json!({}));
         for field in ["http_headers", "env_http_headers"] {
             if let Some(headers) = fields.get_mut(field) {
                 let headers = headers.as_object_mut().ok_or_else(invalid)?;
