@@ -8,6 +8,11 @@ use crate::{Fault, Issue, Note};
 pub enum Event {
     /// A labelled issue was accepted. `label` is the act of labelling, so doing it again is seen.
     Admitted { label: String, labels: Vec<String> },
+    Lineage {
+        lineage: crate::spec::Lineage,
+        files: Vec<String>,
+        invalid_parent: bool,
+    },
     /// The label was put on again, whatever happened before.
     Relabelled { label: String, labels: Vec<String> },
     /// The title and body turned down by reviews, or a new label asking for the same work.

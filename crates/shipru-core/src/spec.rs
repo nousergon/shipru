@@ -1,5 +1,43 @@
 //! What an issue's text says in a form that can be checked without a model.
 
+/// The first unindented declaration outside a fenced example. An invalid one still overrides file matching.
+pub fn parent(body: &str) -> Option<&str> {
+    let mut fence = None;
+    for line in body.lines() {
+        let text = line.trim_start();
+        if let Some((mark, width)) = fence {
+            if text.trim_end().len() >= width && text.trim_end().trim_matches(mark).is_empty() {
+                fence = None;
+            }
+        } else if text.starts_with(['`', '~']) {
+            let mark = text.as_bytes()[0] as char;
+            let width = text.len() - text.trim_start_matches(mark).len();
+            if width >= 3 {
+                fence = Some((mark, width));
+            }
+        } else if let Some(value) = line.strip_prefix("Parent:") {
+            return Some(value.trim());
+        }
+    }
+    None
+}
+
+/// The decision made before an issue's first session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Lineage {
+    pub parent: Option<String>,
+    pub inherited_refusals: u32,
+    pub inherited_sessions: u32,
+    pub lineage_depth: u32,
+    pub parent_used_up: bool,
+}
+
+impl Lineage {
+    pub fn needs_person(&self) -> bool {
+        self.parent_used_up && self.lineage_depth > 1
+    }
+}
+
 /// The exact words under review, with the boundary between title and body unambiguous.
 pub fn words(title: &str, body: &str) -> String {
     format!("{}:{title}{body}", title.len())

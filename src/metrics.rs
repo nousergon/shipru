@@ -39,6 +39,11 @@ pub struct Round {
     pub stage: Stage,
     pub waits_for_person: bool,
     pub why: Option<StopReason>,
+    pub parent: Option<String>,
+    pub inherited_refusals: u32,
+    pub inherited_sessions: u32,
+    pub lineage_depth: u32,
+    pub needs_person: bool,
     pub refusals_ever: u32,
     pub sessions_ever: u32,
     pub used_up: bool,
@@ -321,6 +326,11 @@ impl Round {
             pull: entry.after.offered.as_ref().map(|_| entry.id.number()),
             stage: entry.after.stage,
             why: None,
+            parent: None,
+            inherited_refusals: 0,
+            inherited_sessions: 0,
+            lineage_depth: 0,
+            needs_person: false,
             refusals_ever: 0,
             sessions_ever: 0,
             used_up: false,
@@ -376,6 +386,13 @@ impl Round {
 
     fn note(&mut self, entry: &Entry, until: u64) {
         self.waits_for_person = entry.after.waits_for_person;
+        if let Some(lineage) = &entry.after.lineage {
+            self.parent.clone_from(&lineage.parent);
+            self.inherited_refusals = lineage.inherited_refusals;
+            self.inherited_sessions = lineage.inherited_sessions;
+            self.lineage_depth = lineage.lineage_depth;
+            self.needs_person = entry.after.used_up && lineage.needs_person();
+        }
         self.refusals_ever = entry.after.refusals_ever;
         self.sessions_ever = entry.after.sessions_ever;
         self.used_up = entry.after.used_up;
