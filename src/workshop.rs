@@ -13,10 +13,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -28,7 +25,7 @@ use uuid::Uuid;
 use crate::{
     agent::{self, Ask, Further, Heard},
     alone,
-    engine::{Change, Failure, Issue, Session, Trouble, Workshop},
+    engine::{Change, Failure, Issue, Session, Shutdown, Trouble, Workshop},
     git::{Extra, Remote, Repo, WORKFLOWS},
     pi, report,
     sandbox::{Host, Net, Output, Sandbox, room_left},
@@ -44,7 +41,7 @@ const SHOWN: usize = 60_000;
 const TAIL: usize = 6_000;
 /// How much of what a writer said that changed nothing.
 const SAID: usize = 2_000;
-/// How much of a writer's handover is kept.
+/// How much of a writer's answers to the rules is kept.
 const ANSWERS: usize = 20_000;
 /// How many times a writer is asked for them. The second time only for what it left out.
 const ASKED: usize = 2;
@@ -179,7 +176,7 @@ pub struct Shop<S> {
     /// Our own program, where it can give each check a network of its own.
     pub helper: Option<PathBuf>,
     pub limits: Limits,
-    pub stop: Arc<AtomicBool>,
+    pub stop: Arc<Shutdown>,
     /// One lock for each repository, and the newest commit whose own check passed.
     pub sound: Mutex<HashMap<String, Arc<Mutex<Option<String>>>>>,
     /// Held while a check or an install command runs, if only one may at a time.
@@ -255,8 +252,7 @@ impl<S: Source> Workshop for Shop<S> {
             Err(trouble) => return Session::failed(trouble.into()),
         };
         let rules = self.rules.as_deref();
-        let entries = spec::acceptance(&issue.body);
-        let mut prompt = writing(issue, findings, drafted, rules, &entries);
+        let mut prompt = writing(issue, findings, drafted, rules);
         if let Some(most) = self.limits.review_lines.filter(|_| !spec::may_be_large(&issue.body)) {
             let _ = writeln!(
                 prompt,
@@ -275,18 +271,23 @@ impl<S: Source> Workshop for Shop<S> {
                 .is_some_and(|line| line.trim_matches([' ', '*', '.']) == DONE)
         };
         let further = |text: &str, answers: &[String]| {
+            let rules = rules?;
             if says_done(text) {
                 return None;
             }
             let mut secrets = secrets.borrow_mut();
             secrets.extend(self.secrets(id, writer, Role::Writer, &room));
-            further(rules, &entries, &Self::answers(text, answers, &secrets), answers.len())
+            further(rules, &Self::answers(answers, &secrets), answers.len())
         };
         let (work, answer) = self.ask(id, writer, &room, prompt, (Role::Writer, &further), budget);
         let mut secrets = secrets.into_inner();
         secrets.extend(self.secrets(id, writer, Role::Writer, &room));
         let answer = answer.map_err(|failure| Self::hide_refusal(failure, &secrets));
         let result = answer.and_then(|(text, answers)| {
+            let answered = |change| Change {
+                answers: Self::answers(&answers, &secrets),
+                ..change
+            };
             let head = repo.commit(&id.key(), &base, &room.code, &installed, &message, writer)?;
             // An earlier draft may be in the folder, so what counts is the difference from the default branch.
             let change = repo.change(&default, head.clone().unwrap_or_else(|| base.clone()))?;
@@ -300,22 +301,15 @@ impl<S: Source> Workshop for Shop<S> {
                 }
                 repo.keep(&id.key(), head)?;
             }
-            // The last draft may have lacked only its handover, a reason to leave a file alone or the newest code.
+            // The last draft may have lacked only the reason why a listed file stays as it is, or only the newest code.
             // To anything else that was wrong with it, the same draft is no answer.
             let lacked = || findings.is_none_or(|findings| findings.contains(LEFT_ALONE));
             let ready = head.is_none()
                 && change.files > 0
-                && (caught_up
-                    || findings.is_some_and(|why| why.starts_with(INCOMPLETE))
-                    || lacked() && unfinished(&repo, issue, &default, &base, "")?.is_some())
+                && (caught_up || lacked() && unfinished(&repo, issue, &default, &base, "")?.is_some())
                 && unfinished(&repo, issue, &default, &base, &text)?.is_none();
-            let answered = |change: Change| {
-                let answers = Self::answers(&text, &answers, &secrets);
-                handover(&entries, &answers)?;
-                Ok(Change { answers, ..change })
-            };
             match head {
-                _ if ready => answered(change),
+                _ if ready => Ok(answered(change)),
                 _ if change.files == 0 && says_done(&text) => Ok(Change {
                     head: default.clone(),
                     ..change
@@ -327,7 +321,7 @@ impl<S: Source> Workshop for Shop<S> {
                             detail: problem,
                         });
                     }
-                    answered(change)
+                    Ok(answered(change))
                 }
                 _ => Err(Failure {
                     fault: Fault::Draft(Draft::Empty),
@@ -596,7 +590,7 @@ impl<S: Source> Workshop for Shop<S> {
 impl<S: Source> Shop<S> {
     /// Whether Shipru was asked to stop.
     pub fn stopping(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
+        self.stop.stopping()
     }
 
     /// `tests` are the only ones that matter, for a check that can run some alone. Without any, all do.
@@ -612,25 +606,12 @@ impl<S: Source> Shop<S> {
         *self.sound(id).lock().unwrap_or_else(PoisonError::into_inner) = Some(default.to_owned());
     }
 
-    /// Keep only handover lines from the first message. Reject a whole message before splitting it.
-    fn answers(text: &str, said: &[String], secrets: &[String]) -> String {
-        let safe = |text: &str| !secrets.iter().any(|secret| text.contains(secret));
-        let initial = text
-            .lines()
-            .map(str::trim)
-            .filter(|line| line.starts_with("Acceptance ") || line.starts_with(CONSUMERS));
-        let mut lines = vec![];
-        if safe(text) {
-            lines.extend(initial);
-        }
-        for answer in said.iter().filter(|answer| safe(answer)) {
-            // A corrected consumer report replaces the incomplete list.
-            if answer.lines().any(|line| line.trim_start().starts_with(CONSUMERS)) {
-                lines.retain(|line| !line.trim_start().starts_with(CONSUMERS));
-            }
-            lines.extend(answer.trim().lines());
-        }
-        let all = lines.join("\n");
+    /// What a writer said to the rules, for its reviewer. An answer with a secret in it goes nowhere.
+    fn answers(said: &[String], secrets: &[String]) -> String {
+        let safe = said
+            .iter()
+            .filter(|text| !secrets.iter().any(|secret| text.contains(secret)));
+        let all = safe.map(|text| text.trim()).collect::<Vec<_>>().join("\n");
         match tail(&all, ANSWERS) {
             end if end.len() < all.len() => format!("(The beginning is cut off.)\n{end}"),
             _ => all,
@@ -1073,15 +1054,18 @@ impl<S: Source> Shop<S> {
         if let (Some(sign_in), Some(before)) = (&program.sign_in, signed_in) {
             sign_in.take_back(room, &before);
         }
+        let result = result.map(|()| (heard.text, heard.answers));
+        if !heard.started && heard.interrupted {
+            return (None, result);
+        }
         let Heard {
             program: told,
-            text,
-            answers,
             tokens,
             cost,
             ..
         } = heard;
         let work = Work {
+            ended: Some(heard.ended),
             role,
             agent: shipru_core::Agent {
                 name: name.to_owned(),
@@ -1096,7 +1080,7 @@ impl<S: Source> Shop<S> {
             findings: None,
             notes: Vec::new(),
         };
-        (Some(work), result.map(|()| (text, answers)))
+        (Some(work), result)
     }
 }
 
@@ -1286,13 +1270,7 @@ fn task(issue: &Issue) -> String {
 }
 
 /// What is the same for every issue comes first, so that a model's cache can hold it. The same goes for `reviewing`.
-fn writing(
-    issue: &Issue,
-    findings: Option<&str>,
-    drafted: bool,
-    rules: Option<&str>,
-    entries: &[(usize, &str)],
-) -> String {
+fn writing(issue: &Issue, findings: Option<&str>, drafted: bool, rules: Option<&str>) -> String {
     let mut prompt = format!(
         "Make the change this issue asks for, in the current folder. Change only what it needs, \
          in the style of the code around it. Don't commit, push or open anything: that is done for you. \
@@ -1311,11 +1289,6 @@ fn writing(
         );
     }
     let _ = write!(prompt, "\n{}", task(issue));
-    let _ = writeln!(prompt, "\nFor a draft, include these lines in your answer:");
-    for (number, entry) in entries {
-        let _ = writeln!(prompt, "Acceptance {number}: {EVIDENCE} for {entry}");
-    }
-    let _ = writeln!(prompt, "{CONSUMERS} {CALLERS}");
     if !spec::files(&issue.body).is_empty() {
         let _ = writeln!(
             prompt,
@@ -1363,77 +1336,20 @@ fn once_more(text: &str, answers: &[String]) -> Option<String> {
     ))
 }
 
-const INCOMPLETE: &str = "The draft lacks these handover lines:";
-const EVIDENCE: &str = "<test or command and result>";
-const CONSUMERS: &str = "Consumers:";
-const CALLERS: &str = "<changed function or format and its other callers or readers> (one line per changed \
-    interface). If there are no other consumers or no changed interface, say so and add 'because' and a reason.";
-
-/// Check the shape only. The reviewer judges the evidence and whether every interface is covered.
-fn handover(entries: &[(usize, &str)], answers: &str) -> Result<(), Failure> {
-    fn terms(text: &str) -> impl Iterator<Item = &str> + Clone {
-        text.split(|c: char| !c.is_alphanumeric())
-            .filter(|word| !word.is_empty())
+/// Asks the writer to mend its change and answer the rules still unanswered.
+fn further(rules: &str, answers: &str, asked: usize) -> Option<String> {
+    let left = spec::unanswered(rules, answers);
+    info!(asked, unanswered = left.join(", "), "a writer's answers to the rules");
+    if left.is_empty() || asked == ASKED {
+        return None;
     }
-    let mut lines = String::new();
-    for (number, _) in entries {
-        let label = format!("Acceptance {number}:");
-        let mut reports = answers.lines().filter_map(|line| line.trim().strip_prefix(&label));
-        if !reports.any(|report| terms(report).nth(1).is_some() && !report.trim().starts_with('<')) {
-            let _ = writeln!(lines, "{label} {EVIDENCE}");
-        }
-    }
-    let mut consumers = answers
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix(CONSUMERS))
-        .peekable();
-    let complete = |report: &str| {
-        let report = report.trim().to_lowercase();
-        let mut words = terms(&report);
-        let absent = ["none", "no", "nothing", "not", "nobody", "zero", "0", "unchanged"];
-        if report.starts_with('<') {
-            return false;
-        }
-        if report.starts_with("n/a") || words.clone().any(|word| absent.contains(&word)) {
-            return words.any(|word| word == "because") && words.next().is_some();
-        }
-        words.nth(1).is_some()
-    };
-    if consumers.peek().is_none() || !consumers.all(complete) {
-        let _ = write!(lines, "{CONSUMERS} {CALLERS}");
-    }
-    if lines.is_empty() {
-        return Ok(());
-    }
-    Err(Failure {
-        fault: Fault::Draft(Draft::CheckFailed),
-        detail: format!("{INCOMPLETE}\n{lines}"),
-    })
-}
-
-/// Ask once for missing handover lines, together with any rules still unanswered.
-fn further(rules: Option<&str>, entries: &[(usize, &str)], answers: &str, asked: usize) -> Option<String> {
-    let mut prompt = String::new();
-    if let Some(rules) = rules {
-        let left = spec::unanswered(rules, answers);
-        info!(asked, unanswered = left.join(", "), "a writer's answers to the rules");
-        if !left.is_empty() && asked < ASKED {
-            let _ = writeln!(
-                prompt,
-                "Go through your change by the rules for every change. Mend what doesn't meet them and change nothing else. \
-                 Then answer these rules for the reviewer: {}. Say for each how the change meets it and where to see that, \
-                 why it can't apply, or what is missing. Give each one line that begins with its number and a colon, such as \
-                 `1a: why`.",
-                left.join(", ")
-            );
-        }
-    }
-    if asked == 0
-        && let Err(failure) = handover(entries, answers)
-    {
-        prompt.push_str(&failure.detail);
-    }
-    (!prompt.is_empty()).then_some(prompt)
+    Some(format!(
+        "Go through your change by the rules for every change. Mend what doesn't meet them and change nothing else. \
+         Then answer these rules for the reviewer: {}. Say for each how the change meets it and where to see that, \
+         why it can't apply, or what is missing. Give each one line that begins with its number and a colon, such as \
+         `1a: why`, and say nothing else.",
+        left.join(", ")
+    ))
 }
 
 const LEFT_ALONE: &str = "The issue lists these files, and the last draft left them as they are without a reason";
@@ -1508,7 +1424,7 @@ fn reviewing(issue: &Issue, diff: &str, rules: Option<&str>, since: Option<&str>
     });
     let answers = match issue.answers.as_str() {
         "" => String::new(),
-        answers => format!("# What the author says about the change\n\n{answers}\n\n"),
+        answers => format!("# What the author says to the rules\n\n{answers}\n\n"),
     };
     let earlier = since.map_or_else(String::new, |since| {
         let heard = issue.heard.iter().fold(String::new(), |mut all, one| {
@@ -1548,49 +1464,5 @@ fn no_room(error: io::Error) -> Trouble {
     Trouble {
         what: Ours::Git,
         detail: format!("the folder for this step could not be made: {error}"),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_rule_answer_masks_missing_evidence_or_costs_another_question() {
-        let entries = spec::acceptance("## Acceptance\n- first\n- second");
-        let rules = Some("- **1a Whole.** Do both.");
-        let first = "Acceptance 1: check passed\nConsumers: read used by load";
-        let question = further(rules, &entries, first, 0).unwrap();
-        assert!(question.contains("reviewer: 1a.") && question.contains("Acceptance 2:"));
-        assert!(!question.contains("Acceptance 1:") && !question.contains(CONSUMERS));
-        let answers = format!("{first}\n1a: checked");
-        assert!(further(rules, &entries, &answers, 1).is_none());
-        let failure = handover(&entries, &answers).unwrap_err();
-        assert_eq!(failure.fault, Fault::Draft(Draft::CheckFailed));
-        assert!(handover(&entries, &format!("{answers}\nAcceptance 2: check passed")).is_ok());
-    }
-
-    #[test]
-    fn a_consumer_report_with_no_reason_counts() {
-        for answer in [
-            "",
-            "Consumers: ",
-            "Consumers: none",
-            "Consumers: N/A",
-            "Consumers: nothing changed",
-            "Consumers: not applicable",
-            "Consumers: nobody else calls it",
-            "Consumers: zero callers",
-            "Consumers: no changed interface",
-            "Consumers: parse has no other callers because",
-            "Consumers: read used by load\nConsumers: parse has no other callers",
-        ] {
-            let failure = handover(&[], answer).unwrap_err();
-            assert!(failure.detail.contains(CONSUMERS) && !failure.detail.contains("Acceptance "));
-        }
-        let corrected = "Consumers: parse has no other callers because it is local";
-        let answers = Shop::<crate::compare::Past>::answers("Consumers: none", &[corrected.into()], &[]);
-        assert_eq!(answers, corrected);
-        assert!(handover(&[], &answers).is_ok());
     }
 }

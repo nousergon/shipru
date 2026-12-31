@@ -133,6 +133,10 @@ kinds = ["easy", "hard"]
 # rules_file = "/etc/shipru/rules.md"
 
 # [limits]
+# On SIGTERM, `work` and `compare` start no more sessions and wait this many minutes for running ones to finish.
+# Zero cuts them off immediately. A second SIGTERM ends Shipru at once.
+# With systemd, TimeoutStopSec must be longer than this wait.
+# drain_minutes = 0
 # Issues and reviews worked on at the same time. A place without work costs nothing, so give as many as the machine can
 # carry. What is closest to its end goes first: a review comes before a draft.
 # parallel = 2
@@ -148,9 +152,13 @@ kinds = ["easy", "hard"]
 # An issue stops after this many failed drafts.
 # attempts = 3
 # So many reviews in a row may turn one version of a change down. Then it is not mended again. An issue stops, so that its
-# author thinks it through. The next round begins with the findings and without that draft, unless a person wrote into it. A pull
-# request of somebody else gets no further review.
+# author changes its title or text before labelling it again. The next round begins with the findings and without
+# that draft, unless a person wrote into it. At the limit, somebody else's pull request can get one second opinion
+# if the last commit has had only one refusal.
 # review_rounds = 2
+# Across all rounds, stop at either limit. Sessions count writers and reviewers, excluding interruptions.
+# life_refusals = 4
+# life_sessions = 40
 # A change that adds more lines than this gets no review and goes back to its author to be split, unless its issue or pull
 # request says why it can't be, in a line that starts with `Size:`. Large changes fail their reviews far more often. The files
 # in the second list don't count, nor does a file that only moved.

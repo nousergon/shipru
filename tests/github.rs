@@ -342,7 +342,8 @@ fn a_change_that_needs_no_review_stands_still_when_its_labels_come_too_late() {
 fn a_failed_label_copy_opens_another_pull_or_leaves_the_first_unlabelled() {
     let setup = opening_pull(true);
     let labels = ["easy", "hard"].map(str::to_owned);
-    (&setup.github).open_pull(&id(), "Title", "Body", &labels[..1]).unwrap();
+    let number = (&setup.github).open_pull(&id(), "Title", "Body", &labels[..1]).unwrap();
+    assert_eq!(number, 9);
     (&setup.github).write_verdict(&id(), "c9", "Good", &labels).unwrap();
     assert_eq!(setup.requests("POST /repos/o/r/pulls").len(), 1);
     let copied = setup.requests("POST /repos/o/r/issues/9/labels");

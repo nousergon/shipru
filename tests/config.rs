@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use shipru::{
     config::{Config, Error},
@@ -32,6 +32,34 @@ fn shop_of(config: &Config, has: impl Fn(&str) -> bool) -> Result<Shop<()>, Erro
 
 fn refusal(text: &str) -> String {
     shop(text).err().expect("it was accepted").to_string()
+}
+
+#[test]
+fn shutdown_waits_by_default_or_ignores_the_configured_minutes() {
+    assert_eq!(Config::read(WHOLE).unwrap().drain(), Duration::ZERO);
+    let text = WHOLE
+        .replace("# [limits]", "[limits]")
+        .replace("# drain_minutes = 0", "drain_minutes = 2");
+    assert_eq!(Config::read(&text).unwrap().drain(), Duration::from_secs(120));
+    assert!(Config::read(&text.replace("minutes = 2", "minutes = -1")).is_err());
+}
+
+#[test]
+fn lifetime_limits_are_ignored_or_missing_from_old_settings() {
+    let limits = |text: &str| {
+        let settings = Config::read(text).unwrap().settings().unwrap();
+        (settings.life_refusals, settings.life_sessions)
+    };
+    assert_eq!(limits(WHOLE), (4, 40));
+    let changed = WHOLE
+        .replace("# [limits]", "[limits]")
+        .replace("# life_refusals = 4", "life_refusals = 6")
+        .replace("# life_sessions = 40", "life_sessions = 12");
+    assert_eq!(limits(&changed), (6, 12));
+    let zero = changed
+        .replace("life_refusals = 6", "life_refusals = 0")
+        .replace("life_sessions = 12", "life_sessions = 0");
+    assert_eq!(limits(&zero), (0, 0));
 }
 
 #[test]

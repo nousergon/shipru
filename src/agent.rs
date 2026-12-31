@@ -4,10 +4,7 @@
 use std::{
     path::Path,
     process::Command,
-    sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
@@ -31,7 +28,7 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tracing::warn;
 
 use crate::{
-    engine::{Failure, Trouble},
+    engine::{Failure, Shutdown, Trouble},
     sandbox::{Sandbox, room_left},
 };
 
@@ -59,12 +56,17 @@ pub struct Ask<'a> {
     pub budget: Option<u64>,
     /// The disk that it writes to, and how many bytes have to stay free there.
     pub free: (&'a Path, u64),
-    pub stop: &'a AtomicBool,
+    pub stop: &'a Shutdown,
 }
 
 /// What the agent said and used. Filled in as it comes, so a session that fails still counts.
 #[derive(Debug, Default)]
 pub struct Heard {
+    pub(crate) started: bool,
+    /// A stop can cut off a further question after the work is done.
+    pub(crate) interrupted: bool,
+    /// Whether the session ended by itself, even if an earlier answer is usable.
+    pub(crate) ended: bool,
     /// The agent's own name and version.
     pub program: Option<String>,
     /// The last message of its work.
@@ -86,15 +88,29 @@ pub fn ask(sandbox: &Sandbox<'_>, ask: &Ask<'_>) -> (Heard, Result<(), Failure>)
         .map_err(|error| stopped(format!("no runtime: {error}")))
         .and_then(|runtime| runtime.block_on(watch(sandbox, ask, &heard)));
     let heard = std::mem::take(&mut *lock(&heard));
-    let result = if heard.done { Ok(()) } else { result };
+    let (heard, result) = heard.finish(result);
+    if heard.started {
+        ask.stop.ended(heard.interrupted);
+    }
     (heard, result)
+}
+
+fn interrupted() -> Failure {
+    Failure {
+        fault: Fault::Ours(Ours::Interrupted),
+        detail: "Shipru was stopped during the session".into(),
+    }
 }
 
 /// Ends the session if it takes too long, has used its money, fills the disk or Shipru is stopping. Leaving here kills the agent.
 async fn watch(sandbox: &Sandbox<'_>, ask: &Ask<'_>, heard: &Arc<Mutex<Heard>>) -> Result<(), Failure> {
     let stopping = async {
-        while !ask.stop.load(Ordering::Relaxed) {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+        loop {
+            let left = ask.stop.remaining();
+            if left.is_zero() {
+                break;
+            }
+            tokio::time::sleep(left.min(Duration::from_millis(200))).await;
         }
     };
     let spent = async {
@@ -129,10 +145,7 @@ async fn watch(sandbox: &Sandbox<'_>, ask: &Ask<'_>, heard: &Arc<Mutex<Heard>>) 
             detail: "the session was ended because the agent has used what it may spend in a day".into(),
         }),
         full = full => Err(full.into()),
-        () = stopping => Err(Failure {
-            fault: Fault::Ours(Ours::Interrupted),
-            detail: "Shipru was stopped during the session".into(),
-        }),
+        () = stopping => Err(interrupted()),
     }
 }
 
@@ -142,7 +155,12 @@ async fn talk(sandbox: &Sandbox<'_>, ask: &Ask<'_>, heard: &Arc<Mutex<Heard>>) -
     };
     let mut command = Command::new(program);
     command.args(args);
+    // Preparing the room may have taken us past the request to stop.
+    if ask.stop.stopping() {
+        return Err(interrupted());
+    }
     let mut child = sandbox.start(command)?;
+    lock(heard).started = true;
     let (Some(input), Some(output), Some(mut errors)) = (child.take_stdin(), child.take_stdout(), child.take_stderr())
     else {
         return Err(stopped("the agent could not be reached".into()));
@@ -314,6 +332,15 @@ fn classify(error: &Error, text: &str) -> (Ours, Option<String>) {
 }
 
 impl Heard {
+    fn finish(mut self, result: Result<(), Failure>) -> (Self, Result<(), Failure>) {
+        self.interrupted = result
+            .as_ref()
+            .is_err_and(|failure| failure.fault == Fault::Ours(Ours::Interrupted));
+        self.ended = self.started && !result.as_ref().is_err_and(|failure| failure.fault.cut_short());
+        let result = if self.done { Ok(()) } else { result };
+        (self, result)
+    }
+
     /// The one that it is saying now.
     fn message(&mut self) -> &mut String {
         self.answers.last_mut().unwrap_or(&mut self.text)
@@ -427,7 +454,34 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use serde_json::json;
 
-    use super::{named, unpaid};
+    use super::{Heard, interrupted, named, unpaid};
+
+    #[test]
+    fn shutdown_during_a_further_question_loses_the_work_or_hides_the_cutoff() {
+        let heard = Heard {
+            started: true,
+            done: true,
+            ..Heard::default()
+        };
+        let (heard, result) = heard.finish(Err(interrupted()));
+        assert!(result.is_ok());
+        assert!(heard.interrupted);
+    }
+
+    #[test]
+    fn a_timeout_during_a_further_question_counts_as_a_finished_session() {
+        let heard = Heard {
+            started: true,
+            done: true,
+            ..Heard::default()
+        };
+        let (heard, result) = heard.finish(Err(super::Failure {
+            fault: super::Fault::Ours(super::Ours::OutOfTime),
+            detail: String::new(),
+        }));
+        assert!(result.is_ok());
+        assert!(!heard.ended);
+    }
 
     #[test]
     fn a_used_up_credit_is_taken_for_an_agent_that_broke() {

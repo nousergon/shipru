@@ -1,10 +1,15 @@
 //! What an issue's text says in a form that can be checked without a model.
 
+/// The exact words under review, with the boundary between title and body unambiguous.
+pub fn words(title: &str, body: &str) -> String {
+    format!("{}:{title}{body}", title.len())
+}
+
 /// How a writer says that it left a listed file as it is, before the file's name and the reason.
 pub const UNCHANGED: &str = "UNCHANGED:";
 
 /// The files under the heading "Files": the first name in backquotes on each line, without the line number that may
-/// follow it. A name that points out of the repository is none.
+/// follow it. Skip patterns and names that point out of the repository.
 pub fn files(body: &str) -> Vec<&str> {
     listed(body).map(|(_, file)| file).collect()
 }
@@ -34,7 +39,10 @@ fn listed(body: &str) -> impl Iterator<Item = (&str, &str)> {
             _ => (line, name),
         })
         .filter(|(_, name)| {
-            !name.contains(char::is_whitespace) && !name.starts_with(['/', '~', ':']) && !name.contains("..")
+            !name.contains(char::is_whitespace)
+                && !name.starts_with(['/', '~', ':'])
+                && !name.contains("..")
+                && !name.contains(['*', '?', '{'])
         })
 }
 
@@ -99,38 +107,12 @@ pub fn left_alone<'a>(listed: &[&'a str], touched: impl Fn(&str) -> bool, answer
     left.copied().collect()
 }
 
-fn acceptance_lines(body: &str) -> impl Iterator<Item = &str> {
-    section(body, |title| title.contains("acceptance"))
-        .into_iter()
-        .flatten()
-}
-
-/// Number the outer list in reading order, even if every marker says "1.".
-pub fn acceptance(body: &str) -> Vec<(usize, &str)> {
-    let entry = |line: &str| {
-        let (mark, _) = line.trim_start().split_once(char::is_whitespace)?;
-        let number = mark.strip_suffix(['.', ')']);
-        (matches!(mark, "-" | "*" | "+")
-            || number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
-        .then_some(line.len() - line.trim_start().len())
-    };
-    let outer = acceptance_lines(body).filter_map(entry).min();
-    let mut start = true;
-    let entries = acceptance_lines(body).filter(|line| {
-        if let Some(indent) = outer {
-            return entry(line) == Some(indent);
-        }
-        // A prose section has paragraphs instead of list items.
-        let first = start && !line.is_empty();
-        start = line.is_empty();
-        first
-    });
-    (1..).zip(entries.map(str::trim_start)).collect()
-}
-
 /// The tests that "Acceptance" names as `file::test`: each one's file, and its own name.
 pub fn tests(body: &str) -> Vec<(&str, &str)> {
-    acceptance_lines(body)
+    let lines = section(body, |title| title.contains("acceptance"))
+        .into_iter()
+        .flatten();
+    lines
         .flat_map(quoted)
         .flat_map(str::split_whitespace)
         .filter_map(|word| {
@@ -148,9 +130,9 @@ pub(crate) fn heading(line: &str) -> String {
 
 /// The lines after the first heading that fits, up to the next one.
 pub(crate) fn section(body: &str, fits: impl Fn(&str) -> bool) -> Option<impl Iterator<Item = &str>> {
-    let mut lines = body.lines().map(str::trim_end);
-    lines.find(|line| line.trim_start().starts_with('#') && fits(&heading(line)))?;
-    Some(lines.take_while(|line| !line.trim_start().starts_with('#')))
+    let mut lines = body.lines().map(str::trim);
+    lines.find(|line| line.starts_with('#') && fits(&heading(line)))?;
+    Some(lines.take_while(|line| !line.starts_with('#')))
 }
 
 fn quoted(line: &str) -> impl Iterator<Item = &str> {
@@ -163,15 +145,6 @@ mod tests {
 
     const ISSUE: &str = "Do it in `src/z.py`\n\n## Files\n- `src/a.py` with `b`\n- `src/ab.py`\n- `src/c d`\n- `/etc/x`\n- `../x`\n- `src/n.py:12-20`\n\n\
         ### Acceptance\n1. `pytest -q tests/test_a.py::Kind::test_one[x-1] tests/test_b.py` passes, not `std::fs`\n";
-
-    #[test]
-    fn a_nested_example_or_another_section_gets_an_acceptance_number() {
-        let body = "## Acceptance criteria\n  1) one\n    * example\n    more\n  1) two\n  - last\n## Notes\n- three";
-        assert_eq!(acceptance(body), [(1, "1) one"), (2, "1) two"), (3, "- last")]);
-        assert_eq!(acceptance(ISSUE).len(), 1);
-        assert_eq!(acceptance("## Acceptance\nIt works\non two lines."), [(1, "It works")]);
-        assert!(acceptance("## Files\n- one").is_empty());
-    }
 
     #[test]
     fn a_draft_that_does_half_of_the_issue_passes() {
@@ -199,6 +172,13 @@ mod tests {
             assert_eq!(left("src/a.py", &answer), ["src/ab.py"], "{longer}");
         }
         assert!(files("Please").is_empty());
+    }
+
+    #[test]
+    fn a_pattern_under_files_is_taken_for_one_file() {
+        let body = "## Files\n- `checks/*.yaml`\n- `src/a.py`\n- `src/?.py`\n- `src/{a,b}.py`";
+        assert_eq!(files(body), ["src/a.py"]);
+        assert_eq!(existing(body), ["src/a.py"]);
     }
 
     #[test]
