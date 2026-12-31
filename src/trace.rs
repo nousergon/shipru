@@ -192,15 +192,19 @@ impl Context {
                 }
                 let root = op == "invoke_agent";
                 attrs.push(attr("gen_ai.operation.name", op));
-                let mut line = json!({
+                let mut span = json!({
                     "traceId": self.id, "spanId": if root { self.root.clone() } else { span_id() },
                     "name": format!("{op} {}", redact(name)), "kind": if op == "chat" { 3 } else { 1 },
                     "startTimeUnixNano": nanos(start)?, "endTimeUnixNano": nanos(end)?,
                     "attributes": attrs, "status": { "code": code }
                 });
                 if !root {
-                    line["parentSpanId"] = json!(self.root);
+                    span["parentSpanId"] = json!(self.root);
                 }
+                let line = json!({ "resourceSpans": [{
+                    "resource": { "attributes": [attr("service.name", "shipru")] },
+                    "scopeSpans": [{ "spans": [span] }]
+                }] });
                 serde_json::to_writer(&mut gzip, &line)?;
                 gzip.write_all(b"\n")
             };

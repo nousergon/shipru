@@ -233,7 +233,18 @@ fn traced() -> (String, String) {
 #[test]
 fn deleting_the_room_loses_the_trace_of_messages_and_tools() {
     let (text, _) = traced();
-    let spans: Vec<serde_json::Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let spans: Vec<_> = text
+        .lines()
+        .map(|line| {
+            let mut request: serde_json::Value = serde_json::from_str(line).unwrap();
+            let resource = &mut request["resourceSpans"][0];
+            assert_eq!(resource["resource"]["attributes"][0]["key"], "service.name");
+            assert_eq!(resource["resource"]["attributes"][0]["value"]["stringValue"], "shipru");
+            let spans = resource["scopeSpans"][0]["spans"].as_array_mut().unwrap();
+            assert_eq!(spans.len(), 1);
+            spans[0].take()
+        })
+        .collect();
     assert_eq!(spans.len(), 3);
     let root = &spans[0];
     let id = root["traceId"].as_str().unwrap();
