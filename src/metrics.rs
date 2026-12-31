@@ -7,7 +7,7 @@ use std::{
 };
 
 use serde::Serialize;
-use shipru_core::{Draft, Event, Fault, MergedBy, Ours, Role, Stage, StopReason, Tokens, Work};
+use shipru_core::{Action, Draft, Event, Fault, MergedBy, Ours, Role, Stage, StopReason, Tokens, Work};
 
 use crate::ledger::Entry;
 
@@ -35,6 +35,7 @@ pub struct Round {
     pub ended: Option<u64>,
     /// It is somebody else's pull request, and only its review was asked for.
     pub offered: bool,
+    pub pull: Option<u64>,
     pub stage: Stage,
     pub waits_for_person: bool,
     pub why: Option<StopReason>,
@@ -289,6 +290,7 @@ fn land_the_round_of(head: &str, rounds: &mut Vec<Round>) {
     };
     (landed.ended, landed.why, landed.again) = (None, None, true);
     for round in later {
+        landed.pull = landed.pull.or(round.pull);
         landed.drafts += round.drafts;
         landed.redone |= round.redone;
         landed.sessions.extend(round.sessions);
@@ -313,6 +315,7 @@ impl Round {
             waits_for_person: false,
             ended: None,
             offered: entry.after.offered.is_some(),
+            pull: entry.after.offered.as_ref().map(|_| entry.id.number()),
             stage: entry.after.stage,
             why: None,
             trouble: None,
@@ -396,6 +399,12 @@ impl Round {
             _ => (self.trouble, self.tries) = (None, 0),
         }
         match &entry.event {
+            Event::Settled {
+                action: Action::OpenPullRequest,
+                done: true,
+                pull: Some(number),
+            } => self.pull = Some(*number),
+            Event::Told { pull, .. } if self.pull.is_none() => self.pull = Some(*pull),
             Event::Started { wishes, anew, .. } => {
                 self.again |= *wishes > 0;
                 self.redone |= *anew;
@@ -1145,6 +1154,7 @@ mod tests {
         };
         let events = [offer, work(Role::Reviewer, "strict", None), approved];
         let metrics = Metrics::of(&entries("o/r#1", &events), 0, 9000);
+        assert_eq!(metrics.rounds[0].pull, Some(1));
         let review = &metrics.rounds[0].reviews[0];
         assert_eq!((review.writer.as_str(), review.added), ("one, two", None));
     }
