@@ -80,7 +80,12 @@ Missing reports are excluded. Even a zero sum cannot tell you what unreported wo
 - `offered` flags outside review requests.
 - `pull` is the number of the pull request Shipru opened or was asked to review, or `null` if unknown. Older issue rounds use the number recorded when the verdict was delivered.
 - `stage` names the latest step. `why` explains a stop.
-- `refusals_ever` counts reviews that turned the item down through this round, including earlier rounds.
+- `parent` names the issue found in the ledger by declaration or file overlap, or is `null`.
+- `lineage_depth` counts parent links, starting at zero.
+- `inherited_refusals` counts the parent's lifetime refusals at lookup. Subtract it from `refusals_ever` for this issue's own refusals.
+- `inherited_sessions` counts the parent's lifetime sessions included in `sessions_ever`. Both inherited counts are zero for older records.
+- `needs_person` is true when the lineage has used up its extra allowance and this successor stopped before work.
+- `refusals_ever` counts reviews that turned the item down through this round, including earlier rounds and inherited refusals.
 - `sessions_ever` counts writer and reviewer sessions through this round, excluding sessions broken off by Shipru or its infrastructure.
 - `used_up` is true when a lifetime limit stopped this round.
 - `trouble` names the latest unresolved fault of ours.

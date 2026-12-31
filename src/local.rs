@@ -11,7 +11,7 @@ use std::{
 use shipru_core::ItemId;
 
 use crate::{
-    engine::{Blocked, Delivery, Hub, Issue, Offer, Pull, PullState, Told, Trouble},
+    engine::{Blocked, Delivery, Hub, Issue, Offer, Pull, PullState, Told, Trouble, Visibility},
     git::{Remote, Repo},
     workshop::Source,
 };
@@ -180,6 +180,8 @@ impl Source for &Local {
         })
     }
 }
+
+impl Visibility for &Local {}
 
 impl Hub for &Local {
     fn places(&self) -> Vec<String> {

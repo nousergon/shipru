@@ -209,6 +209,8 @@ struct AgentSettings {
     /// When to stop it, by what it says it used in 24 hours.
     daily_usd: Option<f64>,
     daily_tokens: Option<u64>,
+    #[serde(default)]
+    public_only: bool,
     /// Issues with any of these labels are written by another agent.
     #[serde(default)]
     not_for: Vec<String>,
@@ -588,6 +590,7 @@ impl Config {
             Ok(Agent {
                 name: name.clone(),
                 family: settings.family.clone(),
+                public_only: settings.public_only,
                 daily_cost,
                 daily_tokens: settings.daily_tokens,
                 not_for: settings.not_for.clone(),

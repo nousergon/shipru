@@ -162,6 +162,7 @@ pub struct Item {
     pub base: Option<String>,
     pub base_change: Option<String>,
     pub off_default: bool,
+    pub lineage: Option<crate::spec::Lineage>,
     pub refusals_ever: u32,
     pub sessions_ever: u32,
     pub used_up: bool,
@@ -264,6 +265,10 @@ impl Item {
         let mut item = Self::advance(before, event, at)?;
         item.old_work = matches!(event, Event::Worked(work) if work.ended.is_none());
         match event {
+            // Older ledgers started work without recording a parent decision.
+            Event::Started { .. } => {
+                item.lineage.get_or_insert_default();
+            }
             Event::Worked(work) if work.ended != Some(false) => item.sessions_ever += 1,
             Event::Failed {
                 fault: Fault::Draft(Draft::ReviewFindings),
@@ -297,6 +302,7 @@ impl Item {
             base: None,
             base_change: None,
             off_default: false,
+            lineage: before.and_then(|item| item.lineage.clone()),
             refusals_ever: before.map_or(0, |item| item.refusals_ever),
             sessions_ever: before.map_or(0, |item| item.sessions_ever),
             used_up: before.is_some_and(|item| item.used_up),
@@ -370,6 +376,12 @@ impl Item {
         };
 
         match (item.stage, event) {
+            (Stage::Ready, Event::Lineage { lineage, .. }) if item.lineage.is_none() => Ok(Self {
+                refusals_ever: lineage.inherited_refusals,
+                sessions_ever: lineage.inherited_sessions,
+                lineage: Some(lineage.clone()),
+                ..item.clone()
+            }),
             (Stage::Ready | Stage::Drafting, Event::Started { writer, anew: true, .. }) => Ok(Self {
                 writer: Some(writer.clone()),
                 findings: None,

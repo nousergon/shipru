@@ -94,6 +94,21 @@ pub struct Ledger {
     lock: File,
 }
 
+// Both offers and issues compare distinct paths against the new request's list.
+const OVERLAP: &str = "EXISTS (SELECT 1 FROM own_files)
+                     AND 2 * (SELECT count(*) FROM own_files WHERE value IN (
+                         SELECT value FROM json_each(e.event, '$.files')
+                     )) >= (SELECT count(*) FROM own_files)";
+
+fn recent() -> i64 {
+    const RECENT: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+    let since = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .saturating_sub(RECENT);
+    i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+}
+
 impl Reader {
     pub fn open(path: &Path) -> Result<Self, Error> {
         if !path.exists() {
@@ -176,16 +191,40 @@ impl Reader {
         Ok(waiting)
     }
 
+    /// The most recent used-up issue changing the same repository, then the lowest item id.
+    pub fn predecessor(&self, id: &ItemId, files: &[String]) -> Result<Option<ItemId>, Error> {
+        if files.is_empty() {
+            return Ok(None);
+        }
+        let mut query = self.0.prepare_cached(&format!(
+            "WITH own_files AS (SELECT DISTINCT value FROM json_each(?1))
+             SELECT e.item, max(stop.at) FROM entry AS e JOIN entry AS stop ON stop.item = e.item
+             WHERE e.kind = 'lineage' AND stop.kind = 'stopped' AND stop.event ->> 'why' = 'used_up'
+                 AND stop.at >= ?2 AND {OVERLAP}
+             GROUP BY e.item"
+        ))?;
+        let mut rows = query.query((serde_json::to_string(files)?, recent()))?;
+        let mut best = None;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(0)?;
+            let other: ItemId = name
+                .parse()
+                .map_err(|_| Error::Damaged("invalid issue identifier".into()))?;
+            if other.repo() == id.repo() && other.issue() != id.issue() {
+                let candidate = (std::cmp::Reverse(row.get::<_, i64>(1)?), other);
+                if best.as_ref().is_none_or(|known| candidate < *known) {
+                    best = Some(candidate);
+                }
+            }
+        }
+        Ok(best.map(|(_, id)| id))
+    }
+
     /// Other offers that close the same issue, using the full offer history. If this offer's latest version names
     /// no issue, also include recent offers in the same repository that share at least half its listed paths.
     /// The caller checks whether GitHub merged the file-only matches.
     pub fn rivals(&self, id: &ItemId) -> Result<Vec<Rival>, Error> {
-        const RECENT: Duration = Duration::from_secs(14 * 24 * 60 * 60);
-        let since = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .saturating_sub(RECENT);
-        let mut others = self.0.prepare_cached(
+        let mut others = self.0.prepare_cached(&format!(
             "WITH own_issues AS (
                  SELECT own.value FROM entry, json_each(entry.event, '$.closes') AS own
                  WHERE entry.item = ?1 AND entry.kind = 'offered'
@@ -203,14 +242,11 @@ impl Reader {
                      AND e.seq = (SELECT max(seq) FROM entry WHERE item = e.item AND kind = 'offered')
                      AND NOT EXISTS (SELECT 1 FROM entry WHERE item = e.item AND kind = 'merged')
                      AND NOT EXISTS (SELECT 1 FROM json_each((SELECT event FROM latest_offer), '$.closes'))
-                     AND EXISTS (SELECT 1 FROM own_files)
-                     AND 2 * (SELECT count(*) FROM own_files WHERE value IN (
-                         SELECT value FROM json_each(e.event, '$.files')
-                     )) >= (SELECT count(*) FROM own_files)
+                     AND {OVERLAP}
              )
              SELECT item, max(same_issue) FROM matches GROUP BY item ORDER BY max(same_issue) DESC, item",
-        )?;
-        let since = i64::try_from(since.as_millis()).unwrap_or(i64::MAX);
+        ))?;
+        let since = recent();
         let rows = others.query_map((id.to_string(), id.repo(), since), |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
         })?;
