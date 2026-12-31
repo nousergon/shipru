@@ -100,6 +100,33 @@ try pi '"fault":"Ours(Unpaid)"' "model = 'unpaid'
 url = 'http://127.0.0.1:$port/v1'
 key_env = 'ROUTER_KEY'"
 
+# Claude's review must end with a verdict, not with a plan that waits for a person.
+cat > "$work/claude-review.toml" << END
+folder = "$work/claude-review"
+[[repo]]
+name = "o/r"
+check = "true"
+[router]
+url = 'http://127.0.0.1:$port/v1'
+key_env = 'ROUTER_KEY'
+[agents.pi]
+family = "one"
+model = "stand-in"
+[agents.claude]
+family = "another"
+env = ['ANTHROPIC_BASE_URL']
+hosts = ['127.0.0.1:$port']
+[roles]
+write = ["pi"]
+review = ["claude"]
+[limits]
+write_minutes = 1
+review_minutes = 1
+END
+export ANTHROPIC_BASE_URL="http://127.0.0.1:$port"
+attempt claude-review '^The change is on the branch' "$work/code"
+unset ANTHROPIC_BASE_URL
+
 # Somebody's first minutes: the settings that `shipru init` writes must do, here for a project with a package.
 mkdir "$work/new"
 cd "$work/new"

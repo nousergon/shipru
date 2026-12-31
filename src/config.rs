@@ -767,7 +767,9 @@ impl Config {
                 program.command = vec!["claude-agent-acp".into()];
                 from = Some("@agentclientprotocol/claude-agent-acp");
                 program.write_mode = Some("auto".into());
-                program.review_mode = Some("plan".into());
+                // It asks before it changes something, and gets a no. Its plan mode would want a yes to a plan instead of
+                // a verdict, and the no to that ends the review.
+                program.review_mode = Some("default".into());
                 program.hosts = hosts(&["api.anthropic.com:443"])?;
                 // On a Mac its own sign-in is in the keychain, which the sandbox closes.
                 let given = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"];

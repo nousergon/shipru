@@ -22,6 +22,8 @@ class Model(http.server.BaseHTTPRequestHandler):
             print(json.dumps([parent, job]), file=calls)
         if not parent:
             return self.send_error(400)
+        if "/v1/messages" in self.path:
+            return self.claude(json.loads(asked))
         if self.path.endswith("/responses"):
             return self.codex(json.loads(asked)["input"])
         if self.headers["Authorization"] != "Bearer made-up":
@@ -40,6 +42,26 @@ class Model(http.server.BaseHTTPRequestHandler):
             {**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": why}], "usage": usage},
         ]
         self.stream("".join(f"data: {json.dumps(part)}\n\n" for part in parts) + "data: [DONE]\n\n")
+
+    def claude(self, asked):
+        """Shows its plan to a person when it is told to plan, and otherwise passes the change."""
+        if "Plan mode is active" in json.dumps(asked):
+            block = {"type": "tool_use", "id": "toolu_1", "name": "ExitPlanMode", "input": {}}
+            delta, why = {"type": "input_json_delta", "partial_json": "{}"}, "tool_use"
+        else:
+            block = {"type": "text", "text": ""}
+            delta, why = {"type": "text_delta", "text": '{"verdict":"pass"}'}, "end_turn"
+        usage = {"input_tokens": 1000, "output_tokens": 10}
+        message = {"id": "msg_1", "type": "message", "role": "assistant", "model": asked["model"], "content": []}
+        parts = [
+            {"type": "message_start", "message": {**message, "stop_reason": None, "usage": usage}},
+            {"type": "content_block_start", "index": 0, "content_block": block},
+            {"type": "content_block_delta", "index": 0, "delta": delta},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {"stop_reason": why}, "usage": usage},
+            {"type": "message_stop"},
+        ]
+        self.stream("".join(f"event: {part['type']}\ndata: {json.dumps(part)}\n\n" for part in parts))
 
     def codex(self, talk):
         said = [json.dumps(item["output"]) for item in talk if item["type"] == "custom_tool_call_output"]
