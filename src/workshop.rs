@@ -1051,9 +1051,6 @@ impl<S: Source> Shop<S> {
         };
         let began = Instant::now();
         let (heard, result) = agent::ask(&sandbox, &ask);
-        if heard.started {
-            self.stop.ended(heard.interrupted);
-        }
         if let (Some(sign_in), Some(before)) = (&program.sign_in, signed_in) {
             sign_in.take_back(room, &before);
         }

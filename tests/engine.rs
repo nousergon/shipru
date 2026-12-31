@@ -2330,7 +2330,9 @@ fn shutdown_loses_a_finished_draft_or_starts_another() {
 
 fn assert_interrupted(setup: &Setup) {
     let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
-    assert!(reader.entries().unwrap().iter().any(|entry| matches!(
+    let entries = reader.entries().unwrap();
+    assert!(entries.iter().any(|entry| matches!(entry.event, Event::Worked(_))));
+    assert!(entries.iter().any(|entry| matches!(
         entry.event,
         Event::Failed {
             fault: Fault::Ours(Ours::Interrupted),

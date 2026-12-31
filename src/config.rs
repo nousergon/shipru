@@ -586,6 +586,7 @@ impl Config {
         names.iter().map(agent).collect()
     }
 
+    /// How long running sessions may continue after the first stop signal.
     pub fn drain(&self) -> Duration {
         Duration::from_secs(u64::from(self.limits.drain_minutes) * 60)
     }

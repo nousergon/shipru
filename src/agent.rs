@@ -86,7 +86,11 @@ pub fn ask(sandbox: &Sandbox<'_>, ask: &Ask<'_>) -> (Heard, Result<(), Failure>)
         .map_err(|error| stopped(format!("no runtime: {error}")))
         .and_then(|runtime| runtime.block_on(watch(sandbox, ask, &heard)));
     let heard = std::mem::take(&mut *lock(&heard));
-    heard.finish(result)
+    let (heard, result) = heard.finish(result);
+    if heard.started {
+        ask.stop.ended(heard.interrupted);
+    }
+    (heard, result)
 }
 
 fn interrupted() -> Failure {

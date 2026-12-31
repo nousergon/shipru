@@ -387,6 +387,11 @@ impl Shutdown {
             .map_or(Duration::MAX, |at| self.drain.saturating_sub(at.elapsed()))
     }
 
+    pub fn log_summary(&self) {
+        let (finished, cut_off) = *lock(&self.ended);
+        info!(finished, cut_off, "stopped");
+    }
+
     pub(crate) fn ended(&self, interrupted: bool) {
         if self.stopping() {
             let mut ended = lock(&self.ended);
@@ -491,8 +496,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                     Err(panic) => std::panic::resume_unwind(panic),
                 }
             }
-            let (finished, cut_off) = *lock(&stop.ended);
-            info!(finished, cut_off, "stopped");
+            stop.log_summary();
             result
         })
     }

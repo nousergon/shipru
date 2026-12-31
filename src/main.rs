@@ -404,7 +404,7 @@ fn doctor(config: &Config) -> Result<(), Box<dyn Error>> {
 
 fn check(config: &Config, named: &[String]) -> Result<(), Box<dyn Error>> {
     let github = &config.github(variable)?;
-    let mut shop = config.shop(&[], github, stopped_by_signals(Duration::ZERO)?, variable)?;
+    let mut shop = config.shop(&[], github, stopped_by_signals(config)?, variable)?;
     // A Shipru that runs uses the folder itself.
     shop.dir = config.folder.join("check");
     fs::create_dir_all(&shop.dir)?;
@@ -480,7 +480,7 @@ fn work(config: &Config, ledger: &Path) -> Result<(), Box<dyn Error>> {
     if config.works_on().next().is_none() {
         return Err("level = \"observe\" changes nothing. Use `shipru scan`, or set another level".into());
     }
-    let stop = stopped_by_signals(config.drain())?;
+    let stop = stopped_by_signals(config)?;
     let github = &config.github(variable)?;
     for repo in config.lands() {
         let problems = github
@@ -503,8 +503,8 @@ fn work(config: &Config, ledger: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn stopped_by_signals(drain: Duration) -> io::Result<Arc<Shutdown>> {
-    let stop = Arc::new(Shutdown::new(drain));
+fn stopped_by_signals(config: &Config) -> io::Result<Arc<Shutdown>> {
+    let stop = Arc::new(Shutdown::new(config.drain()));
     for signal in [SIGINT, SIGTERM] {
         // The first one lets every step end cleanly. The second ends Shipru at once, which is safe too.
         signal_hook::flag::register_conditional_shutdown(signal, 1, Arc::clone(&stop.requested))?;
@@ -526,17 +526,15 @@ fn compare(
     let folder = folder.canonicalize()?;
     let agents = config.writers(agents)?;
     let names: Vec<_> = agents.iter().map(|agent| agent.name.clone()).collect();
-    let mut shop = config.shop(
-        &names,
-        Past(folder.clone()),
-        stopped_by_signals(Duration::ZERO)?,
-        variable,
-    )?;
+    let mut shop = config.shop(&names, Past(folder.clone()), stopped_by_signals(config)?, variable)?;
     shop.dir = folder;
     shop.drop_rooms()?;
     let github = &config.github(variable)?;
-    compare::run(&github, |id| github.issue(id), &shop, &agents, &tasks, times, book)
-        .map_err(|failure| failure.detail.into())
+    let result = compare::run(&github, |id| github.issue(id), &shop, &agents, &tasks, times, book);
+    if shop.stopping() {
+        shop.stop.log_summary();
+    }
+    result.map_err(|failure| failure.detail.into())
 }
 
 fn attempt(config: &Config, issue: &Path, code: &Path, review: Option<&str>) -> Result<(), Box<dyn Error>> {
