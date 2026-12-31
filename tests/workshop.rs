@@ -5,7 +5,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -98,7 +98,7 @@ impl Setup {
                 uncounted: vec![],
                 rules_answered: false,
             },
-            stop: Arc::new(AtomicBool::new(false)),
+            stop: Arc::default(),
             sound: HashMap::new().into(),
             one_check: None,
         };

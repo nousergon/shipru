@@ -13,10 +13,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -28,7 +25,7 @@ use uuid::Uuid;
 use crate::{
     agent::{self, Ask, Further, Heard},
     alone,
-    engine::{Change, Failure, Issue, Session, Trouble, Workshop},
+    engine::{Change, Failure, Issue, Session, Shutdown, Trouble, Workshop},
     git::{Extra, Remote, Repo, WORKFLOWS},
     pi, report,
     sandbox::{Host, Net, Output, Sandbox, room_left},
@@ -179,7 +176,7 @@ pub struct Shop<S> {
     /// Our own program, where it can give each check a network of its own.
     pub helper: Option<PathBuf>,
     pub limits: Limits,
-    pub stop: Arc<AtomicBool>,
+    pub stop: Arc<Shutdown>,
     /// One lock for each repository, and the newest commit whose own check passed.
     pub sound: Mutex<HashMap<String, Arc<Mutex<Option<String>>>>>,
     /// Held while a check or an install command runs, if only one may at a time.
@@ -593,7 +590,7 @@ impl<S: Source> Workshop for Shop<S> {
 impl<S: Source> Shop<S> {
     /// Whether Shipru was asked to stop.
     pub fn stopping(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
+        self.stop.stopping()
     }
 
     /// `tests` are the only ones that matter, for a check that can run some alone. Without any, all do.
@@ -1057,10 +1054,12 @@ impl<S: Source> Shop<S> {
         if let (Some(sign_in), Some(before)) = (&program.sign_in, signed_in) {
             sign_in.take_back(room, &before);
         }
+        let result = result.map(|()| (heard.text, heard.answers));
+        if !heard.started && heard.interrupted {
+            return (None, result);
+        }
         let Heard {
             program: told,
-            text,
-            answers,
             tokens,
             cost,
             ..
@@ -1080,7 +1079,7 @@ impl<S: Source> Shop<S> {
             findings: None,
             notes: Vec::new(),
         };
-        (Some(work), result.map(|()| (text, answers)))
+        (Some(work), result)
     }
 }
 
