@@ -61,6 +61,8 @@ pub enum Event {
     /// The newest code was merged into a reviewed change, because GitHub takes only changes that have it.
     /// It is a new commit, so it is checked and reviewed again.
     CaughtUp { head: String },
+    /// Whether this commit needs a person to merge it changed.
+    MergeWait { head: String, waits_for_person: bool },
     /// GitHub merged the pull request.
     Merged { head: String, commit: String, by: MergedBy },
     /// The code at this commit already did what the issue asks, and that was reviewed. Nothing was merged.

@@ -70,6 +70,8 @@ Missing reports are excluded. Even a zero sum cannot tell you what unreported wo
 
 - `item` identifies the issue or pull request. `labels` lists its starting labels.
 - `taken` records when the round began.
+- `began` records the first writer start in the round in UTC epoch milliseconds, or `null` if no writer started.
+- `waits_for_person` flags a landing commit that needs a person to merge it. It is false without a recorded wait for that commit.
 - `ended` records when it finished.
 - `offered` flags outside review requests.
 - `stage` names the latest step. `why` explains a stop.

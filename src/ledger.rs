@@ -501,6 +501,10 @@ fn add(write: &Transaction<'_>, id: &ItemId, event: &Event) -> Result<Item, Erro
         item: id.clone(),
         source,
     })?;
+    // Two polls can have seen the same change before either recorded it.
+    if matches!(event, Event::MergeWait { .. }) && before.as_ref() == Some(&after) {
+        return Ok(after);
+    }
     let mut event = serde_json::to_value(event)?;
     event["release"] = RELEASE.into();
     write.execute(
