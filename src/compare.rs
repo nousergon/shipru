@@ -228,7 +228,7 @@ pub fn run<O: Source + Visibility>(
             }
             Err(trouble) => return Err(trouble.into()),
         };
-        let exam = match Exam::prepare(origin, shop, task, &id)? {
+        let exam = match Exam::prepare(origin, shop, task, &id, &issue)? {
             Ok(exam) => exam,
             Err(why) => {
                 info!(issue = task.issue, why = why.words(), "not usable");
@@ -255,7 +255,7 @@ pub fn run<O: Source + Visibility>(
             if !agent.may_see(&id, origin) {
                 continue;
             }
-            let (work, result) = exam.sit(shop, &issue, name, budget);
+            let (work, result) = exam.sit(shop, name, budget);
             let fault = result.as_ref().err().map(|failure| failure.fault);
             let solved = match fault {
                 None => Some(true),
@@ -292,7 +292,8 @@ pub fn run<O: Source + Visibility>(
 }
 
 /// A task that was shown to tell a good change from a bad one.
-struct Exam {
+struct Exam<'a> {
+    issue: &'a Issue,
     id: ItemId,
     repo: Repo,
     base: String,
@@ -305,12 +306,13 @@ struct Exam {
     passed: BTreeSet<String>,
 }
 
-impl Exam {
+impl<'a> Exam<'a> {
     fn prepare<O: Source>(
         origin: &O,
         shop: &Shop<Past>,
         task: &Task,
         id: &ItemId,
+        issue: &'a Issue,
     ) -> Result<Result<Self, Unusable>, Failure> {
         let project = shop
             .projects
@@ -326,6 +328,7 @@ impl Exam {
         let mut tests = repo.touched(&base, &commit, &project.tests)?;
         tests.retain(|file| matches!(repo.find(&format!("{commit}:{file}")), Ok(Some(_))));
         let mut exam = Self {
+            issue,
             id: id.clone(),
             repo,
             base,
@@ -359,7 +362,7 @@ impl Exam {
 
     /// The tests that pass here, or nothing if the check fails.
     fn passed(&self, shop: &Shop<Past>, commit: &str) -> Result<Option<BTreeSet<String>>, Failure> {
-        let report = shop.check_with(&self.id, commit, &self.tests)?;
+        let report = shop.check_with(&self.id, commit, &self.tests, &self.issue.body)?;
         Ok(report.ok().map(|report| report::passed(&report)))
     }
 
@@ -367,7 +370,7 @@ impl Exam {
     /// the real change has to have run and passed here too.
     fn grade(&self, shop: &Shop<Past>, head: &str) -> Result<Result<(), Failure>, Failure> {
         let head = self.repo.overlay(head, &self.commit, &self.places)?;
-        let report = shop.check_with(&self.id, &head, &self.tests)?;
+        let report = shop.check_with(&self.id, &head, &self.tests, &self.issue.body)?;
         Ok(report.and_then(|report| {
             let passed = report::passed(&report);
             let missing: Vec<_> = self.passed.difference(&passed).map(String::as_str).collect();
@@ -381,18 +384,12 @@ impl Exam {
         }))
     }
 
-    fn sit(
-        &self,
-        shop: &Shop<Past>,
-        issue: &Issue,
-        agent: &str,
-        budget: Option<u64>,
-    ) -> (Option<Work>, Result<(), Failure>) {
+    fn sit(&self, shop: &Shop<Past>, agent: &str, budget: Option<u64>) -> (Option<Work>, Result<(), Failure>) {
         // Whoever came before left a draft, and the next one would go on from it.
         if let Err(trouble) = self.repo.forget(&self.id.key(), &self.base) {
             return (None, Err(trouble.into()));
         }
-        let session = shop.write(&self.id, issue, agent, None, budget);
+        let session = shop.write(&self.id, self.issue, agent, None, budget);
         let graded = session.result.and_then(|change| self.grade(shop, &change.head)?);
         (session.work, graded)
     }

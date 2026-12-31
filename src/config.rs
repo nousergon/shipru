@@ -181,6 +181,7 @@ struct Repository {
 struct InstallSettings {
     /// It runs on the default branch, never on a draft.
     command: String,
+    add: Option<String>,
     /// Files that say what to install, such as a lock file. Only a person may merge a change to them.
     lists: Vec<String>,
     /// Where it may download from, such as `pypi.org`.
@@ -653,8 +654,11 @@ impl Config {
         }
         let path = variable("PATH").unwrap_or_default();
         let project = |repo: &Repository| -> Result<_, Error> {
-            let install_command = repo.install.iter().map(|install| install.command.as_str());
-            let lines = [repo.check.as_str()].into_iter().chain(install_command);
+            let commands = repo
+                .install
+                .iter()
+                .flat_map(|install| std::iter::once(&install.command).chain(&install.add));
+            let lines = std::iter::once(&repo.check).chain(commands).map(String::as_str);
             let words = lines
                 .flat_map(str::split_whitespace)
                 .chain(repo.hold_command.first().map(String::as_str));
@@ -663,6 +667,7 @@ impl Config {
                 let hosts = install.hosts.iter().map(|name| host(name));
                 Ok(Install {
                     command: install.command.clone(),
+                    add: install.add.clone(),
                     lists: install.lists.clone(),
                     hosts: hosts.collect::<Result<_, _>>()?,
                 })

@@ -92,7 +92,7 @@ impl Alerts {
             Ours::BrokenBase => (
                 1,
                 "fault_broken_base",
-                "Its default branch fails its own check. Repair that first",
+                "See the failure in `shipru log` and check the install commands or the failing tests",
             ),
             Ours::Sandbox => (1, "fault_sandbox", "Run `shipru doctor`"),
             Ours::Git => (1, "fault_git", "Check the disk that Shipru uses"),

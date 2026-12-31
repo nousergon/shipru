@@ -56,6 +56,7 @@ struct State {
     checks: Vec<Result<(), Failure>>,
     reviews: Vec<Result<Verdict, Failure>>,
     writes: Vec<Failure>,
+    setup_failure: Option<Failure>,
     /// The writer says that there is nothing to change.
     already_done: bool,
     held: Vec<String>,
@@ -417,6 +418,12 @@ impl Workshop for &World {
             std::thread::yield_now();
         }
         self.call(|s| {
+            if let Some(failure) = s.setup_failure.take() {
+                return Session {
+                    work: None,
+                    result: Err(failure),
+                };
+            }
             s.heard.push(issue.wishes.len());
             let anew = issue.given_up.iter().map(|text| format!(" and {text}"));
             let anew: String = anew.collect();
@@ -449,7 +456,7 @@ impl Workshop for &World {
             }
         })
     }
-    fn check(&self, _: &ItemId, _: &str) -> Result<(), Failure> {
+    fn check(&self, _: &ItemId, _: &str, _: &str) -> Result<(), Failure> {
         self.call(|s| s.checks.pop().unwrap_or(Ok(())))
     }
     fn review(&self, _: &ItemId, issue: &Issue, head: &str, reviewer: &str, _: Option<u64>) -> Session<Verdict> {
@@ -2246,6 +2253,26 @@ fn the_only_allowed_draft_is_refused_but_the_issue_is_blamed() {
             why: StopReason::ContentRefused
         }
     ));
+}
+
+#[test]
+fn a_failed_package_install_is_charged_to_the_writer_or_lost() {
+    let setup = Setup::new();
+    setup.world.state().setup_failure = Some(ours(Ours::BrokenBase));
+    setup.drive();
+    let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+    assert!(matches!(
+        reader.entries().unwrap().last().unwrap().event,
+        Event::Failed {
+            fault: Fault::Ours(Ours::BrokenBase),
+            agent: None,
+            ..
+        }
+    ));
+    assert!(setup.world.state().asked.is_empty());
+    assert_eq!((setup.item().failed_drafts, setup.item().sessions_ever), (0, 0));
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Landed);
 }
 
 #[test]

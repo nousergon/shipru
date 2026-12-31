@@ -46,6 +46,32 @@ pub fn words(title: &str, body: &str) -> String {
 /// How a writer says that it left a listed file as it is, before the file's name and the reason.
 pub const UNCHANGED: &str = "UNCHANGED:";
 
+/// The adapter decides which names, versions and options its package manager may use.
+pub fn packages(body: &str, enabled: bool) -> Result<Vec<&str>, crate::Issue> {
+    let mut packages = Vec::new();
+    for (number, line) in numbered_section(body, |title| title == "packages")
+        .into_iter()
+        .flatten()
+    {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let line = line.trim_matches(' ');
+        if !line.starts_with(|c: char| c.is_ascii_alphanumeric())
+            || !line
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"@._-/^~= ,".contains(&c))
+        {
+            return Err(crate::Issue::InvalidPackage(number));
+        }
+        if !enabled {
+            return Err(crate::Issue::NoPackageAdapter(number));
+        }
+        packages.push(line);
+    }
+    Ok(packages)
+}
+
 /// The files under the heading "Files": the first name in backquotes on each line, without the line number that may
 /// follow it. Skip patterns and names that point out of the repository.
 pub fn files(body: &str) -> Vec<&str> {
@@ -168,9 +194,13 @@ pub(crate) fn heading(line: &str) -> String {
 
 /// The lines after the first heading that fits, up to the next one.
 pub(crate) fn section(body: &str, fits: impl Fn(&str) -> bool) -> Option<impl Iterator<Item = &str>> {
-    let mut lines = body.lines().map(str::trim);
-    lines.find(|line| line.starts_with('#') && fits(&heading(line)))?;
-    Some(lines.take_while(|line| !line.starts_with('#')))
+    Some(numbered_section(body, fits)?.map(|(_, line)| line.trim()))
+}
+
+fn numbered_section(body: &str, fits: impl Fn(&str) -> bool) -> Option<impl Iterator<Item = (usize, &str)>> {
+    let mut lines = body.lines().enumerate().map(|(i, line)| (i + 1, line));
+    lines.find(|(_, line)| line.trim_start().starts_with('#') && fits(&heading(line)))?;
+    Some(lines.take_while(|(_, line)| !line.trim_start().starts_with('#')))
 }
 
 fn quoted(line: &str) -> impl Iterator<Item = &str> {

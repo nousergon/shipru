@@ -151,8 +151,9 @@ pub struct Project {
 #[derive(Debug, Clone)]
 pub struct Install {
     pub command: String,
-    /// Files that say what to install. A person merges a change to them, unless `only_hold_command` names them. Its check
-    /// runs without what it adds, because whatever the install command runs has a network.
+    /// Downloads packages requested by the issue, using only the default branch.
+    pub add: Option<String>,
+    /// Files that say what to install. A person merges a change to them, unless `only_hold_command` names them.
     pub lists: Vec<String>,
     pub hosts: Vec<Host>,
 }
@@ -183,7 +184,7 @@ pub trait Source: Sync {
 pub struct Shop<S> {
     pub trace_store: Option<trace::Store>,
     pub dir: PathBuf,
-    /// Where what the projects download is kept. Only what installs the default branch's packages, now or as it once was,
+    /// Where what the projects download is kept. Only installers running on the default branch
     /// may share it, because everything that runs for the project trusts it.
     pub installed: PathBuf,
     pub source: S,
@@ -238,6 +239,7 @@ impl<S: Source> Workshop for Shop<S> {
         budget: Option<u64>,
     ) -> Session<Change> {
         let start = || -> Result<_, Failure> {
+            let packages = self.packages(id, &issue.body)?;
             let (repo, default) = self.update(id)?;
             // An agent told to change a file that isn't there writes one of its own.
             for file in spec::existing(&issue.body) {
@@ -254,7 +256,7 @@ impl<S: Source> Workshop for Shop<S> {
             let base = repo.start(&id.key(), &default)?;
             let caught_up = findings.is_none() && last.is_some_and(|last| last != base);
             let room = self.room(id, "write")?;
-            self.fill(id, &repo, &base, &default, &room)?;
+            self.fill(id, &repo, &base, &default, &room, &packages)?;
             // What the install command made is no part of the draft, unless the writer changes it.
             let installed = match self.project(id)?.install {
                 Some(_) => repo.extra(&room.code, &base)?,
@@ -360,14 +362,15 @@ impl<S: Source> Workshop for Shop<S> {
         Session { work, result }
     }
 
-    fn check(&self, id: &ItemId, head: &str) -> Result<(), Failure> {
+    fn check(&self, id: &ItemId, head: &str, body: &str) -> Result<(), Failure> {
+        let packages = self.packages(id, body)?;
         // The default branch's own check has run already.
         let sound = self.sound(id).lock().unwrap_or_else(PoisonError::into_inner).clone();
-        if sound.as_deref() == Some(head) {
+        if packages.is_empty() && sound.as_deref() == Some(head) {
             return Ok(());
         }
         let (repo, default) = self.update(id)?;
-        let (report, passed) = self.run_check(id, &repo, head, &default, "")?;
+        let (report, passed) = self.run_check(id, &repo, head, &default, "", &packages)?;
         let Err(output) = passed else { return Ok(()) };
         // A check may run only the tests that a change can reach. Then a test that can't pass on this machine first fails
         // with a draft. So the files of the failed tests run once more, without the change.
@@ -383,7 +386,7 @@ impl<S: Source> Workshop for Shop<S> {
         let before = if files.is_empty() {
             String::new()
         } else {
-            self.run_check(id, &repo, &default, &default, &files)?.0
+            self.run_check(id, &repo, &default, &default, &files, &packages)?.0
         };
         let (sound, broken) = (report::passed(&before), report::failed(&before));
         let named = |tests: Vec<&String>| {
@@ -409,9 +412,9 @@ impl<S: Source> Workshop for Shop<S> {
         // whole check runs a second time, and that answer counts.
         let new: Vec<_> = failed.keys().filter(|&test| !broken.contains_key(test)).collect();
         if !new.is_empty() && new.iter().all(|&test| sound.contains(test)) {
-            let again = report::passed(&self.run_check(id, &repo, head, &default, &files)?.0);
+            let again = report::passed(&self.run_check(id, &repo, head, &default, &files, &packages)?.0);
             if new.iter().all(|&test| again.contains(test)) {
-                let (report, passed) = self.run_check(id, &repo, head, &default, "")?;
+                let (report, passed) = self.run_check(id, &repo, head, &default, "", &packages)?;
                 warn!(item = %id, tests = named(new), passed = passed.is_ok(), "the check ran a second time");
                 return passed.map_err(|output| blame(&report::failed(&report), &output));
             }
@@ -423,7 +426,12 @@ impl<S: Source> Workshop for Shop<S> {
         let start = || -> Result<_, Failure> {
             let (repo, default) = self.with_change(id, issue, head)?;
             let room = self.room(id, "review")?;
-            repo.check_out(head, &room.code)?;
+            let packages = self.packages(id, &issue.body)?;
+            if packages.is_empty() {
+                repo.check_out(head, &room.code)?;
+            } else {
+                self.fill(id, &repo, head, &default, &room, &packages)?;
+            }
             let shown = |name: &str, diff: String| {
                 if diff.len() <= SHOWN {
                     return Ok(diff);
@@ -629,9 +637,16 @@ impl<S: Source> Shop<S> {
 
     /// `tests` are the only ones that matter, for a check that can run some alone. Without any, all do.
     /// The answer is what the check wrote to `$REPORT`. The inner error says how the check failed.
-    pub fn check_with(&self, id: &ItemId, head: &str, tests: &str) -> Result<Result<String, Failure>, Failure> {
+    pub fn check_with(
+        &self,
+        id: &ItemId,
+        head: &str,
+        tests: &str,
+        body: &str,
+    ) -> Result<Result<String, Failure>, Failure> {
+        let packages = self.packages(id, body)?;
         let (repo, default) = self.update(id)?;
-        let (report, passed) = self.run_check(id, &repo, head, &default, tests)?;
+        let (report, passed) = self.run_check(id, &repo, head, &default, tests, &packages)?;
         Ok(passed.map(|()| report).map_err(|output| failed_check(&output)))
     }
 
@@ -700,7 +715,7 @@ impl<S: Source> Shop<S> {
         let sound = self.sound(id);
         let mut sound = sound.lock().unwrap_or_else(PoisonError::into_inner);
         if sound.as_deref() != Some(default) {
-            self.run_check(id, repo, default, default, "")?
+            self.run_check(id, repo, default, default, "", &[])?
                 .1
                 .map_err(|output| Failure {
                     fault: Fault::Ours(Ours::BrokenBase),
@@ -814,8 +829,28 @@ impl<S: Source> Shop<S> {
         Arc::clone(all.entry(id.repo().to_owned()).or_default())
     }
 
+    fn packages<'a>(&self, id: &ItemId, body: &'a str) -> Result<Vec<&'a str>, Failure> {
+        let add = self
+            .project(id)?
+            .install
+            .as_ref()
+            .and_then(|install| install.add.as_deref());
+        spec::packages(body, add.is_some_and(|command| !command.trim().is_empty())).map_err(|why| Failure {
+            fault: Fault::Issue(why),
+            detail: why.diagnostic(),
+        })
+    }
+
     /// Fills an empty room with one commit, and with what the project depends on.
-    fn fill(&self, id: &ItemId, repo: &Repo, commit: &str, default: &str, room: &Room) -> Result<(), Failure> {
+    fn fill(
+        &self,
+        id: &ItemId,
+        repo: &Repo,
+        commit: &str,
+        default: &str,
+        room: &Room,
+        packages: &[&str],
+    ) -> Result<(), Failure> {
         let project = self.project(id)?;
         let Some(install) = &project.install else {
             return Ok(repo.check_out(commit, &room.code)?);
@@ -841,6 +876,18 @@ impl<S: Source> Shop<S> {
                 fault: Fault::Ours(Ours::BrokenBase),
                 detail: format!("what the project depends on can't be installed:\n\n{output}"),
             })?;
+        if let Some(add) = &install.add
+            && !packages.is_empty()
+        {
+            let mut env = sandbox.env.to_vec();
+            env.push(("PACKAGES".into(), packages.join("\n")));
+            let sandbox = Sandbox { env: &env, ..sandbox };
+            // A manager may echo rejected input or credentials even in a short diagnostic.
+            self.confine(id, shell(add), &sandbox)?.map_err(|_| Failure {
+                fault: Fault::Ours(Ours::BrokenBase),
+                detail: "install.add could not download the requested packages".into(),
+            })?;
+        }
         // A link into what is kept would let an agent change it for everyone.
         unlink(&room.code).map_err(no_room)?;
         Ok(repo.turn(&room.code, default, commit)?)
@@ -932,9 +979,10 @@ impl<S: Source> Shop<S> {
         commit: &str,
         default: &str,
         tests: &str,
+        packages: &[&str],
     ) -> Result<(String, Result<(), String>), Failure> {
         let room = self.room(id, "check")?;
-        self.fill(id, repo, commit, default, &room)?;
+        self.fill(id, repo, commit, default, &room, packages)?;
         let project = self.project(id)?;
         // Outside the code, so that no draft can bring one along.
         let report = room.home.join("report.xml");

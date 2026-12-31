@@ -481,7 +481,7 @@ fn a_step_fills_the_disk_that_others_need_too() {
 
     setup.shop.limits.free = u64::MAX;
     assert_eq!(write(&setup).err().unwrap().fault, Fault::Ours(Ours::Disk));
-    let checked = setup.shop.check(&setup.id, "main").unwrap_err();
+    let checked = setup.shop.check(&setup.id, "main", "").unwrap_err();
     assert_eq!(checked.fault, Fault::Ours(Ours::Disk));
 }
 
@@ -713,14 +713,14 @@ fn a_draft_blamed_for_a_test_that_can_not_pass_here() {
         printf '<testsuite>%s</testsuite>' "$cases" > "$REPORT"; test -z "$bad""#
         .into();
     let sound = setup.written().head;
-    let failure = setup.shop.check(&setup.id, &sound).unwrap_err();
+    let failure = setup.shop.check(&setup.id, &sound, "").unwrap_err();
     assert_eq!(failure.fault, Fault::Ours(Ours::BrokenBase));
     let told = failure.detail.lines().next().unwrap();
     assert!(told.ends_with("alone: server.sh ***"), "{told}");
 
     setup.act("echo two > kept.txt");
     let wrong = setup.written().head;
-    let failure = setup.shop.check(&setup.id, &wrong).unwrap_err();
+    let failure = setup.shop.check(&setup.id, &wrong, "").unwrap_err();
     assert_eq!(failure.fault, Fault::Draft(Draft::CheckFailed));
     let told = failure.detail.lines().next().unwrap();
     assert!(told.ends_with("alone: server.sh ***"), "{told}");
@@ -734,6 +734,7 @@ fn a_draft_blamed_for_a_test_that_can_not_pass_here() {
     setup.act("echo four >> kept.txt");
     let project = setup.shop.projects.get_mut("o/r").unwrap();
     project.install = Some(Install {
+        add: None,
         command: "echo >> ~/runs".into(),
         lists: vec![],
         hosts: vec![],
@@ -741,13 +742,13 @@ fn a_draft_blamed_for_a_test_that_can_not_pass_here() {
     project.env.push(("RUNS".into(), "{installed}/runs".into()));
     project.env.push(("ENOUGH".into(), "1000".into()));
     let unlucky = setup.written().head;
-    let failure = setup.shop.check(&setup.id, &unlucky).unwrap_err();
+    let failure = setup.shop.check(&setup.id, &unlucky, "").unwrap_err();
     assert_eq!(failure.fault, Fault::Draft(Draft::CheckFailed));
 
     // And here it failed the first time by chance.
     let runs = fs::read_to_string(setup.shop.installed.join("o/r/runs")).unwrap().len();
     setup.shop.projects.get_mut("o/r").unwrap().env[2].1 = (runs + 1).to_string();
-    setup.shop.check(&setup.id, &unlucky).unwrap();
+    setup.shop.check(&setup.id, &unlucky, "").unwrap();
 }
 
 #[test]
@@ -872,7 +873,7 @@ fn a_failed_draft_reaches_the_remote_or_its_writer_is_forgotten() {
     assert_eq!(writers(&setup), [""; 0]);
     // The commit is there, even if Shipru stopped before it wrote that down.
     let first = write(&setup, "fake").unwrap().head;
-    let failure = setup.shop.check(&setup.id, &first).unwrap_err();
+    let failure = setup.shop.check(&setup.id, &first, "").unwrap_err();
     assert_eq!(failure.fault, Fault::Draft(Draft::CheckFailed));
     assert_eq!(writers(&setup), ["fake"]);
     // What changed nothing, or was thrown away, is nobody's.
@@ -884,7 +885,7 @@ fn a_failed_draft_reaches_the_remote_or_its_writer_is_forgotten() {
     setup.publish("old.txt", "newer\n");
     setup.shop.programs.get_mut("other").unwrap().env[0].1 = "echo fixed > kept.txt; rm one.txt".into();
     let fixed = write(&setup, "other").unwrap().head;
-    setup.shop.check(&setup.id, &fixed).unwrap();
+    setup.shop.check(&setup.id, &fixed, "").unwrap();
     setup.push(&fixed);
     let origin = setup.dir.path().join("origin");
     let range = "main..shipru/7";
@@ -1162,7 +1163,7 @@ fn a_failed_check_that_does_not_say_why_or_shows_a_key() {
     let project = setup.shop.projects.get_mut("o/r").unwrap();
     project.env = vec![("TOKEN".into(), "only-for-this-test".into())];
     project.check = "echo checking $TOKEN; grep -q . kept.txt".into();
-    let failure = setup.shop.check(&setup.id, &head).unwrap_err();
+    let failure = setup.shop.check(&setup.id, &head, "").unwrap_err();
     assert_eq!(failure.fault, Fault::Draft(Draft::CheckFailed));
     assert!(failure.detail.contains("checking ***"), "{}", failure.detail);
 }
@@ -1327,6 +1328,110 @@ fn a_retry_that_loses_the_last_draft_or_the_newest_code() {
 }
 
 #[test]
+fn a_bad_package_request_starts_an_install_or_a_writer() {
+    let mut setup = Setup::new("echo changed > kept.txt", "Done");
+    let mut task = issue();
+    task.body = "## Packages\n\nlib".into();
+    let write = |setup: &Setup, task: &Issue| {
+        let session = setup.shop.write(&setup.id, task, "fake", None, None);
+        assert!(session.work.is_none());
+        session.result.err().unwrap()
+    };
+    let missing = Fault::Issue(shipru_core::Issue::NoPackageAdapter(3));
+    assert_eq!(write(&setup, &task).fault, missing);
+    setup.shop.projects.get_mut("o/r").unwrap().install = Some(Install {
+        command: "exit 1".into(),
+        add: None,
+        hosts: vec![],
+        lists: vec![],
+    });
+    assert_eq!(write(&setup, &task).fault, missing);
+    let project = setup.shop.projects.get_mut("o/r").unwrap();
+    project.install.as_mut().unwrap().add = Some("true".into());
+    for bad in [
+        "lib;id",
+        "lib$(id)",
+        "--registry",
+        "lib\tflag",
+        "léak",
+        "https://example.org",
+        "../lib",
+    ] {
+        task.body = format!("## Packages\nlib\n\n{bad}");
+        let failure = write(&setup, &task);
+        assert_eq!(failure.fault, Fault::Issue(shipru_core::Issue::InvalidPackage(4)));
+        assert!(failure.detail.contains("line 4") && !failure.detail.contains(bad));
+    }
+}
+
+#[test]
+fn a_requested_package_is_missing_offline_or_installed_from_the_draft() {
+    let mut setup = Setup::new(r#"cp "$KEPT/lib" draft"#, "Done");
+    let project = setup.shop.projects.get_mut("o/r").unwrap();
+    project.env = vec![("KEPT".into(), "{installed}".into())];
+    project.check =
+        r#"test -f installed && test -z "$PACKAGES" && { test ! -f draft || cmp draft "$KEPT/lib"; }"#.into();
+    // The adapter accepts just two specifications. A failed run leaves a file that a retry must never see.
+    let add = r#"
+        test -f installed && test ! -e draft && test ! -e failed || exit 1
+        set --
+        while IFS= read -r spec; do
+            case "$spec" in
+                'lib@^1'|'other = 2, 3') set -- "$@" "$spec" ;;
+                *) touch failed; echo "private: $spec"; exit 2 ;;
+            esac
+        done <<END
+$PACKAGES
+END
+        printf '%s\n' "$@" > "$KEPT/lib"
+    "#;
+    project.install = Some(Install {
+        command: r#"test -z "$PACKAGES" && touch installed"#.into(),
+        add: Some(add.into()),
+        hosts: vec![],
+        lists: vec![],
+    });
+    let mut task = issue();
+    task.body = "## Packages\n \n## Next\nlib".into();
+    setup.shop.sound_base(&setup.id).unwrap();
+    let default = git(&setup.dir.path().join("origin"), &["rev-parse", "HEAD"]);
+    let check = setup.shop.check_with(&setup.id, default.trim(), "", &task.body);
+    check.unwrap().unwrap();
+    let lib = setup.shop.installed.join("o/r/lib");
+    assert!(!lib.exists());
+    for bad in ["lib --registry=other", "lib --script", "user/repo", "lib@local/path"] {
+        task.body = format!("## Packages\n{bad}");
+        let session = setup.shop.write(&setup.id, &task, "fake", None, None);
+        assert!(session.work.is_none());
+        let failure = session.result.err().unwrap();
+        assert_eq!(failure.fault, Fault::Ours(Ours::BrokenBase));
+        assert!(failure.fault.cut_short());
+        assert!(!failure.detail.contains("private") && !failure.detail.contains(bad));
+    }
+    task.body = "## Packages\r\nlib@^1\r\n\r\nother = 2, 3\r\n## Notes\nignore".into();
+    let write = |setup: &Setup, findings| {
+        setup
+            .shop
+            .write(&setup.id, &task, "fake", findings, None)
+            .result
+            .unwrap()
+    };
+    let first = write(&setup, None);
+    assert_eq!(setup.show(&format!("{}:draft", first.head)), "lib@^1\nother = 2, 3\n");
+    fs::remove_file(&lib).unwrap();
+    setup.act(r#"cmp draft "$KEPT/lib" && touch repaired"#);
+    let fixed = write(&setup, Some("repair"));
+    fs::remove_file(&lib).unwrap();
+    let project = setup.shop.projects.get_mut("o/r").unwrap();
+    project.check.push_str(" && test -f repaired");
+    setup.shop.check(&setup.id, &fixed.head, &task.body).unwrap();
+    fs::remove_file(&lib).unwrap();
+    setup.act(r#"test -f repaired && cmp draft "$KEPT/lib" && SAY='{\"verdict\":\"pass\"}'"#);
+    let review = setup.shop.review(&setup.id, &task, &fixed.head, "fake", None);
+    assert_eq!(review.result.unwrap(), Verdict::Pass);
+}
+
+#[test]
 fn a_draft_that_changes_what_every_other_check_uses() {
     let mut setup = Setup::new("echo bad > deps/lib; cp $KEPT/lib new.txt; rm old.txt", "Done");
     let project = setup.shop.projects.get_mut("o/r").unwrap();
@@ -1336,6 +1441,7 @@ fn a_draft_that_changes_what_every_other_check_uses() {
     // Package managers link what they downloaded once into every project. This one also changes a tracked file.
     let install = "echo good > ~/lib; mkdir deps; ln ~/lib deps/lib || cp ~/lib deps/lib; echo ~/lib > deps/where; echo y >> kept.txt; cp .git/refs/heads/work ~/seen";
     project.install = Some(Install {
+        add: None,
         command: install.into(),
         lists: vec!["*.lock".into()],
         hosts: vec![],
@@ -1344,7 +1450,7 @@ fn a_draft_that_changes_what_every_other_check_uses() {
     // The other thing it makes is not ignored, and still no part of a draft.
     setup.publish(".gitignore", "deps/lib\n");
     let head = setup.written().head;
-    setup.shop.check(&setup.id, &head).unwrap();
+    setup.shop.check(&setup.id, &head, "").unwrap();
     let kept = |file| fs::read_to_string(setup.dir.path().join("shipru/installed/o/r").join(file)).unwrap();
     assert_eq!(kept("lib"), "good\n");
     let repo = setup.dir.path().join("shipru/repos/o/r.git");
@@ -1368,6 +1474,7 @@ fn a_draft_that_changes_what_every_other_check_uses() {
 fn a_draft_that_loses_a_file_which_the_install_command_makes_too() {
     let mut setup = Setup::new("echo mine > made.txt", "Done");
     setup.shop.projects.get_mut("o/r").unwrap().install = Some(Install {
+        add: None,
         command: "echo made > made.txt".into(),
         lists: vec![],
         hosts: vec![],
@@ -1433,6 +1540,7 @@ fn a_change_to_the_rules_that_merges_by_itself() {
     assert_eq!(setup.shop.held(&setup.id, &issue, &head).unwrap().len(), 4);
     let project = setup.shop.projects.get_mut("o/r").unwrap();
     let install = Install {
+        add: None,
         command: "true".into(),
         lists: vec!["*.yml".into()],
         hosts: vec![],
@@ -1493,10 +1601,10 @@ fn a_check_that_reaches_a_server_on_this_machine_unasked() {
     let head = setup.written().head;
     let project = setup.shop.projects.get_mut("o/r").unwrap();
     project.check = format!("/bin/bash -c 'echo > /dev/tcp/127.0.0.1/{port}'");
-    let refused = setup.shop.check(&setup.id, &head).unwrap_err();
+    let refused = setup.shop.check(&setup.id, &head, "").unwrap_err();
     assert!(refused.detail.contains("local_servers"), "{}", refused.detail);
     setup.shop.projects.get_mut("o/r").unwrap().local_servers = true;
-    setup.shop.check(&setup.id, &head).unwrap();
+    setup.shop.check(&setup.id, &head, "").unwrap();
 }
 
 #[test]
@@ -1513,7 +1621,7 @@ fn a_check_that_cannot_reach_its_own_server_or_reaches_another() {
     let mut check = |line: String| {
         setup.shop.projects.get_mut("o/r").unwrap().check = line;
         setup.shop.sound = HashMap::new().into();
-        setup.shop.check(&setup.id, &head)
+        setup.shop.check(&setup.id, &head, "")
     };
     let own = r#"import socket; server = socket.create_server(("", 0)); socket.create_connection(("localhost", server.getsockname()[1])); print(open("new.txt").read())"#;
     check(format!("python3 -c '{own}'")).unwrap();
@@ -1789,7 +1897,7 @@ fn two_checks_at_once_on_a_machine_that_has_room_for_one() {
     std::thread::scope(|scope| {
         for number in [7, 8] {
             let (shop, head, id) = (&setup.shop, &head, format!("o/r#{number}").parse().unwrap());
-            scope.spawn(move || shop.check_with(&id, head.trim(), "").unwrap().unwrap());
+            scope.spawn(move || shop.check_with(&id, head.trim(), "", "").unwrap().unwrap());
         }
     });
     assert!(began.elapsed() >= Duration::from_secs(2));
