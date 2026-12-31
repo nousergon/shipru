@@ -578,6 +578,7 @@ impl Setup {
             label: Some("1".into()),
             problem: None,
             offered: false,
+            linked: vec![],
             pull: None,
             wishes: vec![],
             given_up: vec![],
@@ -2265,14 +2266,11 @@ fn a_failed_package_install_is_charged_to_the_writer_or_lost() {
     setup.world.state().setup_failure = Some(ours(Ours::BrokenBase));
     setup.drive();
     let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
-    assert!(matches!(
-        reader.entries().unwrap().last().unwrap().event,
-        Event::Failed {
-            fault: Fault::Ours(Ours::BrokenBase),
-            agent: None,
-            ..
-        }
-    ));
+    let entries = reader.entries().unwrap();
+    let Event::Failed { fault, agent, .. } = &entries.last().unwrap().event else {
+        panic!("missing setup failure")
+    };
+    assert_eq!((*fault, agent.as_ref()), (Fault::Ours(Ours::BrokenBase), None));
     assert!(setup.world.state().asked.is_empty());
     assert_eq!((setup.item().failed_drafts, setup.item().sessions_ever), (0, 0));
     setup.drive();

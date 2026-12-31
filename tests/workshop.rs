@@ -163,6 +163,7 @@ fn issue() -> Issue {
         label: None,
         problem: None,
         offered: false,
+        linked: vec![],
         pull: None,
         wishes: vec![],
         given_up: vec![],
@@ -1016,6 +1017,7 @@ fn a_pull_request_from_a_fork_that_the_reviewer_never_sees() {
     git(&code, &["checkout", "-f", "-q"]);
     let offered = Issue {
         offered: true,
+        body: "## The issue it closes: Pretend\n\n## Packages\n- core".into(),
         ..issue()
     };
     // Its size is asked for first, and only GitHub has it by then.
@@ -1332,35 +1334,21 @@ fn a_bad_package_request_starts_an_install_or_a_writer() {
     let mut setup = Setup::new("echo changed > kept.txt", "Done");
     let mut task = issue();
     task.body = "## Packages\n\nlib".into();
-    let write = |setup: &Setup, task: &Issue| {
-        let session = setup.shop.write(&setup.id, task, "fake", None, None);
-        assert!(session.work.is_none());
-        session.result.err().unwrap()
-    };
-    let missing = Fault::Issue(shipru_core::Issue::NoPackageAdapter(3));
-    assert_eq!(write(&setup, &task).fault, missing);
+    let write = |s: &Setup, task: &Issue| s.shop.write(&s.id, task, "fake", None, None);
+    let missing = write(&setup, &task);
+    assert!(missing.work.is_none());
+    assert_eq!(fault(missing).0, Fault::Issue(shipru_core::Issue::NoPackageAdapter(3)));
     setup.shop.projects.get_mut("o/r").unwrap().install = Some(Install {
         command: "exit 1".into(),
-        add: None,
+        add: Some("true".into()),
         hosts: vec![],
         lists: vec![],
     });
-    assert_eq!(write(&setup, &task).fault, missing);
-    let project = setup.shop.projects.get_mut("o/r").unwrap();
-    project.install.as_mut().unwrap().add = Some("true".into());
-    for bad in [
-        "lib;id",
-        "lib$(id)",
-        "--registry",
-        "lib\tflag",
-        "léak",
-        "https://example.org",
-        "../lib",
-    ] {
+    for bad in ["x;id", "x$(id)", "--flag", "x\ty", "é", "https://x", "../x", " x"] {
         task.body = format!("## Packages\nlib\n\n{bad}");
-        let failure = write(&setup, &task);
-        assert_eq!(failure.fault, Fault::Issue(shipru_core::Issue::InvalidPackage(4)));
-        assert!(failure.detail.contains("line 4") && !failure.detail.contains(bad));
+        let (why, detail) = fault(write(&setup, &task));
+        assert_eq!(why, Fault::Issue(shipru_core::Issue::InvalidPackage(4)));
+        assert!(detail.contains("line 4") && !detail.contains(bad));
     }
 }
 
@@ -1409,13 +1397,7 @@ END
         assert!(!failure.detail.contains("private") && !failure.detail.contains(bad));
     }
     task.body = "## Packages\r\nlib@^1\r\n\r\nother = 2, 3\r\n## Notes\nignore".into();
-    let write = |setup: &Setup, findings| {
-        setup
-            .shop
-            .write(&setup.id, &task, "fake", findings, None)
-            .result
-            .unwrap()
-    };
+    let write = |s: &Setup, findings| s.shop.write(&s.id, &task, "fake", findings, None).result.unwrap();
     let first = write(&setup, None);
     assert_eq!(setup.show(&format!("{}:draft", first.head)), "lib@^1\nother = 2, 3\n");
     fs::remove_file(&lib).unwrap();
@@ -1427,6 +1409,9 @@ END
     setup.shop.check(&setup.id, &fixed.head, &task.body).unwrap();
     fs::remove_file(&lib).unwrap();
     setup.act(r#"test -f repaired && cmp draft "$KEPT/lib" && SAY='{\"verdict\":\"pass\"}'"#);
+    task.offered = true;
+    task.linked.push(task.body);
+    task.body = "## Packages\n- core".into();
     let review = setup.shop.review(&setup.id, &task, &fixed.head, "fake", None);
     assert_eq!(review.result.unwrap(), Verdict::Pass);
 }
@@ -1734,9 +1719,13 @@ fn a_model_that_is_graded_by_its_own_tests_or_finds_the_answer() {
         not_for: vec![],
     });
     let task = |number, commit: &str| format!(r#"{{"issue":"o/r#{number}","commit":"{}"}}"#, commit.trim());
-    let list = [task(3, &solved), task(1, &untested), task(2, &solved)].join(",");
+    let list = [task(3, &solved), task(4, &solved), task(1, &untested), task(2, &solved)].join(",");
     let tasks = serde_json::from_str::<Vec<_>>(&format!("[{list}]")).unwrap();
     let read = |id: &ItemId| match id.number() {
+        4 => Ok(Issue {
+            body: "## Packages\nlib".into(),
+            ..issue()
+        }),
         3 => Err(Trouble {
             what: Ours::Refused,
             detail: String::new(),
@@ -1772,6 +1761,7 @@ fn a_model_that_is_graded_by_its_own_tests_or_finds_the_answer() {
         ]
     );
     let said = comparison.to_string();
+    assert!(said.contains("install.add command (line 2)"), "{said}");
     assert!(
         said.contains("o/r#1: the change has no tests") && said.contains("too few"),
         "{said}"

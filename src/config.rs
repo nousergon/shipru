@@ -5,6 +5,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs,
     io::ErrorKind,
+    iter::once,
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex},
@@ -654,11 +655,8 @@ impl Config {
         }
         let path = variable("PATH").unwrap_or_default();
         let project = |repo: &Repository| -> Result<_, Error> {
-            let commands = repo
-                .install
-                .iter()
-                .flat_map(|install| std::iter::once(&install.command).chain(&install.add));
-            let lines = std::iter::once(&repo.check).chain(commands).map(String::as_str);
+            let commands = repo.install.iter().flat_map(|i| once(&i.command).chain(&i.add));
+            let lines = once(&repo.check).chain(commands).map(String::as_str);
             let words = lines
                 .flat_map(str::split_whitespace)
                 .chain(repo.hold_command.first().map(String::as_str));

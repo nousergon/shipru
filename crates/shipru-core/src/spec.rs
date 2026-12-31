@@ -49,19 +49,10 @@ pub const UNCHANGED: &str = "UNCHANGED:";
 /// The adapter decides which names, versions and options its package manager may use.
 pub fn packages(body: &str, enabled: bool) -> Result<Vec<&str>, crate::Issue> {
     let mut packages = Vec::new();
-    for (number, line) in numbered_section(body, |title| title == "packages")
-        .into_iter()
-        .flatten()
-    {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let line = line.trim_matches(' ');
-        if !line.starts_with(|c: char| c.is_ascii_alphanumeric())
-            || !line
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"@._-/^~= ,".contains(&c))
-        {
+    let lines = numbered_section(body, |title| title == "packages");
+    let allowed = |c: u8| c.is_ascii_alphanumeric() || b"@._-/^~= ,".contains(&c);
+    for (number, line) in lines.into_iter().flatten().filter(|(_, line)| !line.trim().is_empty()) {
+        if !line.starts_with(|c: char| c.is_ascii_alphanumeric()) || !line.bytes().all(allowed) {
             return Err(crate::Issue::InvalidPackage(number));
         }
         if !enabled {

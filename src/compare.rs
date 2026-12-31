@@ -68,6 +68,7 @@ enum Unusable {
     NoTests,
     /// The change needs something that was not installed before it.
     NewDependency,
+    Issue(shipru_core::Issue),
     /// The check fails with the whole change.
     BrokenAfter,
     /// The tests pass without the change.
@@ -75,13 +76,15 @@ enum Unusable {
 }
 
 impl Unusable {
-    fn words(self) -> &'static str {
+    fn words(self) -> String {
         match self {
+            Self::Issue(why) => return why.diagnostic(),
             Self::NoTests => "the change has no tests",
             Self::NewDependency => "the change needs a new dependency",
             Self::BrokenAfter => "the check fails with the change",
             Self::ProvesNothing => "its tests pass without the change",
         }
+        .to_owned()
     }
 }
 
@@ -345,8 +348,13 @@ impl<'a> Exam<'a> {
         if !exam.repo.touched(&exam.base, &exam.commit, &lists)?.is_empty() {
             return Ok(Err(Unusable::NewDependency));
         }
-        let Some(passed) = exam.passed(shop, &exam.commit)? else {
-            return Ok(Err(Unusable::BrokenAfter));
+        let passed = match shop.check_with(id, &exam.commit, &exam.tests, &issue.body) {
+            Ok(Ok(report)) => report::passed(&report),
+            Ok(Err(_)) => return Ok(Err(Unusable::BrokenAfter)),
+            Err(failure) => match failure.fault {
+                Fault::Issue(why) => return Ok(Err(Unusable::Issue(why))),
+                _ => return Err(failure),
+            },
         };
         if passed.is_empty() {
             return Err(wrong(id.repo(), "has a check that writes no JUnit report to $REPORT"));
@@ -358,12 +366,6 @@ impl<'a> Exam<'a> {
         // The whole change passes, so a draft that starts from here can too.
         shop.trust(id, &exam.base);
         Ok(Ok(exam))
-    }
-
-    /// The tests that pass here, or nothing if the check fails.
-    fn passed(&self, shop: &Shop<Past>, commit: &str) -> Result<Option<BTreeSet<String>>, Failure> {
-        let report = shop.check_with(&self.id, commit, &self.tests, &self.issue.body)?;
-        Ok(report.ok().map(|report| report::passed(&report)))
     }
 
     /// A check that ends well proves little, because code under test can end it early. So every test that passes with

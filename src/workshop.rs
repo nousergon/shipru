@@ -426,7 +426,12 @@ impl<S: Source> Workshop for Shop<S> {
         let start = || -> Result<_, Failure> {
             let (repo, default) = self.with_change(id, issue, head)?;
             let room = self.room(id, "review")?;
-            let packages = self.packages(id, &issue.body)?;
+            let own = std::slice::from_ref(&issue.body);
+            let bodies = if issue.offered { &issue.linked[..] } else { own };
+            let mut packages = Vec::new();
+            for body in bodies {
+                packages.extend(self.packages(id, body)?);
+            }
             if packages.is_empty() {
                 repo.check_out(head, &room.code)?;
             } else {
@@ -830,11 +835,7 @@ impl<S: Source> Shop<S> {
     }
 
     fn packages<'a>(&self, id: &ItemId, body: &'a str) -> Result<Vec<&'a str>, Failure> {
-        let add = self
-            .project(id)?
-            .install
-            .as_ref()
-            .and_then(|install| install.add.as_deref());
+        let add = self.project(id)?.install.as_ref().and_then(|i| i.add.as_ref());
         spec::packages(body, add.is_some_and(|command| !command.trim().is_empty())).map_err(|why| Failure {
             fault: Fault::Issue(why),
             detail: why.diagnostic(),
