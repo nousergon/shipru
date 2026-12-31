@@ -8,6 +8,11 @@ use crate::{Fault, Issue, Note};
 pub enum Event {
     /// A labelled issue was accepted. `label` is the act of labelling, so doing it again is seen.
     Admitted { label: String, labels: Vec<String> },
+    Lineage {
+        lineage: crate::spec::Lineage,
+        files: Vec<String>,
+        invalid_parent: bool,
+    },
     /// The label was put on again, whatever happened before.
     Relabelled { label: String, labels: Vec<String> },
     /// The title and body turned down by reviews, or a new label asking for the same work.
@@ -57,20 +62,11 @@ pub enum Event {
     /// The project's check passed on this commit.
     CheckPassed { head: String },
     /// A reviewer passed this commit.
-    Approved {
-        head: String,
-        by: String,
-        /// Older approvals and reviews without a reusable patch have none.
-        #[serde(default)]
-        patch: Option<String>,
-    },
-    /// A takeover invalidated the approval before we could review again or tell the author.
-    ApprovalCleared { head: String },
-    /// Only Shipru's catch-ups separate this checked commit from the one the reviewer read.
-    ApprovalKept { head: String, patch: String },
+    Approved { head: String, by: String },
     /// The user's settings ask for no review of this commit.
     ReviewSkipped { head: String, why: Unreviewed },
-    /// The newest code was merged in by Shipru. The new commit must pass the checks again.
+    /// The newest code was merged into a reviewed change, because GitHub takes only changes that have it.
+    /// It is a new commit, so it is checked and reviewed again.
     CaughtUp { head: String },
     /// Whether this commit needs a person to merge it changed.
     MergeWait { head: String, waits_for_person: bool },
@@ -200,9 +196,18 @@ pub struct Agent {
     pub family: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Trace {
+    pub id: String,
+    pub date: String,
+    pub saved: bool,
+}
+
 /// One agent session. `None` means the agent did not say, which is never zero.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Work {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<Trace>,
     /// Whether the session ended by itself. Older ledgers only have the following failure to tell us.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<bool>,

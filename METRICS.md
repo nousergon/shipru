@@ -9,6 +9,10 @@
 `shipru metrics --json` groups ledger entries into rounds. Labelling an issue again starts another round.
 Timestamps use milliseconds since 1970 UTC. A null means unavailable or inapplicable.
 
+## `traces`
+
+For each UTC start date, `saved` and `failed` count trace saves from agent sessions recorded in the period. Sessions without a configured store are excluded.
+
 ## `total`
 
 Counts cover issue rounds. Outside pull requests contribute only to `reviewed`, `faults.ours` and `used`.
@@ -18,7 +22,6 @@ Counts cover issue rounds. Outside pull requests contribute only to `reviewed`, 
 - `unaided` counts rounds Shipru merged without anyone sending the work back or requesting changes.
 - `redone` counts rounds where repeated review refusals made the writer start over.
 - `already_done` counts rounds where a reviewer agreed nothing needed changing.
-- `approvals_kept` counts checked commits that kept an earlier approval after Shipru merged in the latest code.
 - `reviewed` counts outside pull request rounds that reached a verdict.
 - `stopped` counts rounds Shipru gave up on.
 - `withdrawn` counts rounds cancelled by closing or unlabelling.
@@ -77,7 +80,12 @@ Missing reports are excluded. Even a zero sum cannot tell you what unreported wo
 - `offered` flags outside review requests.
 - `pull` is the number of the pull request Shipru opened or was asked to review, or `null` if unknown. Older issue rounds use the number recorded when the verdict was delivered.
 - `stage` names the latest step. `why` explains a stop.
-- `refusals_ever` counts reviews that turned the item down through this round, including earlier rounds.
+- `parent` names the issue found in the ledger by declaration or file overlap, or is `null`.
+- `lineage_depth` counts parent links, starting at zero.
+- `inherited_refusals` counts the parent's lifetime refusals at lookup. Subtract it from `refusals_ever` for this issue's own refusals.
+- `inherited_sessions` counts the parent's lifetime sessions included in `sessions_ever`. Both inherited counts are zero for older records.
+- `needs_person` is true when the lineage has used up its extra allowance and this successor stopped before work.
+- `refusals_ever` counts reviews that turned the item down through this round, including earlier rounds and inherited refusals.
 - `sessions_ever` counts writer and reviewer sessions through this round, excluding sessions broken off by Shipru or its infrastructure.
 - `used_up` is true when a lifetime limit stopped this round.
 - `trouble` names the latest unresolved fault of ours.
@@ -93,5 +101,4 @@ Missing reports are excluded. Even a zero sum cannot tell you what unreported wo
 - `faults` counts failures as above.
 - `failures` records each failure’s time (`at`), `stage`, responsibility (`whose`), cause (`what`) and `agent`. `said` holds the words of a writer that changed nothing.
 - `sessions` lists each `role`, `agent` (`name`, `program`, `model`, `family`), `instructions` hash and reported `tokens` and `cost` as above. When recorded, the session’s `ended` flag says whether it ended by itself. `took` measures session duration in seconds. `findings` counts defects. Optional `notes` give `file`, `line` number, `problem` and `rule`.
-- `approvals_kept` counts approvals kept in this round. Keeping an approval adds no session to `sessions` and no verdict to `reviews`.
 - `reviews` lists verdict times (`at`), `writer` or outside families, `reviewer` and the verdict. `added` counts lines inserted in the reviewed draft (unknown for outside requests). `first` flags the item’s first verdict across rounds. `refused` flags rejection, and `findings` then holds what the review said: one line each, with file, line and problem. `began` is when the draft's writer began, and `answers` what it answered to your rules, both unknown for outside requests.

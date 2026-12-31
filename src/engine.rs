@@ -17,7 +17,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use shipru_core::{
     Action, Cancelled, Draft, Event, Fault, Item, ItemId, LINEAR, MergedBy, Ours, Review, Stage, StopReason,
-    TurnedDown, Unreviewed, Verdict, Work,
+    TurnedDown, Unreviewed, Verdict, Work, spec,
 };
 use tracing::{error, field::debug, info, warn};
 
@@ -83,6 +83,7 @@ pub struct Issue {
     pub problem: Option<shipru_core::Issue>,
     /// It is a pull request that somebody else offers for review.
     pub offered: bool,
+    pub pull: Option<u64>,
     /// What people who may change the repository asked for on its pull request, oldest first.
     pub wishes: Vec<String>,
     /// What reviews found in an earlier version, which was given up.
@@ -151,9 +152,16 @@ pub enum Delivery {
     Refused(String),
 }
 
+/// Local files give no evidence that a repository is public.
+pub trait Visibility {
+    fn public(&self, _repo: &str) -> Result<bool, Trouble> {
+        Ok(false)
+    }
+}
+
 /// GitHub. Every change has a question that tells whether it was already made,
 /// so a crash in the middle never makes it twice.
-pub trait Hub: Sync {
+pub trait Hub: Sync + Visibility {
     /// Where issues and offers come from: each repository, and each team in Linear.
     fn places(&self) -> Vec<String>;
     /// Those of them that may have any now. Most have none, and GitHub answers only so many questions an hour.
@@ -252,8 +260,6 @@ pub trait Workshop: Sync {
     fn start_again(&self, id: &ItemId) -> Result<bool, Trouble>;
     /// What a change lacks to be worth a review, if anything, and what to do about it.
     fn unready(&self, id: &ItemId, issue: &Issue, head: &str) -> Result<Option<String>, Failure>;
-    /// Git's stable patch id, absent for an empty change.
-    fn patch_id(&self, id: &ItemId, head: &str) -> Result<Option<String>, Trouble>;
     /// Whether it changes workflow files. GitHub runs those with the repository's secrets as soon as they are pushed, so
     /// nothing may leave this machine before a review has passed it.
     fn changes_workflows(&self, id: &ItemId, head: &str) -> Result<bool, Failure>;
@@ -263,11 +269,27 @@ pub trait Workshop: Sync {
 pub struct Agent {
     pub name: String,
     pub family: String,
+    pub public_only: bool,
     /// It stops once it says that it used this much in 24 hours: millionths of a dollar, and tokens.
     pub daily_cost: Option<u64>,
     pub daily_tokens: Option<u64>,
     /// Labels of issues that it may not write.
     pub not_for: Vec<String>,
+}
+
+impl Agent {
+    pub(crate) fn may_see(&self, id: &ItemId, origin: &impl Visibility) -> bool {
+        if !self.public_only {
+            return true;
+        }
+        let public = |repo| origin.public(repo).unwrap_or(false);
+        if !id.tracker().starts_with(LINEAR) && public(id.repo()) && (id.tracker() == id.repo() || public(id.tracker()))
+        {
+            return true;
+        }
+        info!(item = %id, agent = self.name, "skipped because the code and issue are not both known to be public");
+        false
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -317,7 +339,7 @@ pub enum Blocked {
     Draft(Draft, String),
     /// It lacks the newest code, and the repository's rules ask for that.
     Behind,
-    /// Someone else changed its base or told GitHub not to merge it.
+    /// Someone else told GitHub not to merge it.
     TakenOver,
 }
 
@@ -327,12 +349,6 @@ pub enum Next {
     Again,
     Later,
     Finished,
-}
-
-enum ReviewMode {
-    Ordinary,
-    ChecksPassed,
-    Workflows,
 }
 
 enum Interrupted {
@@ -436,6 +452,11 @@ struct Labels {
     complete: bool,
     /// Still open and labelled when asked about one by one since the last list.
     confirmed: HashMap<ItemId, Vec<String>>,
+}
+
+enum Skip {
+    Unavailable,
+    Visibility,
 }
 
 /// A session's part of what its agent may spend. No other session can have it until this one's cost is in the ledger.
@@ -854,7 +875,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             if !self.can_review(item, head) {
                 return self.stop(id, item, StopReason::TurnedDown);
             }
-            return self.review(id, item, &offer.issue, head, ReviewMode::Ordinary);
+            return self.review(id, item, &offer.issue, head, false);
         }
         let mark = match (&item.base, &item.base_change) {
             (Some(base), Some(change)) => format!("review-{}-{head}-{base}-{change}", item.label),
@@ -885,7 +906,50 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         Ok(Next::Finished)
     }
 
+    fn lineage(&self, id: &ItemId, body: &str) -> Result<Item, ledger::Error> {
+        let files: Vec<_> = spec::files(body).into_iter().map(String::from).collect();
+        let explicit = spec::parent(body);
+        let mut parent = match explicit {
+            Some(text) => text.parse::<ItemId>().ok().filter(|other| other.issue() != id.issue()),
+            None => self.ledger().predecessor(id, &files)?,
+        };
+        // A shared tracker records the target after the issue number.
+        if let (Some(text), Some(parsed)) = (explicit, &parent)
+            && parsed.repo() != id.repo()
+            && self.item(parsed)?.is_none()
+        {
+            parent = format!("{text}:{}", id.repo()).parse().ok();
+        }
+        let mut lineage = spec::Lineage::default();
+        if let Some(parent) = parent
+            && let Some(item) = self.item(&parent)?.filter(|item| item.offered.is_none())
+        {
+            lineage = spec::Lineage {
+                parent: Some(parent.to_string()),
+                inherited_refusals: item.refusals_ever,
+                inherited_sessions: item.sessions_ever,
+                lineage_depth: item.lineage.map_or(1, |old| old.lineage_depth + 1),
+                parent_used_up: item.used_up,
+            };
+        }
+        let invalid_parent = explicit.is_some() && lineage.parent.is_none();
+        let event = Event::Lineage {
+            lineage,
+            files,
+            invalid_parent,
+        };
+        self.record(id, &event)
+    }
+
     fn used_up(&self, item: &Item) -> bool {
+        if let Some(lineage) = &item.lineage
+            && lineage.parent_used_up
+        {
+            return item.used_up
+                || lineage.needs_person()
+                || item.refusals_ever - lineage.inherited_refusals >= 2
+                || item.sessions_ever - lineage.inherited_sessions >= self.settings.life_sessions;
+        }
         item.used_up
             || item.refusals_ever >= self.settings.life_refusals
             || item.sessions_ever >= self.settings.life_sessions
@@ -949,6 +1013,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         } else {
             item
         };
+        issue.pull = pull.as_ref().map(|pull| pull.number);
         let offered = pull.is_some();
         if let Some(Pull {
             head,
@@ -1015,6 +1080,21 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             ));
         }
 
+        let resolved;
+        let item = if item.stage == Stage::Ready
+            && !issue.blocked
+            && item.lineage.is_none()
+            && !id.tracker().starts_with(LINEAR)
+        {
+            resolved = self.lineage(id, &issue.body)?;
+            if self.used_up(&resolved) {
+                return self.stop(id, &resolved, StopReason::UsedUp);
+            }
+            &resolved
+        } else {
+            item
+        };
+
         // GitHub keeps them, so no restart, new label or later draft loses one.
         if offered && matches!(item.stage, Stage::Ready | Stage::Drafting | Stage::Reviewing) {
             issue.wishes = self.hub.wishes(id)?;
@@ -1043,39 +1123,36 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 self.record(id, &Event::CheckPassed { head: head.to_owned() })?;
                 Ok(Next::Again)
             }
-            Stage::Reviewing if item.no_change => self.review(id, item, &issue, head, ReviewMode::Ordinary),
+            Stage::Reviewing if item.no_change => self.review(id, item, &issue, head, false),
             Stage::Reviewing => {
                 if pull.is_some_and(|pull| pull.state == PullState::Closed) {
                     return self.stop(id, item, StopReason::TakenOver);
                 }
-                let mode = if self.changes_workflows(id, head)? {
-                    ReviewMode::Workflows
-                } else {
-                    if !self.publish(id, &issue, head, false)? {
+                let workflows = self.changes_workflows(id, head)?;
+                if !workflows {
+                    issue.pull = self.publish(id, &issue, head, false)?;
+                    if issue.pull.is_none() {
                         return self.stop(id, item, StopReason::TakenOver);
                     }
-                    match self.blocked(id, item, head)? {
+                    match self.blocked(id, head)? {
                         Some(Blocked::Draft(what, detail)) => {
                             let fault = Fault::Draft(what);
                             return Err(Interrupted::Failed(Failure { fault, detail }, None));
                         }
                         Some(Blocked::Behind) => return self.catch_up(id, item, head),
                         Some(Blocked::Pending) => return Ok(Next::Later),
-                        Some(Blocked::TakenOver) => ReviewMode::Ordinary,
-                        None => ReviewMode::ChecksPassed,
+                        Some(Blocked::TakenOver) | None => {}
                     }
-                };
-                self.review(id, item, &issue, head, mode)
+                }
+                self.review(id, item, &issue, head, workflows)
             }
-            // A takeover cleared the verdict, but we may still owe the author the stop comment.
-            Stage::Landing if item.review.is_none() => self.stop(id, item, StopReason::TakenOver),
             Stage::Landing if item.no_change => self.already_done(id, item, head),
             Stage::Landing => {
                 let land = self.lands(id);
                 let closed = pull.as_ref().is_some_and(|pull| pull.state == PullState::Closed);
                 let shown = pull.as_ref().map(|pull| pull.head.clone());
                 let Some(pull) = pull.filter(|pull| !closed && pull.head == head) else {
-                    if !closed && self.changes_workflows(id, head)? && self.publish(id, &issue, head, true)? {
+                    if !closed && self.changes_workflows(id, head)? && self.publish(id, &issue, head, true)?.is_some() {
                         return Ok(Next::Later);
                     }
                     // For minutes after a push, GitHub may show the commit before it, or no pull request yet.
@@ -1127,20 +1204,15 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                         },
                     )?;
                 }
+                let reviewed = matches!(item.review, Some(Review::By(_)));
                 if let Some(reason) = item.refusal(head, pull.number) {
                     return self.stop_with_refusal(id, item, head, pull.number, reason);
                 }
-                let tell =
-                    matches!(item.review, Some(Review::By(_))) && item.told != Some(pull.number) && self.hub.tells();
-                // Whoever waits for that program's word must not see a merge before it.
-                if tell && !self.let_go(id, item)? {
-                    return Ok(Next::Again);
-                }
-                let blocked = self.blocked(id, item, head)?.filter(|why| *why != Blocked::Pending);
-                if blocked == Some(Blocked::TakenOver) {
-                    return self.stop(id, item, StopReason::TakenOver);
-                }
-                if tell {
+                if reviewed && item.told != Some(pull.number) && self.hub.tells() {
+                    // Whoever waits for that program's word must not see a merge before it.
+                    if !self.let_go(id, item)? {
+                        return Ok(Next::Again);
+                    }
                     let writers = self.writers(id, item)?;
                     let text = self.reviewed(item, &writers);
                     let family = |name: &String| self.family(name).map_or("unknown", String::as_str).to_owned();
@@ -1160,6 +1232,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                     },
                 )?;
                 let held = held.map_err(|failure| Interrupted::Failed(failure, None))?;
+                let blocked = self.blocked(id, head)?.filter(|why| *why != Blocked::Pending);
                 // What comes next is another commit, and GitHub would merge that one before anyone reviewed it.
                 if blocked.is_some() && !self.let_go(id, item)? {
                     return Ok(Next::Again);
@@ -1171,6 +1244,9 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                     }
                     Some(Blocked::Behind) if land && held.is_empty() => {
                         return self.catch_up(id, item, head);
+                    }
+                    Some(Blocked::TakenOver) if land && held.is_empty() => {
+                        return self.stop(id, item, StopReason::TakenOver);
                     }
                     _ => {}
                 }
@@ -1203,15 +1279,11 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         }
     }
 
-    fn blocked(&self, id: &ItemId, item: &Item, head: &str) -> Result<Option<Blocked>, Interrupted> {
-        let blocked = self.hub.blocked(id, head).map_err(|error| Trouble {
+    fn blocked(&self, id: &ItemId, head: &str) -> Result<Option<Blocked>, Trouble> {
+        self.hub.blocked(id, head).map_err(|error| Trouble {
             what: error.what,
             detail: "Could not check the pull request in Engine::blocked".into(),
-        })?;
-        if blocked == Some(Blocked::TakenOver) && item.approval.is_some() {
-            self.record(id, &Event::ApprovalCleared { head: head.to_owned() })?;
-        }
-        Ok(blocked)
+        })
     }
 
     fn catch_up(&self, id: &ItemId, item: &Item, head: &str) -> Result<Next, Interrupted> {
@@ -1272,7 +1344,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         writers.sort_by_key(|writer| !wrote_in_it(writer));
         let allowed = writers
             .into_iter()
-            .find_map(|agent| Some((agent, self.allow(agent, id.repo())?)));
+            .find_map(|agent| Some((agent, self.allow(agent, id).ok()?)));
         let Some((writer, allowance)) = allowed else {
             return Ok(Next::Later);
         };
@@ -1318,17 +1390,9 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         Ok(Next::Again)
     }
 
-    fn review(
-        &self,
-        id: &ItemId,
-        item: &Item,
-        issue: &Issue,
-        head: &str,
-        mode: ReviewMode,
-    ) -> Result<Next, Interrupted> {
-        let skips = self
-            .skips_review(issue)
-            .filter(|_| !matches!(mode, ReviewMode::Workflows));
+    /// `must` says that nothing excuses this change from a review.
+    fn review(&self, id: &ItemId, item: &Item, issue: &Issue, head: &str, must: bool) -> Result<Next, Interrupted> {
+        let skips = self.skips_review(issue).filter(|_| !must);
         let unready = match skips {
             Some(Unreviewed::Label) if issue.offered => {
                 Some("A change with this label needs no review. To ask for one, give it another complexity.".into())
@@ -1354,23 +1418,6 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             let mark = format!("unready-{}-{head}", item.label);
             return self.say_stop(id, item, why, &mark, &explain(why, &format!(" {lacks}")));
         }
-        let patch = if matches!(mode, ReviewMode::ChecksPassed) {
-            self.workshop.patch_id(id, head)?
-        } else {
-            None
-        };
-        if let Some(patch) = &patch
-            && item.approval_for(head, patch).is_some()
-        {
-            self.record(
-                id,
-                &Event::ApprovalKept {
-                    head: head.to_owned(),
-                    patch: patch.clone(),
-                },
-            )?;
-            return Ok(Next::Again);
-        }
         let families = match &item.offered {
             Some(families) => Some(families.clone()),
             None => self.barred(&self.writers(id, item)?),
@@ -1387,6 +1434,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         let since = |at| now.saturating_sub(Duration::from_millis(at));
         let mut waiting = false;
         let mut ruled_out = false;
+        let mut needs_public = false;
         let mut left = self.reviewers(&families).filter(|agent| !judged(agent));
         let Some((reviewer, allowance)) = left.find_map(|agent| {
             let failure = item.no_verdict.get(&agent.name);
@@ -1398,10 +1446,17 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             if failure.is_some_and(|&(at, _)| since(at) < HOUR * 4) {
                 return None;
             }
-            Some((agent, self.allow(agent, id.repo())?))
+            match self.allow(agent, id) {
+                Ok(allowance) => Some((agent, allowance)),
+                Err(Skip::Visibility) => {
+                    needs_public = true;
+                    None
+                }
+                Err(Skip::Unavailable) => None,
+            }
         }) else {
             // Limits alone never stop a review. Once a reviewer is ruled out, give the others a day to begin.
-            if waiting && (!ruled_out || item.last_review.is_none_or(|at| since(at) < DAY)) {
+            if waiting && (needs_public || !ruled_out || item.last_review.is_none_or(|at| since(at) < DAY)) {
                 return Ok(Next::Later);
             }
             let why = if item.content_refused.is_some() {
@@ -1444,7 +1499,6 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 self.record(
                     id,
                     &Event::Approved {
-                        patch,
                         head: head.to_owned(),
                         by: reviewer.name.clone(),
                     },
@@ -1534,21 +1588,27 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         known.map_err(|failure| Interrupted::Failed(failure, None))
     }
 
-    /// Pushes a change and opens its pull request. `false` if someone else's commits are there.
-    fn publish(&self, id: &ItemId, issue: &Issue, head: &str, workflows: bool) -> Result<bool, Interrupted> {
+    /// Pushes a change and returns its pull request number. `None` if someone else's commits are there.
+    fn publish(&self, id: &ItemId, issue: &Issue, head: &str, workflows: bool) -> Result<Option<u64>, Interrupted> {
         let pushed = self.once(
             id,
             Action::Push,
             || Ok(self.hub.pushed(id)?.as_deref() == Some(head)),
             || self.hub.push(id, head, workflows),
         )?;
-        if pushed && self.hub.pull(id)?.is_none() {
+        if !pushed {
+            return Ok(None);
+        }
+        let number = if let Some(pull) = self.hub.pull(id)? {
+            pull.number
+        } else {
             let action = Action::OpenPullRequest;
             self.record(id, &Event::Intended { action })?;
             let number = self.hub.open_pull(id, &issue.title, &introduce(id), &issue.labels)?;
             self.settle(id, action, true, Some(number))?;
-        }
-        Ok(pushed)
+            number
+        };
+        Ok(Some(number))
     }
 
     /// Record the outcome with the cost, even if a base change makes the verdict obsolete.
@@ -1557,7 +1617,11 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         if let Some(mut work) = session.work {
             work.ended
                 .get_or_insert_with(|| !session.result.as_ref().is_err_and(|failure| failure.fault.cut_short()));
+            let failed = work.trace.as_ref().is_some_and(|trace| !trace.saved);
             self.record(id, &Event::Worked(work))?;
+            if failed {
+                self.alerts.trace_failed();
+            }
         }
         if session.result.is_ok() {
             let mut resting = lock(&self.resting);
@@ -1687,14 +1751,6 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 };
                 let did = if item.no_change { "Found" } else { "Written" };
                 let writers = writers.join(" and ");
-                if let Some(read) = &item.approval
-                    && item.head.as_ref() != Some(&read.head)
-                {
-                    return format!(
-                        "{did} by {writers}. {reviewer}, from {kin}, reviewed and passed {}. The change is the same.",
-                        read.head
-                    );
-                }
                 format!("{did} by {writers}. Reviewed and passed by {reviewer}, from {kin}.")
             }
             Some(Review::Skipped(Unreviewed::Label)) => "Not reviewed. The issue's label says it needs none.".into(),
@@ -1704,23 +1760,26 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
     }
 
     /// Gives an agent a part of what is left of its day, unless it rests or has used that.
-    fn allow<'a>(&'a self, agent: &'a Agent, repo: &str) -> Option<Allowance<'a>> {
+    fn allow<'a>(&'a self, agent: &'a Agent, id: &ItemId) -> Result<Allowance<'a>, Skip> {
         let now = Instant::now();
-        if [agent.name.clone(), only_for(repo, &agent.name)]
+        if [agent.name.clone(), only_for(id.repo(), &agent.name)]
             .iter()
             .any(|who| lock(&self.resting).has(who, now))
         {
-            return None;
+            return Err(Skip::Unavailable);
         }
         if !self.workshop.ready(&agent.name) {
-            return None;
+            return Err(Skip::Unavailable);
+        }
+        if !agent.may_see(id, &self.hub) {
+            return Err(Skip::Visibility);
         }
         // One session at a time asks, so no two get the same money.
         let mut held = lock(&self.held);
         // If the ledger can't say what was used, nothing more may be.
-        let used = self.ledger().used(&agent.name, DAY).ok()?;
+        let used = self.ledger().used(&agent.name, DAY).map_err(|_| Skip::Unavailable)?;
         if agent.daily_tokens.is_some_and(|limit| used.tokens >= limit) {
-            return None;
+            return Err(Skip::Unavailable);
         }
         let budget = match agent.daily_cost {
             None => None,
@@ -1729,7 +1788,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 let left = limit.saturating_sub(used.cost).saturating_sub(*sum);
                 // With less than its dearest session cost, the next one would likely be ended halfway.
                 if left == 0 || left < used.dearest {
-                    return None;
+                    return Err(Skip::Unavailable);
                 }
                 let others = self.settings.parallel.saturating_sub(*sessions).max(1);
                 let budget = (left / others as u64).max(used.dearest).max(1);
@@ -1738,7 +1797,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 Some(budget)
             }
         };
-        Some(Allowance {
+        Ok(Allowance {
             held: &self.held,
             agent: &agent.name,
             budget,
@@ -1918,6 +1977,13 @@ fn log(id: &ItemId, event: &Event, item: &Item) {
     // What agents and other services said stays in the ledger. Logs get copied to more places. Why the sandbox
     // can't start is this machine's own word, and its owner needs it. So is the first line on a check that can't pass.
     let kind = serde_json::to_value(event).unwrap_or_default();
+    if let Event::Lineage {
+        invalid_parent: true, ..
+    } = event
+    {
+        warn!(item = %id, kind = "invalid_parent", "unknown or invalid parent");
+        return;
+    }
     let (fault, why) = match event {
         Event::Failed { fault, detail, .. } => {
             let why = match fault {

@@ -71,6 +71,10 @@ impl Alerts {
 
     /// One of our own faults. `who` is the agent or repository that it is about.
     pub fn fault(&self, what: Ours, who: &str) {
+        self.fault_at(what, who, Instant::now());
+    }
+
+    fn fault_at(&self, what: Ours, who: &str, now: Instant) {
         let (enough, kind, act) = match what {
             Ours::Unreachable => (3, "fault_unreachable", "Check the network and githubstatus.com"),
             Ours::AgentStopped | Ours::OutOfTime => (
@@ -100,13 +104,13 @@ impl Alerts {
             // Item failures are told when it stops. An interruption or spend limit is by choice.
             Ours::NoVerdict | Ours::ContentRefused | Ours::Interrupted | Ours::Spent => return,
         };
-        let now = Instant::now();
+        let quiet = if what == Ours::Unpaid { DAY * 7 } else { QUIET };
         let mut faults = self.faults.lock().unwrap_or_else(PoisonError::into_inner);
         let key = format!("{kind} {who}");
         let seen = faults.entry(key.clone()).or_default();
         seen.times.retain(|time| now.duration_since(*time) < TOGETHER);
         seen.times.push(now);
-        if seen.times.len() < enough || seen.told.is_some_and(|told| now.duration_since(told) < QUIET) {
+        if seen.times.len() < enough || seen.told.is_some_and(|told| now.duration_since(told) < quiet) {
             return;
         }
         seen.told = Some(now);
@@ -155,6 +159,14 @@ impl Alerts {
         );
     }
 
+    pub fn trace_failed(&self) {
+        let kind = "trace_failed";
+        if !self.told(kind, QUIET) {
+            let text = "Shipru could not save an agent trace. Check trace_store and the daily counts.";
+            self.send(kind, kind, "traces", text);
+        }
+    }
+
     /// Whether this was told within `quiet`. If not, it is now.
     fn told(&self, kind: &str, quiet: Duration) -> bool {
         let now = Instant::now();
@@ -178,5 +190,30 @@ impl Alerts {
             let mut faults = self.faults.lock().unwrap_or_else(PoisonError::into_inner);
             faults.entry(key.to_owned()).or_default().told = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn used_up_credit_is_told_again_after_only_seven_hours() {
+        let alerts = Alerts::default();
+        let first = Instant::now();
+        let later = first + Duration::from_secs(7 * 60 * 60);
+        for now in [first, later] {
+            alerts.fault_at(Ours::Unpaid, "one", now);
+            alerts.fault_at(Ours::Credential, "one", now);
+        }
+        let told = |key: &str| alerts.faults.lock().unwrap_or_else(PoisonError::into_inner)[key].told;
+        assert_eq!(told("fault_unpaid one"), Some(first));
+        assert_eq!(told("fault_credential one"), Some(later));
+
+        let next = first + DAY * 7;
+        alerts.fault_at(Ours::Unpaid, "one", next - Duration::from_secs(1));
+        assert_eq!(told("fault_unpaid one"), Some(first));
+        alerts.fault_at(Ours::Unpaid, "one", next);
+        assert_eq!(told("fault_unpaid one"), Some(next));
     }
 }

@@ -43,7 +43,7 @@ use self::{
     sign_in::Purpose,
 };
 use crate::{
-    engine::{Blocked, Delivery, Hub, Issue, Offer, Pull, PullState, Told, Trouble},
+    engine::{Blocked, Delivery, Hub, Issue, Offer, Pull, PullState, Told, Trouble, Visibility},
     git::{self, Remote, Repo},
     workshop::{Source, tail},
 };
@@ -132,7 +132,7 @@ query($owner: String!, $name: String!, $trackerOwner: String!, $tracker: String!
     defaultBranchRef { name }
     ref(qualifiedName: $ref) { target { oid } }
     pullRequests(headRefName: $branch, last: 20) { nodes {
-      id number state headRefOid baseRefName closedAt isCrossRepository
+      id number state headRefOid closedAt isCrossRepository
       mergeCommit { oid } mergedBy { login } autoMergeRequest { enabledAt } mergeQueueEntry { id }
     } }
   }
@@ -150,7 +150,7 @@ const CHECKS: &str = "
 query($pull: ID!, $after: String) {
   viewer { login }
   node(id: $pull) { ... on PullRequest {
-    mergeable mergeStateStatus baseRefOid baseRefName
+    mergeable mergeStateStatus baseRefOid
     latestOpinionatedReviews(first: 50, writersOnly: true) { nodes {
       state body commit { oid } author { login } comments(first: 50) { nodes { path line body } }
     } }
@@ -480,6 +480,7 @@ impl Github {
             blocked: node.dependencies.blocked_by > 0,
             problem,
             offered: false,
+            pull: None,
             wishes: vec![],
             given_up: vec![],
             answers: String::new(),
@@ -588,6 +589,7 @@ impl Github {
                 blocked: false,
                 problem,
                 offered: true,
+                pull: Some(id.number()),
                 wishes: vec![],
                 given_up: vec![],
                 answers: String::new(),
@@ -610,6 +612,17 @@ impl Github {
             ));
         }
         Ok(offers)
+    }
+}
+
+impl Visibility for &Github {
+    fn public(&self, repo: &str) -> Result<bool, Trouble> {
+        let (owner, name) = repo.split_once('/').unwrap_or_default();
+        let token = self.token(repo, Purpose::Read)?;
+        let answer = self
+            .http
+            .graphql(&token, VISIBLE, &json!({ "owner": owner, "name": name }))?;
+        Ok(answer["repository"]["visibility"] == "PUBLIC")
     }
 }
 
@@ -894,13 +907,8 @@ impl Hub for &Github {
         let head = &wanted.head;
         let token = self.token(id.repo(), Purpose::Merge)?;
         let mut wanted = json!({ "pull": pull.id, "head": head });
-        // A person may have changed the target while we were delivering the verdict.
-        let (default, rules) = self.rules(id.repo())?;
-        if pull.base_ref_name != default {
-            return Err(trouble(Ours::Refused, "The pull request changed its base".into()));
-        }
         // A merge queue has a method of its own, and there is no way past it.
-        if rules.queue {
+        if self.rules(id.repo())?.1.queue {
             return self.http.graphql(&token, MERGE, &wanted).map(drop);
         }
         let method = match at {
@@ -961,17 +969,11 @@ impl Hub for &Github {
             return Ok(Some(Blocked::Pending));
         };
         let token = self.token(id.repo(), Purpose::Read)?;
-        let (default, rules) = self.rules(id.repo())?;
         let mut checks = vec![];
         let mut after = None;
         let answer = loop {
             let variables = json!({ "pull": current.id, "after": after });
             let answer = self.http.graphql(&token, CHECKS, &variables)?;
-            // GitHub reports the checks for the target branch. Our patch and rules are for the default branch.
-            let base = answer["node"]["baseRefName"].as_str().ok_or_else(incomplete_checks)?;
-            if base != default {
-                return Ok(Some(Blocked::TakenOver));
-            }
             let commit = &answer["node"]["commits"]["nodes"][0]["commit"];
             if commit["oid"] != head {
                 return Ok(Some(Blocked::Pending));
@@ -1015,10 +1017,11 @@ impl Hub for &Github {
             if pull["mergeable"] != "MERGEABLE" {
                 return Ok(Some(Blocked::Pending));
             }
+            let (_, rules) = self.rules(id.repo())?;
             if !rules.passed(&checks) {
                 return Ok(Some(Blocked::Pending));
             }
-            return after_checks(pull);
+            return Ok((pull["mergeStateStatus"] == "BEHIND").then_some(Blocked::Behind));
         }
         let (owner, name) = id.repo().split_once('/').unwrap_or_default();
         let asked = json!({ "owner": owner, "name": name, "base": pull["baseRefOid"] });
@@ -1069,12 +1072,7 @@ impl Hub for &Github {
         if id.repo() == id.tracker() {
             return Ok(false);
         }
-        let (owner, name) = id.repo().split_once('/').unwrap_or_default();
-        let token = self.token(id.repo(), Purpose::Read)?;
-        let answer = self
-            .http
-            .graphql(&token, VISIBLE, &json!({ "owner": owner, "name": name }))?;
-        Ok(answer["repository"]["visibility"] != "PUBLIC")
+        Ok(!self.public(id.repo())?)
     }
 
     fn has_comment(&self, id: &ItemId, mark: &str) -> Result<bool, Trouble> {
@@ -1262,7 +1260,6 @@ struct PullNode {
     number: u64,
     state: String,
     head_ref_oid: String,
-    base_ref_name: String,
     closed_at: Option<String>,
     is_cross_repository: bool,
     merge_commit: Option<Commit>,
@@ -1446,16 +1443,6 @@ impl Check {
     }
 }
 
-fn after_checks(pull: &Value) -> Result<Option<Blocked>, Trouble> {
-    match pull["mergeStateStatus"].as_str() {
-        Some("BEHIND") => Ok(Some(Blocked::Behind)),
-        Some("UNKNOWN" | "DIRTY") => Ok(Some(Blocked::Pending)),
-        // The verdict itself may be the last required check.
-        Some("BLOCKED" | "CLEAN" | "HAS_HOOKS" | "UNSTABLE" | "DRAFT") => Ok(None),
-        _ => Err(incomplete_checks()),
-    }
-}
-
 fn incomplete_checks() -> Trouble {
     trouble(Ours::Unreachable, "GitHub returned incomplete checks".into())
 }
@@ -1489,16 +1476,6 @@ mod tests {
             assert_eq!(error.what, Ours::Unreachable);
         }
         assert_eq!(pull_number(Some(9)).unwrap(), 9);
-    }
-
-    #[test]
-    fn an_unknown_merge_state_counts_as_caught_up() {
-        let mut pull = json!({});
-        assert!(after_checks(&pull).is_err());
-        pull["mergeStateStatus"] = json!("UNKNOWN");
-        assert_eq!(after_checks(&pull).unwrap(), Some(Blocked::Pending));
-        pull["mergeStateStatus"] = json!("BEHIND");
-        assert_eq!(after_checks(&pull).unwrap(), Some(Blocked::Behind));
     }
 
     #[test]
