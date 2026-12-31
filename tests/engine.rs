@@ -2569,8 +2569,9 @@ fn unfinished_checks_cost_a_review_or_call_off_a_merge() {
 fn an_unchanged_patch_costs_a_second_review_or_skips_fresh_checks() {
     let setup = Setup::new();
     setup.until_reviewed();
-    setup.world.state().blocked = vec![Blocked::Pending, Blocked::Behind];
-    setup.world.state().moved = 1;
+    setup.world.state().blocked = vec![Blocked::Behind, Blocked::Pending, Blocked::Behind];
+    setup.world.state().moved = 2;
+    setup.world.state().checks = vec![Ok(()), Ok(())];
     setup.drive();
     assert_eq!(setup.item().stage, Stage::Reviewing);
     assert!(!setup.world.state().verdicts.contains_key("c1+"));
@@ -2583,12 +2584,14 @@ fn an_unchanged_patch_costs_a_second_review_or_skips_fresh_checks() {
             "open pull",
             "verdict c1",
             "push c1+",
-            "verdict c1+",
-            "merge c1+"
+            "push c1++",
+            "verdict c1++",
+            "merge c1++"
         ]
     );
     assert_eq!(state.asked[1..], ["two reviews c1"]);
-    assert!(state.verdicts["c1+"].contains("Reviewed c1. The patch is unchanged."));
+    assert!(state.checks.is_empty());
+    assert!(state.verdicts["c1++"].contains("Reviewed c1. The patch is unchanged."));
     drop(state);
     assert_eq!(setup.item().stage, Stage::Landed);
     let entries = Reader::open(&setup.dir.path().join("shipru.db"))

@@ -249,7 +249,7 @@ impl Item {
 
     /// Only our own approved draft with a known base can carry its review through a clean merge.
     pub fn can_keep_approval(&self) -> bool {
-        self.stage == Stage::Landing
+        (self.stage == Stage::Landing || (self.stage == Stage::Reviewing && self.reviewed_head.is_some()))
             && self.offered.is_none()
             && !self.no_change
             && self.base.is_some()
