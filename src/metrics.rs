@@ -36,6 +36,8 @@ pub struct Round {
     /// It is somebody else's pull request, and only its review was asked for.
     pub offered: bool,
     pub pull: Option<u64>,
+    /// The commit on the default branch when Shipru merged the draft.
+    pub shipru_merge_commit: Option<String>,
     pub stage: Stage,
     pub waits_for_person: bool,
     pub why: Option<StopReason>,
@@ -324,6 +326,7 @@ impl Round {
             ended: None,
             offered: entry.after.offered.is_some(),
             pull: entry.after.offered.as_ref().map(|_| entry.id.number()),
+            shipru_merge_commit: None,
             stage: entry.after.stage,
             why: None,
             parent: None,
@@ -492,8 +495,10 @@ impl Round {
                     });
                 }
             }
-            Event::Merged { by, head, .. } => {
-                self.unaided = *by == MergedBy::Shipru && !self.again;
+            Event::Merged { by, head, commit } => {
+                let shipru = *by == MergedBy::Shipru;
+                self.shipru_merge_commit = shipru.then(|| commit.clone());
+                self.unaided = shipru && !self.again;
                 let ours = self.versions.iter().find(|one| one.head == *head).cloned();
                 self.edited = ours.is_none();
                 // The newest one may still have been on its way.
@@ -979,6 +984,57 @@ mod tests {
             let good = metrics.models.iter().find(|one| one.model == "good").unwrap();
             assert_eq!((good.ended, good.landed), (1, 1));
         }
+    }
+
+    #[test]
+    fn a_round_exports_the_wrong_shipru_merge_commit() {
+        let started = Event::Started {
+            writer: "a".into(),
+            wishes: 0,
+            anew: false,
+        };
+        let mut events = vec![
+            Event::Admitted {
+                label: "1".into(),
+                labels: vec![],
+            },
+            started.clone(),
+            committed("draft"),
+        ];
+        let mut all = entries("o/r#1", &events);
+        let merged = |by| Event::Merged {
+            head: "draft".into(),
+            commit: "squash".into(),
+            by,
+        };
+        events.push(merged(MergedBy::Person));
+        all.extend(entries("o/r#2", &events));
+        events.pop();
+        // The next writer hands in the same draft, so both rounds fold into the first.
+        events.extend([
+            Event::Withdrawn {
+                why: Cancelled::Unlabelled,
+            },
+            Event::Relabelled {
+                label: "2".into(),
+                labels: vec![],
+            },
+            started,
+            committed("draft"),
+            Event::CheckPassed { head: "draft".into() },
+            Event::Approved {
+                head: "draft".into(),
+                by: "x".into(),
+            },
+            merged(MergedBy::Shipru),
+        ]);
+        all.extend(entries("o/r#3", &events));
+        let rounds = serde_json::to_value(Metrics::of(&all, 0, 11000).rounds).unwrap();
+        assert_eq!(rounds.as_array().unwrap().len(), 3);
+        for index in [0, 1] {
+            assert_eq!(rounds[index].get("shipru_merge_commit"), Some(&serde_json::Value::Null));
+        }
+        assert_eq!(rounds[2]["shipru_merge_commit"], "squash");
     }
 
     #[test]
