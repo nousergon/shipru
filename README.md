@@ -31,6 +31,12 @@ Shipru sets `SHIPRU_JOB` for each agent to its role and item, such as `writer ow
 1. Sign in with GitHub's own `gh auth login`, or put a token in `GITHUB_TOKEN`.
 2. Label an issue `ready`, and start `shipru run`. It opens a reviewed pull request, and you merge it, or ask for changes there. If you may write to the repository, it writes what you ask of its newest commit, as long as the issue has a try left. Every later draft and review gets your words too, and they count before the issue, until you dismiss that review.
 
+When opening a successor, put `Parent: owner/repo#12` on its own unindented line. Shipru looks it up in the local ledger before the first session. An unknown, invalid or self reference gives a warning and zero inherited counts. Without that line, Shipru uses the most recent issue stopped as `used_up` in the last 14 days in the same target repository if it shares at least half the new issue's distinct paths under `## Files`. An empty list never matches. Ties go to the lowest item identifier.
+
+The decision survives edits, restarts and new labels. A child of a used-up issue gets at most two more refused reviews and its own session limit. Once it too is used up, its successor stops before any session and needs a person.
+
+To trace a successor, find the `lineage` entry in `shipru log owner/repo#13`. Match its parent and inherited counts to the same item's round in `shipru metrics --json`, then check the first session or the `used_up` stop.
+
 To let a GitHub App start work by labelling issues, put `trusted = ["name[bot]"]` in each `[[repo]]` where it should count, or use `github.trusted` to trust it in every repository. If an issue in the shared tracker names another repository, the named repository's list applies.
 
 With `review_label` set, that label on anyone else's pull request asks for a review, and new commits for another one, except in a draft or from a fork. If the pull request has a label in `unreviewed_labels`, Shipru says once that it needs no review. To ask for one, change the complexity and remove and reapply the review label. A review comes as a comment, or through a program of yours (`verdict_command`). A review after a repair also gets what earlier ones found and what changed since. Your `rules_file` can say how much a later review looks at.

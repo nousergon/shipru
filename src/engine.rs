@@ -17,7 +17,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use shipru_core::{
     Action, Cancelled, Draft, Event, Fault, Item, ItemId, LINEAR, MergedBy, Ours, Review, Stage, StopReason,
-    TurnedDown, Unreviewed, Verdict, Work,
+    TurnedDown, Unreviewed, Verdict, Work, spec,
 };
 use tracing::{error, field::debug, info, warn};
 
@@ -877,7 +877,50 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         Ok(Next::Finished)
     }
 
+    fn lineage(&self, id: &ItemId, body: &str) -> Result<Item, ledger::Error> {
+        let files: Vec<_> = spec::files(body).into_iter().map(String::from).collect();
+        let explicit = spec::parent(body);
+        let mut parent = match explicit {
+            Some(text) => text.parse::<ItemId>().ok().filter(|other| other.issue() != id.issue()),
+            None => self.ledger().predecessor(id, &files)?,
+        };
+        // A shared tracker records the target after the issue number.
+        if let (Some(text), Some(parsed)) = (explicit, &parent)
+            && parsed.repo() != id.repo()
+            && self.item(parsed)?.is_none()
+        {
+            parent = format!("{text}:{}", id.repo()).parse().ok();
+        }
+        let mut lineage = spec::Lineage::default();
+        if let Some(parent) = parent
+            && let Some(item) = self.item(&parent)?.filter(|item| item.offered.is_none())
+        {
+            lineage = spec::Lineage {
+                parent: Some(parent.to_string()),
+                inherited_refusals: item.refusals_ever,
+                inherited_sessions: item.sessions_ever,
+                lineage_depth: item.lineage.map_or(1, |old| old.lineage_depth + 1),
+                parent_used_up: item.used_up,
+            };
+        }
+        let invalid_parent = explicit.is_some() && lineage.parent.is_none();
+        let event = Event::Lineage {
+            lineage,
+            files,
+            invalid_parent,
+        };
+        self.record(id, &event)
+    }
+
     fn used_up(&self, item: &Item) -> bool {
+        if let Some(lineage) = &item.lineage
+            && lineage.parent_used_up
+        {
+            return item.used_up
+                || lineage.needs_person()
+                || item.refusals_ever - lineage.inherited_refusals >= 2
+                || item.sessions_ever - lineage.inherited_sessions >= self.settings.life_sessions;
+        }
         item.used_up
             || item.refusals_ever >= self.settings.life_refusals
             || item.sessions_ever >= self.settings.life_sessions
@@ -1006,6 +1049,21 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 None,
             ));
         }
+
+        let resolved;
+        let item = if item.stage == Stage::Ready
+            && !issue.blocked
+            && item.lineage.is_none()
+            && !id.tracker().starts_with(LINEAR)
+        {
+            resolved = self.lineage(id, &issue.body)?;
+            if self.used_up(&resolved) {
+                return self.stop(id, &resolved, StopReason::UsedUp);
+            }
+            &resolved
+        } else {
+            item
+        };
 
         // GitHub keeps them, so no restart, new label or later draft loses one.
         if offered && matches!(item.stage, Stage::Ready | Stage::Drafting | Stage::Reviewing) {
@@ -1867,6 +1925,13 @@ fn log(id: &ItemId, event: &Event, item: &Item) {
     // What agents and other services said stays in the ledger. Logs get copied to more places. Why the sandbox
     // can't start is this machine's own word, and its owner needs it. So is the first line on a check that can't pass.
     let kind = serde_json::to_value(event).unwrap_or_default();
+    if let Event::Lineage {
+        invalid_parent: true, ..
+    } = event
+    {
+        warn!(item = %id, kind = "invalid_parent", "unknown or invalid parent");
+        return;
+    }
     let (fault, why) = match event {
         Event::Failed { fault, detail, .. } => {
             let why = match fault {

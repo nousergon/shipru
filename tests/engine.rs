@@ -1363,6 +1363,101 @@ fn a_third_design_starts_after_four_refusals() {
     assert_eq!(rounds[1].why, Some(StopReason::UsedUp));
 }
 
+fn copy_issue(setup: &Setup, name: &str, body: &str) -> ItemId {
+    let mut state = setup.world.state();
+    let mut issue = state.issues[&id()].clone();
+    issue.body = body.into();
+    issue.label = Some("new".into());
+    let copy: ItemId = name.parse().unwrap();
+    state.issues.insert(copy.clone(), issue);
+    copy
+}
+
+#[test]
+fn relabelling_a_copy_or_copying_it_again_buys_more_than_two_refusals() {
+    let mut setup = Setup::new();
+    setup.settings.life_refusals = 2;
+    setup.world.state().reviews = vec![fail("b"), fail("c")];
+    setup.drive();
+    assert!(setup.item().used_up);
+
+    setup.settings.review_rounds = 1;
+    let child = copy_issue(&setup, "acme/issues#2:acme/app", "Parent: ACME/app#1");
+    setup.world.state().reviews = vec![fail("d")];
+    setup.drive_item(&child);
+    assert!(!setup.item_at(&child).used_up);
+    {
+        let mut state = setup.world.state();
+        let issue = state.issues.get_mut(&child).unwrap();
+        issue.body = "Changed design".into();
+        issue.label = Some("again".into());
+        state.reviews = vec![fail("e")];
+    }
+    setup.drive_item(&child);
+    assert!(setup.item_at(&child).used_up);
+    let next = copy_issue(&setup, "acme/app#3", "Parent: acme/issues#2");
+    setup.drive_item(&next);
+    assert_eq!(setup.world.state().asked.len(), 8);
+
+    let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+    let entries = reader.entries().unwrap();
+    let metrics = Metrics::of(&entries, 0, entries.last().unwrap().at);
+    let latest = |id: &ItemId| metrics.rounds.iter().rev().find(|r| r.item == id.to_string()).unwrap();
+    let round = latest(&child);
+    assert_eq!(round.parent.as_deref(), Some("acme/app#1"));
+    assert_eq!(
+        (round.inherited_refusals, round.inherited_sessions, round.lineage_depth),
+        (2, 4, 1)
+    );
+    assert_eq!((round.refusals_ever, round.sessions_ever), (4, 8));
+    let json = serde_json::to_value(latest(&next)).unwrap();
+    assert_eq!(json["why"], "used_up");
+    assert_eq!(json["needs_person"], true);
+    assert_eq!(json["lineage_depth"], 2);
+    assert!(json["began"].is_null());
+}
+
+#[test]
+fn a_copy_escapes_the_latest_used_up_stop_or_inherits_an_unrelated_one() {
+    let mut setup = Setup::new();
+    setup.settings.life_sessions = 1;
+    setup.world.state().issues.get_mut(&id()).unwrap().body = "## Files\n`a`".into();
+    setup.drive();
+    setup.age(&id(), 24);
+    let newer = copy_issue(&setup, "acme/app#2", "## Files\n`b`");
+    setup.drive_item(&newer);
+    let files = "~~~\nParent: invalid\n~~~\n## Files\n`a`\n`b:2`\n`a`";
+    let copy = copy_issue(&setup, "acme/app#3", files);
+    setup.drive_item(&copy);
+    let item = setup.item_at(&copy);
+    assert_eq!(item.lineage.unwrap().parent, Some(newer.to_string()));
+    assert_eq!(item.sessions_ever, 2);
+    for (name, body) in [
+        ("acme/app#4", ""),
+        ("acme/other#5", files),
+        ("acme/app#6", "## Files\n`a`\n`x`\n`y`"),
+        ("acme/app#7", "Parent: acme/app#99\n## Files\n`b`"),
+        ("acme/app#8", "Parent: acme/app#8\n## Files\n`b`"),
+    ] {
+        let other = copy_issue(&setup, name, body);
+        setup.drive_item(&other);
+        assert_eq!(setup.item_at(&other).lineage.unwrap().parent, None, "{name}");
+        setup.age(&other, 15 * 24);
+    }
+    for old in [id(), newer, copy] {
+        setup.age(&old, 15 * 24);
+    }
+    let late = copy_issue(&setup, "acme/app#9", files);
+    setup.drive_item(&late);
+    assert_eq!(setup.item_at(&late).lineage.unwrap().parent, None);
+    let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+    let entries = reader.entries().unwrap();
+    let invalid = entries
+        .iter()
+        .filter(|e| matches!(e.event, Event::Lineage { invalid_parent, .. } if invalid_parent));
+    assert_eq!(invalid.count(), 2);
+}
+
 #[test]
 fn five_restarts_use_up_the_session_limit() {
     let mut setup = Setup::new();
