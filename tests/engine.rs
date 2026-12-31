@@ -62,6 +62,8 @@ struct State {
     already_done: bool,
     held: Vec<String>,
     hold_failed: bool,
+    hold_checks: usize,
+    hold_checks_at_review: usize,
     unready: Option<String>,
     /// Whose lines are in the branch.
     wrote: Vec<String>,
@@ -109,6 +111,8 @@ struct State {
 }
 
 struct Crash;
+
+const HOLD_FAILURE: &str = "the sandbox could not start: permission denied";
 
 const REFUSED: Trouble = Trouble {
     what: Ours::Refused,
@@ -379,8 +383,13 @@ impl Workshop for &World {
     }
     fn held(&self, _: &ItemId, _: &Issue, _: &str) -> Result<Vec<String>, Failure> {
         self.call(|s| {
+            s.hold_checks += 1;
             if s.hold_failed {
-                return Err(REFUSED.into());
+                return Err(Trouble {
+                    what: Ours::Sandbox,
+                    detail: HOLD_FAILURE.into(),
+                }
+                .into());
             }
             Ok(s.held.clone())
         })
@@ -467,6 +476,7 @@ impl Workshop for &World {
         self.call(|s| {
             s.heard.push(issue.wishes.len());
             s.earlier.push(issue.heard.len());
+            s.hold_checks_at_review = s.hold_checks;
             s.reviewed_pulls.push(issue.pull);
             s.asked.push(format!("{reviewer} reviews {head}"));
             s.offer = s.pushed.take().or(s.offer.take());
@@ -3664,12 +3674,110 @@ fn an_issue_pays_for_what_someone_else_wanted_or_changed() {
 }
 
 #[test]
+fn a_small_held_change_is_pushed_before_review() {
+    let reason = "A person must merge it.";
+    for (held, restart) in [(reason, false), (reason, true), (".github/workflows/ci.yml", false)] {
+        let setup = Setup::new();
+        setup.world.state().issues.get_mut(&id()).unwrap().labels = vec!["small".into()];
+        setup.world.state().held = vec![held.into()];
+        let mut engine = setup.engine();
+        engine.admit().unwrap();
+        while !engine.waits_to_land(&id()).unwrap() {
+            assert_eq!(engine.step(&id()).unwrap(), Next::Again);
+        }
+        assert_eq!(setup.world.state().hold_checks_at_review, 1);
+        assert_eq!(setup.world.state().reviewed_pulls, [None]);
+        assert!(setup.changes().is_empty());
+        if restart {
+            drop(engine);
+            assert!(setup.item().waits_for_person);
+            engine = setup.engine();
+        }
+        assert_eq!(engine.step(&id()).unwrap(), Next::Later);
+        assert_eq!(engine.step(&id()).unwrap(), Next::Later);
+        let state = setup.world.state();
+        assert_eq!(state.changes, ["push c1", "open pull", "verdict c1", "comment"]);
+        assert_eq!(state.hold_checks, if restart { 2 } else { 1 });
+    }
+}
+
+#[test]
+fn a_failed_hold_lookup_excuses_a_small_change_from_review() {
+    let setup = Setup::new();
+    setup.world.state().issues.get_mut(&id()).unwrap().labels = vec!["small".into()];
+    setup.world.state().hold_failed = true;
+    let engine = setup.engine();
+    engine.admit().unwrap();
+    while engine.step(&id()).unwrap() == Next::Again {}
+    assert_eq!(engine.step(&id()).unwrap(), Next::Later);
+    let state = setup.world.state();
+    assert_eq!(state.reviewed_pulls, [None]);
+    assert_eq!(state.hold_checks, 1);
+    let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+    assert!(matches!(
+        &reader.entries().unwrap().last().unwrap().event,
+        Event::Failed { fault: Fault::Ours(Ours::Sandbox), detail, .. }
+            if detail == HOLD_FAILURE
+    ));
+    assert_eq!(state.changes, ["push c1", "open pull", "verdict c1"]);
+    assert!(state.merging.is_empty());
+}
+
+#[test]
+fn pending_checks_ask_twice_who_may_merge_a_small_change() {
+    let setup = Setup::new();
+    setup.world.state().issues.get_mut(&id()).unwrap().labels = vec!["small".into()];
+    setup.world.state().blocked = vec![Blocked::Pending];
+    let engine = setup.engine();
+    engine.admit().unwrap();
+    while engine.step(&id()).unwrap() == Next::Again {}
+    assert_eq!(setup.changes(), ["push c1", "open pull"]);
+    while engine.step(&id()).unwrap() == Next::Again {}
+    let state = setup.world.state();
+    assert!(state.merging.contains("c1"));
+    assert_eq!(state.hold_checks, 1);
+}
+
+#[test]
+fn a_small_change_merges_on_the_answer_for_an_earlier_issue_body() {
+    let setup = Setup::new();
+    setup.world.state().issues.get_mut(&id()).unwrap().labels = vec!["small".into()];
+    let engine = setup.engine();
+    engine.admit().unwrap();
+    while !engine.waits_to_land(&id()).unwrap() {
+        assert_eq!(engine.step(&id()).unwrap(), Next::Again);
+    }
+    setup.world.state().issues.get_mut(&id()).unwrap().body = "A person must merge it.".into();
+    setup.world.state().held = vec!["A person must merge it.".into()];
+    assert_eq!(engine.step(&id()).unwrap(), Next::Later);
+    let state = setup.world.state();
+    assert_eq!(state.hold_checks, 2);
+    assert_eq!(state.changes, ["push c1", "open pull", "verdict c1", "comment"]);
+}
+
+#[test]
+fn a_small_held_change_is_reviewed_when_reviews_are_off() {
+    let mut setup = Setup::new();
+    setup.settings.review_by = ReviewBy::Off;
+    setup.world.state().issues.get_mut(&id()).unwrap().labels = vec!["small".into()];
+    setup.world.state().held = vec!["A person must merge it.".into()];
+    setup.drive();
+    let state = setup.world.state();
+    assert!(state.reviewed_pulls.is_empty());
+    assert_eq!(state.changes, ["push c1", "open pull", "verdict c1", "comment"]);
+    assert!(!state.comments[0].contains("reviewed"));
+}
+
+#[test]
 fn a_change_that_needs_no_review_waits_for_one_or_says_that_it_had_one() {
     let setup = Setup::new();
     setup.world.state().issues.get_mut(&id()).unwrap().labels = vec!["ready".into(), "small".into()];
     setup.drive();
     let state = setup.world.state();
+    assert!(state.reviewed_pulls.is_empty());
+    assert_eq!(state.changes, ["push c1", "open pull", "verdict c1", "merge c1"]);
     assert_eq!(state.opening_labels, ["ready", "small"]);
+    assert_eq!(state.hold_checks, 1);
     assert_eq!(state.asked.len(), 1, "{:?}", state.asked);
     assert!(state.verdicts["c1"].contains("Not reviewed"), "{:?}", state.verdicts);
     assert!(state.merging.contains("c1"));

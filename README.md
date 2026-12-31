@@ -31,6 +31,8 @@ Shipru sets `SHIPRU_JOB` for each agent to its role and item, such as `writer ow
 1. Sign in with GitHub's own `gh auth login`, or put a token in `GITHUB_TOKEN`.
 2. Label an issue `ready`, and start `shipru run`. It opens a reviewed pull request, and you merge it, or ask for changes there. If you may write to the repository, it writes what you ask of its newest commit, as long as the issue has a try left. Every later draft and review gets your words too, and they count before the issue, until you dismiss that review.
 
+An issue label in `unreviewed_labels` lets Shipru skip review unless `hold_command` or a file rule leaves the merge to a person. For these labels, Shipru runs the configured hold command after checks pass. If the command holds the change or fails to run, Shipru reviews the change before pushing it. With `review_by = "off"`, it skips review even then.
+
 More: [retries, bots, reviews, merging and Linear](docs/github.md).
 
 ## Commands
