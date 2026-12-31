@@ -351,8 +351,16 @@ pub struct Engine<H, W> {
     resting: Mutex<Resting>,
     /// The sessions now running with a budget: how many each agent has, and what they may still cost together.
     held: Mutex<HashMap<String, (usize, u64)>>,
-    /// The labels of all that waits, by place, each from the last look that worked: a new priority counts at once.
-    labels: Mutex<HashMap<String, HashMap<ItemId, Vec<String>>>>,
+    labels: Mutex<Labels>,
+}
+
+#[derive(Default)]
+struct Labels {
+    /// Keep the last priorities even when one place can't be reached.
+    by_place: HashMap<String, HashMap<ItemId, Vec<String>>>,
+    complete: bool,
+    /// Still open and labelled when asked about one by one since the last list.
+    confirmed: HashMap<ItemId, Vec<String>>,
 }
 
 /// A session's part of what its agent may spend. No other session can have it until this one's cost is in the ledger.
@@ -434,35 +442,42 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
 
     fn work(&self, queue: &Queue, only_offers: bool, stop: &AtomicBool) -> Result<(), ledger::Error> {
         while !stop.load(Ordering::Relaxed) {
-            let mut unfinished = self.ledger().unfinished()?;
-            unfinished.retain(|item| item.offered || !only_offers);
-            let Some(id) = queue.take(self.in_order(unfinished), Instant::now()) else {
+            let unfinished = self.ledger().unfinished()?;
+            let Some((id, missing)) = queue.take(self.in_order(unfinished, only_offers), Instant::now()) else {
                 queue.wait(stop, Duration::from_secs(1));
                 continue;
             };
-            let next = self.step(&id);
+            let next = self.step_for(&id, missing);
             queue.give_back(&id, matches!(next, Ok(Next::Later)), Instant::now());
             next?;
         }
         Ok(())
     }
 
-    /// What is closest to its end goes first, so a review comes before a draft. Then the most urgent, then
-    /// what was begun, then the oldest.
-    fn in_order(&self, mut items: Vec<Waiting>) -> Vec<ItemId> {
+    /// First check what disappeared, even with a worker kept for reviews. Then what is closest to its end,
+    /// then the most urgent, then what was begun, then the oldest.
+    fn in_order(&self, items: Vec<Waiting>, only_offers: bool) -> Vec<(ItemId, bool)> {
         let paused = self.settings.pause_file.exists();
-        items.retain(|item| {
-            let known = self.settings.repos.iter().any(|repo| repo == item.id.repo());
-            let rests = lock(&self.resting).has(&item.id.to_string(), Instant::now());
-            known && !rests && (item.begun || !paused)
-        });
         let urgent = &self.settings.priority_labels;
         let newest = lock(&self.labels);
-        items.sort_by_key(|item| {
-            let labels = newest
+        let mut ordered = Vec::new();
+        for item in items {
+            let known = self.settings.repos.iter().any(|repo| repo == item.id.repo());
+            let rests = lock(&self.resting).has(&item.id.to_string(), Instant::now());
+            if !known || rests || (paused && !item.begun) {
+                continue;
+            }
+            let seen = newest
+                .by_place
                 .values()
-                .find_map(|seen| seen.get(&item.id))
-                .unwrap_or(&item.labels);
+                .find_map(|place| place.get(&item.id))
+                .or_else(|| newest.confirmed.get(&item.id));
+            let missing =
+                newest.complete && seen.is_none() && item.stage == Stage::Ready && !item.begun && !item.offered;
+            if only_offers && !item.offered && !missing {
+                continue;
+            }
+            let labels = seen.unwrap_or(&item.labels);
             let place = urgent.iter().position(|label| labels.contains(label));
             let left = match item.stage {
                 Stage::Landing => 0,
@@ -470,23 +485,28 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 Stage::Checking => 2,
                 _ => 3,
             };
-            (left, place.unwrap_or(urgent.len()), !item.begun)
-        });
-        items.into_iter().map(|item| item.id).collect()
+            let key = (!missing, left, place.unwrap_or(urgent.len()), !item.begun);
+            ordered.push((key, (item.id, missing)));
+        }
+        ordered.sort_by_key(|(key, _)| *key);
+        ordered.into_iter().map(|(_, item)| item).collect()
     }
 
     /// Takes in every issue that was labelled since the last look, and shows that it could look everywhere. A place that
     /// can't be reached keeps no other waiting.
     pub fn admit(&self) -> Result<(), ledger::Error> {
         let mut unseen = BTreeMap::new();
-        for place in self.hub.busy() {
+        lock(&self.labels).complete = false;
+        let busy = self.hub.busy();
+        lock(&self.labels).by_place.retain(|place, _| busy.contains(place));
+        for place in busy {
             let listed = self.hub.ready(&place);
             match listed.and_then(|ready| Ok((ready, self.hub.offers(&place)?))) {
                 Ok((ready, offers)) => {
                     let issues = ready.iter().map(|(id, issue)| (id, issue));
                     let seen = issues.chain(offers.iter().map(|(id, offer)| (id, &offer.issue)));
                     let labels = seen.map(|(id, issue)| (id.clone(), issue.labels.clone())).collect();
-                    lock(&self.labels).insert(place, labels);
+                    lock(&self.labels).by_place.insert(place, labels);
                     self.take_in(ready, offers)?;
                 }
                 Err(trouble) => {
@@ -502,6 +522,9 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         // A Shipru that can't see its issues is as good as dead.
         if unseen.is_empty() {
             self.ledger().alive()?;
+            let mut labels = lock(&self.labels);
+            labels.confirmed.clear();
+            labels.complete = true;
         }
         Ok(())
     }
@@ -601,13 +624,17 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
 
     /// Does the next thing for one item, and records it.
     pub fn step(&self, id: &ItemId) -> Result<Next, ledger::Error> {
+        self.step_for(id, false)
+    }
+
+    fn step_for(&self, id: &ItemId, missing: bool) -> Result<Next, ledger::Error> {
         let Some(item) = self.item(id)? else {
             return Ok(Next::Finished);
         };
         if !item.stage.unfinished() {
             return Ok(Next::Finished);
         }
-        let result = match self.advance(id, &item) {
+        let result = match self.advance(id, &item, missing) {
             Err(Interrupted::Failed(
                 Failure {
                     fault: Fault::Issue(why),
@@ -759,11 +786,19 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         Ok(Next::Finished)
     }
 
-    fn advance(&self, id: &ItemId, item: &Item) -> Result<Next, Interrupted> {
+    fn advance(&self, id: &ItemId, item: &Item, missing: bool) -> Result<Next, Interrupted> {
+        if missing && (item.stage != Stage::Ready || item.offered.is_some()) {
+            return Ok(Next::Again);
+        }
         if item.offered.is_some() {
             return self.answer(id, item);
         }
         let mut issue = self.hub.issue(id)?;
+        if missing && issue.open && issue.label.is_some() {
+            // Labelled just after the list. Let it take its usual turn.
+            lock(&self.labels).confirmed.insert(id.clone(), issue.labels);
+            return Ok(Next::Again);
+        }
         let pull = self.hub.pull(id)?;
         let offered = pull.is_some();
         if let Some(Pull {
@@ -1776,13 +1811,13 @@ struct Queue {
 }
 
 impl Queue {
-    fn take(&self, unfinished: Vec<ItemId>, now: Instant) -> Option<ItemId> {
+    fn take(&self, unfinished: Vec<(ItemId, bool)>, now: Instant) -> Option<(ItemId, bool)> {
         let (held, later) = &mut *lock(&self.state);
-        let id = unfinished
+        let (id, missing) = unfinished
             .into_iter()
-            .find(|id| !held.contains(id) && !later.has(&id.to_string(), now))?;
+            .find(|(id, _)| !held.contains(id) && !later.has(&id.to_string(), now))?;
         held.insert(id.clone());
-        Some(id)
+        Some((id, missing))
     }
 
     fn give_back(&self, id: &ItemId, later: bool, now: Instant) {
@@ -1833,8 +1868,8 @@ mod tests {
         let looks = |from: Instant| {
             let minutes = (0..60).map(|minute| from + REST * minute);
             let took = minutes.filter(|&now| {
-                let took = queue.take(vec![id.clone()], now);
-                took.inspect(|id| queue.give_back(id, true, now)).is_some()
+                let took = queue.take(vec![(id.clone(), false)], now);
+                took.inspect(|(id, _)| queue.give_back(id, true, now)).is_some()
             });
             took.count()
         };
