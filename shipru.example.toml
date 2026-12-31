@@ -58,8 +58,8 @@ hold = ["migrations"]
 # What it prints stands on the pull request, so it should print none of an issue that not everybody there may read.
 # hold_command = ["./hold.sh"]
 # Files that say what to install, in `lists` below, and `.github/workflows` always wait for a person. Those you name here
-# wait only if `hold_command` says so. GitHub runs a changed workflow with your secrets as soon as the review
-# has passed, before a person merges it. A harmful package has only the review and that program to pass.
+# wait only if `hold_command` says so. It decides what merges, and no more: GitHub runs a changed workflow with your
+# secrets before that, as soon as the review has passed. A harmful package has only the review and that program to pass.
 # only_hold_command = ["package.json", "package-lock.json"]
 # Where its tests are. `shipru compare` grades each model with the tests of a change that was made before.
 # A model passes only if every test ran that passes with the real change, so the check has to write a JUnit report to
@@ -75,10 +75,15 @@ tests = ["tests"]
 # can then also reach every other server on this machine, such as a database, so don't where that matters.
 local_servers = false
 
-# Only if the check needs packages. Nothing else that runs for a project has a network, so an issue can use a new package
-# only after it is on the default branch.
+# Only if the check needs packages. Both commands run on the default branch with the same hosts and cache.
 [repo.install]
 command = "npm ci"
+# add = "fetch-packages"
+# After command, add receives nonblank lines from the issue's ## Packages in order, newline-separated in
+# PACKAGES. Each starts with an ASCII letter or digit and may also contain @ . _ - / ^ ~ = spaces and commas.
+# Validate all names, versions and flags before fetching. Reject paths, URLs, registry overrides and script
+# options. Disable scripts and pass arguments directly without shell expansion or eval. Fill the offline cache
+# safely across retries and concurrent runs. Exit nonzero on failure. Omit add to reject nonempty requests.
 lists = ["package.json", "package-lock.json"]
 hosts = ["registry.npmjs.org"]
 # What is downloaded into the code folder, such as node_modules, is there for the check too. Where a package manager
@@ -132,9 +137,6 @@ daily_usd = 5.0
 [roles]
 write = ["deepseek", "codex"]
 review = ["codex", "deepseek"]
-# Skip review for issues with one of these labels unless hold_command or a file rule leaves the merge to a person.
-# With review_by = "off", Shipru skips review even then.
-# unreviewed_labels = ["easy"]
 # Once `shipru compare` has graded every writer on at least ten of the same tasks, the cheapest one that solves at least
 # half of them goes first. `kinds` are labels that tell easy issues from hard ones, and each kind has its own best.
 best_first = true
