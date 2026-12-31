@@ -298,6 +298,7 @@ fn an_unwritable_trace_store_stops_the_step_or_goes_uncounted() {
     let started = Event::Started {
         writer: "fake".into(),
         wishes: 0,
+        digest: None,
         anew: false,
     };
     ledger.record_both(&setup.id, [&admitted, &started]).unwrap();

@@ -881,6 +881,7 @@ mod tests {
             Event::Started {
                 writer: "a".into(),
                 wishes: 0,
+                digest: None,
                 anew: false,
             },
             work(Role::Writer, "a", None),
@@ -901,6 +902,7 @@ mod tests {
             Event::Started {
                 writer: "a".into(),
                 wishes: 0,
+                digest: None,
                 anew: false,
             },
             committed("a"),
@@ -937,6 +939,7 @@ mod tests {
         let started = Event::Started {
             writer: "a".into(),
             wishes: 0,
+            digest: None,
             anew: false,
         };
         let paid = work(Role::Writer, "a \"b\"\\c", Some(1_500_000));
@@ -965,6 +968,7 @@ mod tests {
         let started = Event::Started {
             writer: "a".into(),
             wishes: 0,
+            digest: None,
             anew: false,
         };
         let first = [
@@ -1009,6 +1013,7 @@ mod tests {
         let started = Event::Started {
             writer: "a".into(),
             wishes: 0,
+            digest: None,
             anew: false,
         };
         let mut events = vec![
@@ -1080,6 +1085,7 @@ mod tests {
         let started = Event::Started {
             writer: "a".into(),
             wishes: 0,
+            digest: None,
             anew: false,
         };
         let wrote = work(Role::Writer, "good", None);
@@ -1113,6 +1119,7 @@ mod tests {
         let asked = Event::Started {
             writer: "a".into(),
             wishes: 1,
+            digest: None,
             anew: true,
         };
         let approved = Event::Approved {
@@ -1141,6 +1148,7 @@ mod tests {
             Event::Started {
                 writer: "a".into(),
                 wishes: 0,
+                digest: None,
                 anew: false,
             },
             committed("a"),
@@ -1168,6 +1176,7 @@ mod tests {
         let started = Event::Started {
             writer: "a".into(),
             wishes: 0,
+            digest: None,
             anew: false,
         };
         let failed = |fault| Event::Failed {
@@ -1224,6 +1233,7 @@ mod tests {
             Event::Started {
                 writer: "a".into(),
                 wishes: 0,
+                digest: None,
                 anew: false,
             },
             Event::Failed {
@@ -1270,6 +1280,7 @@ mod tests {
             Event::Started {
                 writer: "a".into(),
                 wishes: 0,
+                digest: None,
                 anew: false,
             },
         );

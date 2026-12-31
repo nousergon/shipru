@@ -195,6 +195,7 @@ fn status_hides_a_failing_agent_or_fails_a_deploy_for_it() {
             &Event::Started {
                 writer: "one".into(),
                 wishes: 0,
+                digest: None,
                 anew: false,
             },
         )

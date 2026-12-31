@@ -1443,6 +1443,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             &Event::Started {
                 writer: writer.name.clone(),
                 wishes: issue.wishes.len(),
+                digest: Some(digest(&issue.title, &issue.body)),
                 anew: false,
             },
         )?;
@@ -1487,6 +1488,14 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         head: &str,
         before: Option<BeforePush>,
     ) -> Result<Next, Interrupted> {
+        if item.offered.is_none()
+            && item
+                .drafted_words
+                .is_some_and(|known| known != digest(&issue.title, &issue.body))
+        {
+            self.record(id, &Event::IssueChanged)?;
+            return Ok(Next::Again);
+        }
         let skips = self.skips_review(issue).filter(|_| before.is_none());
         let unready = match skips {
             Some(Unreviewed::Label) if issue.offered => {

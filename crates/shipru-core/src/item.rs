@@ -167,6 +167,7 @@ pub struct Item {
     pub sessions_ever: u32,
     pub used_up: bool,
     pub rejected_words: Option<[u8; 32]>,
+    pub drafted_words: Option<[u8; 32]>,
     /// A failure immediately after Worked tells us whether that session was cut short.
     old_work: bool,
     /// Drafts of this version that failed since the issue was last labelled.
@@ -184,7 +185,7 @@ pub struct Item {
     pub no_change: bool,
     /// What the writer of `head` says about it.
     pub answers: String,
-    /// Why the last draft failed. The next writer gets it.
+    /// What the next writer should fix.
     pub findings: Option<String>,
     /// The reviews in a row that turned this version down.
     pub turned_down: Vec<TurnedDown>,
@@ -266,8 +267,9 @@ impl Item {
         item.old_work = matches!(event, Event::Worked(work) if work.ended.is_none());
         match event {
             // Older ledgers started work without recording a parent decision.
-            Event::Started { .. } => {
+            Event::Started { digest, .. } => {
                 item.lineage.get_or_insert_default();
+                item.drafted_words = *digest;
             }
             Event::Worked(work) if work.ended != Some(false) => item.sessions_ever += 1,
             Event::Failed {
@@ -307,6 +309,7 @@ impl Item {
             sessions_ever: before.map_or(0, |item| item.sessions_ever),
             used_up: before.is_some_and(|item| item.used_up),
             rejected_words: None,
+            drafted_words: None,
             old_work: false,
             failed_drafts: 0,
             empty_drafts: 0,
@@ -427,6 +430,18 @@ impl Item {
                 ..to(Stage::Checking)
             }),
             (Stage::Checking, Event::CheckPassed { head }) if same_head(head) => Ok(to(Stage::Reviewing)),
+            (Stage::Reviewing, Event::IssueChanged) if item.offered.is_none() && item.drafted_words.is_some() => {
+                Ok(Self {
+                    writer: None,
+                    head: None,
+                    findings: Some(
+                        "The issue's text changed while this was written. Go through all of it again and change what \
+                         the draft still lacks."
+                            .into(),
+                    ),
+                    ..to(Stage::Ready)
+                })
+            }
             (Stage::Reviewing, Event::Approved { head, by }) if same_head(head) => Ok(Self {
                 review: Some(Review::By(by.clone())),
                 turned_down: vec![],
@@ -649,6 +664,7 @@ mod tests {
         Event::Started {
             writer: "one".into(),
             wishes: 0,
+            digest: None,
             anew: false,
         }
     }

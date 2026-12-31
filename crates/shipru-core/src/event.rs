@@ -45,6 +45,9 @@ pub enum Event {
         /// How many requests of people on its pull request it gets with the issue.
         #[serde(default)]
         wishes: usize,
+        /// The title and body the writer got. Older entries have no digest.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        digest: Option<[u8; 32]>,
         /// Until release 76, Shipru gave up a version that reviews turned down too often and began anew by itself.
         #[serde(default)]
         anew: bool,
@@ -61,6 +64,8 @@ pub enum Event {
     },
     /// The project's check passed on this commit.
     CheckPassed { head: String },
+    /// The issue changed before review. The writer gets another turn on this version.
+    IssueChanged,
     /// A reviewer passed this commit.
     Approved { head: String, by: String },
     /// The user's settings ask for no review of this commit.
