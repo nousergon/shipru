@@ -484,6 +484,7 @@ impl Github {
             blocked: node.dependencies.blocked_by > 0,
             problem,
             offered: false,
+            linked: vec![],
             pull: None,
             wishes: vec![],
             given_up: vec![],
@@ -575,15 +576,18 @@ impl Github {
             families.sort();
             families.dedup();
             let mut body = node.body;
-            for issue in &node.closes.nodes {
+            let mut linked = vec![];
+            let mut closes = vec![];
+            for issue in node.closes.nodes {
+                closes.push(issue.url);
                 // Whoever asked for the review didn't see these words.
                 let unseen = self.stranger(&id, event, &issue.user_content_edits, &issue.timeline_items)?;
                 if unseen.is_some() {
                     continue;
                 }
                 let _ = write!(body, "{}{}\n\n{}", spec::CLOSES, issue.title, issue.body);
+                linked.push(issue.body);
             }
-            let closes = node.closes.nodes.into_iter().map(|issue| issue.url).collect();
             let issue = Issue {
                 label: Some(event.key()),
                 title: node.title,
@@ -593,6 +597,7 @@ impl Github {
                 blocked: false,
                 problem,
                 offered: true,
+                linked,
                 pull: Some(id.number()),
                 wishes: vec![],
                 given_up: vec![],

@@ -75,10 +75,15 @@ tests = ["tests"]
 # can then also reach every other server on this machine, such as a database, so don't where that matters.
 local_servers = false
 
-# Only if the check needs packages. Nothing else that runs for a project has a network, so an issue can use a new package
-# only after it is on the default branch.
+# Only if the check needs packages. Both commands run on the default branch with the same hosts and cache.
 [repo.install]
 command = "npm ci"
+# add = "fetch-packages"
+# After command, add receives nonblank lines from the issue's ## Packages in order, newline-separated in
+# PACKAGES. Each starts with an ASCII letter or digit and may also contain @ . _ - / ^ ~ = spaces and commas.
+# Validate all names, versions and flags before fetching. Reject paths, URLs, registry overrides and script
+# options. Disable scripts and pass arguments directly without shell expansion or eval. Fill the offline cache
+# safely across retries and concurrent runs. Exit nonzero on failure. Omit add to reject nonempty requests.
 lists = ["package.json", "package-lock.json"]
 hosts = ["registry.npmjs.org"]
 # What is downloaded into the code folder, such as node_modules, is there for the check too. Where a package manager

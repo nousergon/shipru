@@ -83,6 +83,8 @@ pub struct Issue {
     pub problem: Option<shipru_core::Issue>,
     /// It is a pull request that somebody else offers for review.
     pub offered: bool,
+    /// Issue bodies kept apart from the pull request author's description.
+    pub linked: Vec<String>,
     pub pull: Option<u64>,
     /// What people who may change the repository asked for on its pull request, oldest first.
     pub wishes: Vec<String>,
@@ -250,7 +252,7 @@ pub trait Workshop: Sync {
         findings: Option<&str>,
         budget: Option<u64>,
     ) -> Session<Change>;
-    fn check(&self, id: &ItemId, head: &str) -> Result<(), Failure>;
+    fn check(&self, id: &ItemId, head: &str, body: &str) -> Result<(), Failure>;
     fn review(&self, id: &ItemId, issue: &Issue, head: &str, reviewer: &str, budget: Option<u64>) -> Session<Verdict>;
     /// The same change with the newest code merged into it.
     fn catch_up(&self, id: &ItemId, head: &str) -> Result<String, Failure>;
@@ -1134,7 +1136,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             Stage::Ready if issue.blocked => Ok(Next::Later),
             Stage::Ready | Stage::Drafting => self.draft(id, item, &issue),
             Stage::Checking => {
-                if let Err(failure) = self.workshop.check(id, head) {
+                if let Err(failure) = self.workshop.check(id, head, &issue.body) {
                     let code = matches!(failure.fault, Fault::Draft(_) | Fault::Ours(Ours::BrokenBase));
                     // The newest code may have mended what failed. Then the draft is no worse than before.
                     if code
@@ -2085,6 +2087,7 @@ const ANEW: &str = "Reviews turned this version down as often as they may, so an
                     not judged this commit does.";
 
 fn explain(retry: &str, why: StopReason, last: &str) -> String {
+    let issue;
     let (what, next) = match why {
         StopReason::UsedUp => {
             return format!(
@@ -2127,7 +2130,10 @@ fn explain(retry: &str, why: StopReason, last: &str) -> String {
             "Turn on GitHub's merge queue, which needs no such race",
         ),
         StopReason::Unready => ("a review of this change would be wasted", "Correct that"),
-        StopReason::Issue(why) => (why.words(), "Correct that"),
+        StopReason::Issue(why) => {
+            issue = why.diagnostic();
+            (issue.as_str(), "Correct that")
+        }
     };
     format!("Shipru stopped because {what}.{last}\n\n{next}, or {retry} to retry.")
 }
