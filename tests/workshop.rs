@@ -167,6 +167,7 @@ fn issue() -> Issue {
         pull: None,
         wishes: vec![],
         given_up: vec![],
+        issue_changed: false,
         answers: String::new(),
         heard: vec![],
     }
@@ -588,6 +589,35 @@ fn the_issue_overrules_what_a_person_asked_for_since() {
         let session = setup.shop.write(&setup.id, &issue, "fake", None, None);
         assert_eq!(fault(session).0, Fault::Draft(Draft::CheckFailed), "{say}");
     }
+}
+
+#[test]
+fn an_edit_already_covered_by_the_draft_requires_another_commit() {
+    let mut setup = Setup::new("echo b > b.txt", "Done");
+    let head = setup.written().head;
+    let edited = Issue {
+        body: "## Acceptance\n- Keep b.txt".into(),
+        issue_changed: true,
+        ..issue()
+    };
+    setup.act("CUSTOM=yes; SAY='ALREADY DONE'");
+    let session = setup.shop.write(&setup.id, &edited, "fake", Some("issue edited"), None);
+    let (why, detail) = fault(session);
+    assert_eq!(why, Fault::Draft(Draft::CheckFailed));
+    assert!(detail.contains("Acceptance 1:"));
+
+    setup.act(
+        r#"CUSTOM=yes
+        case $line in
+        *"For a draft, include"*) SAY="ALREADY DONE" ;;
+        *"The draft lacks"*) SAY="Acceptance 1: checked b.txt\nConsumers: read used by load" ;;
+        esac"#,
+    );
+    let session = setup.shop.write(&setup.id, &edited, "fake", Some(&detail), None);
+    let change = session.result.unwrap();
+    assert_eq!(change.head, head);
+    assert_eq!(change.files, 1);
+    assert!(change.answers.contains("Acceptance 1: checked b.txt"));
 }
 
 #[test]

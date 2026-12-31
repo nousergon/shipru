@@ -294,7 +294,7 @@ impl<S: Source> Workshop for Shop<S> {
                 .is_some_and(|line| line.trim_matches([' ', '*', '.']) == DONE)
         };
         let further = |text: &str, answers: &[String]| {
-            if says_done(text) {
+            if says_done(text) && !(drafted && issue.issue_changed) {
                 return None;
             }
             let mut secrets = secrets.borrow_mut();
@@ -322,11 +322,12 @@ impl<S: Source> Workshop for Shop<S> {
                 repo.keep(&id.key(), head)?;
             }
             // The last draft may have lacked only its handover, a reason to leave a file alone or the newest code.
-            // To anything else that was wrong with it, the same draft is no answer.
+            // An edited issue may already be covered by the checked draft.
             let lacked = || findings.is_none_or(|findings| findings.contains(LEFT_ALONE));
             let ready = head.is_none()
                 && change.files > 0
-                && (caught_up
+                && (issue.issue_changed
+                    || caught_up
                     || findings.is_some_and(|why| why.starts_with(INCOMPLETE))
                     || lacked() && unfinished(&repo, issue, &default, &base, "")?.is_some())
                 && unfinished(&repo, issue, &default, &base, &text)?.is_none();

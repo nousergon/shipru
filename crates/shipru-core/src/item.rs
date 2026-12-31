@@ -168,6 +168,8 @@ pub struct Item {
     pub used_up: bool,
     pub rejected_words: Option<[u8; 32]>,
     pub drafted_words: Option<[u8; 32]>,
+    /// Until a writer answers the edited issue, even if the first attempt fails.
+    pub issue_changed: bool,
     /// A failure immediately after Worked tells us whether that session was cut short.
     old_work: bool,
     /// Drafts of this version that failed since the issue was last labelled.
@@ -310,6 +312,7 @@ impl Item {
             used_up: before.is_some_and(|item| item.used_up),
             rejected_words: None,
             drafted_words: None,
+            issue_changed: false,
             old_work: false,
             failed_drafts: 0,
             empty_drafts: 0,
@@ -407,6 +410,7 @@ impl Item {
                 },
             ) => Ok(Self {
                 answers: answers.clone(),
+                issue_changed: false,
                 empty_drafts: 0,
                 head: Some(head.clone()),
                 no_change: *files == 0,
@@ -434,6 +438,7 @@ impl Item {
                 Ok(Self {
                     writer: None,
                     head: None,
+                    issue_changed: true,
                     findings: Some(
                         "The issue's text changed while this was written. Go through all of it again and change what \
                          the draft still lacks."

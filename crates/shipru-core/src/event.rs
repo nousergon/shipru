@@ -64,7 +64,7 @@ pub enum Event {
     },
     /// The project's check passed on this commit.
     CheckPassed { head: String },
-    /// The issue changed before review. The writer gets another turn on this version.
+    /// The issue changed before review. The writer may confirm this version without a new commit.
     IssueChanged,
     /// A reviewer passed this commit.
     Approved { head: String, by: String },

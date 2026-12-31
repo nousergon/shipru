@@ -52,7 +52,7 @@ struct State {
     /// Every change made on GitHub, in order.
     changes: Vec<String>,
     drafts: u32,
-    bodies: Vec<String>,
+    drafts_of: Vec<(String, bool)>,
     asked: Vec<String>,
     /// Answers for the next checks and reviews. Empty means they pass.
     checks: Vec<Result<(), Failure>>,
@@ -438,7 +438,7 @@ impl Workshop for &World {
                     result: Err(failure),
                 };
             }
-            s.bodies.push(issue.body.clone());
+            s.drafts_of.push((issue.body.clone(), issue.issue_changed));
             s.heard.push(issue.wishes.len());
             let anew = issue.given_up.iter().map(|text| format!(" and {text}"));
             let anew: String = anew.collect();
@@ -594,6 +594,7 @@ impl Setup {
             pull: None,
             wishes: vec![],
             given_up: vec![],
+            issue_changed: false,
             answers: String::new(),
             heard: vec![],
         };
@@ -1229,8 +1230,32 @@ fn a_reviewer_judges_a_draft_by_words_its_writer_never_saw() {
     let state = setup.world.state();
     let again = "one writes, told Some(\"The issue's text changed while this was written. Go through all of it again \
                  and change what the draft still lacks.\")";
-    assert_eq!(state.bodies, ["", point, point]);
+    assert_eq!(
+        state.drafts_of,
+        [(String::new(), false), (point.into(), true), (point.into(), true)]
+    );
     assert_eq!(state.asked, ["one writes, told None", again, again, "two reviews c3"]);
+}
+
+#[test]
+fn a_missed_attempt_forgets_that_the_issue_changed() {
+    let setup = Setup::new();
+    {
+        let engine = setup.engine();
+        engine.admit().unwrap();
+        assert_eq!(engine.step(&id()).unwrap(), Next::Again);
+        setup.world.state().issues.get_mut(&id()).unwrap().title.push(' ');
+        setup.world.state().writes.push(Failure {
+            fault: Fault::Draft(Draft::CheckFailed),
+            detail: "missing answer".into(),
+        });
+    }
+    setup.drive();
+    assert!(!setup.item().issue_changed);
+    assert_eq!(
+        setup.world.state().drafts_of,
+        [(String::new(), false), (String::new(), true), (String::new(), true)]
+    );
 }
 
 #[test]

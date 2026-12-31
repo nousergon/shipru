@@ -90,6 +90,8 @@ pub struct Issue {
     pub wishes: Vec<String>,
     /// What reviews found in an earlier version, which was given up.
     pub given_up: Vec<String>,
+    /// The writer is reconsidering a draft after an edit to the issue.
+    pub issue_changed: bool,
     /// What the writer of the change says about it.
     pub answers: String,
     /// The reviews that turned this version down before, oldest first.
@@ -1156,6 +1158,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         }
 
         issue.given_up.clone_from(&item.given_up);
+        issue.issue_changed = item.issue_changed;
         issue.answers.clone_from(&item.answers);
         let head = item.head.as_deref().unwrap_or_default();
         match item.stage {
