@@ -92,4 +92,35 @@ Missing reports are excluded. Even a zero sum cannot tell you what unreported wo
 - `faults` counts failures as above.
 - `failures` records each failure’s time (`at`), `stage`, responsibility (`whose`), cause (`what`) and `agent`. `said` holds the words of a writer that changed nothing.
 - `sessions` lists each `role`, `agent` (`name`, `program`, `model`, `family`), `instructions` hash and reported `tokens` and `cost` as above. When recorded, the session’s `ended` flag says whether it ended by itself. `took` measures session duration in seconds. `findings` counts defects. Optional `notes` give `file`, `line` number, `problem` and `rule`.
-- `reviews` lists verdict times (`at`), `writer` or outside families, `reviewer` and the verdict. `added` counts lines inserted in the reviewed draft (unknown for outside requests). `first` flags the item’s first verdict across rounds. `refused` flags rejection, and `findings` then holds what the review said: one line each, with file, line and problem. `began` is when the draft's writer began, and `answers` what it answered to your rules, both unknown for outside requests.
+- `reviews` lists verdict times (`at`), `writer` or outside families, `reviewer` and the verdict. `added` counts lines inserted in the reviewed draft (unknown for outside requests). `first` flags the item’s first verdict across rounds. `refused` flags rejection, and `findings` then holds what the review said: one line each, with file, line and problem. `began` is when the draft's writer began, and `answers` its sanitized handover including any rule answers, both unknown for outside requests.
+
+## Writer handover rollout
+
+At activation run `date -u +%s%3N > activation` once in a private directory. Once a draft has a
+first verdict, run this there. It records a sample handover and verdict alongside counts from
+the same snapshot. Format 2 has `offered` on the round in place of `whose` on the review.
+
+```sh
+shipru metrics --json | jq -e --argjson activation "$(cat activation)" '
+  def time: type == "number" and . >= 0 and . == floor;
+  def counts: {passes: map(select(.refused == false)) | length, total: length};
+  if ($activation | time | not) then error("Invalid activation") else . end
+  | [.rounds[] as $r | $r.reviews[]
+     | if (.first | type) == "boolean" then select(.first) else error("Invalid first flag") end
+     | if has("whose") then . elif $r.offered == true then .whose = "thread"
+       elif $r.offered == false then .whose = "shipru" else error("Missing ownership") end
+     | if (.whose == "shipru" or .whose == "thread") and (.writer | type == "string")
+          and (.whose == "thread" or (.writer | test("\\S")))
+          and (.reviewer | type == "string" and test("\\S")) and (.refused | type == "boolean")
+          and (.began == null or (.began | time)) then . else error("Invalid verdict") end]
+  | {activation: $activation,
+     sample: (map(select(.whose == "shipru" and .began >= $activation and
+                         (.answers | strings | contains("Consumers:")))) | min_by(.at)
+              // error("No handover with a first verdict yet")),
+     pairs: [group_by(.whose, .writer, .reviewer)[] | (.[0] | {whose, writer, reviewer}) +
+       (if .[0].whose == "thread" then counts else
+          {before: (map(select(.began != null and .began < $activation)) | counts),
+           after: (map(select(.began >= $activation)) | counts),
+           unknown: (map(select(.began == null)) | counts)} end)]}
+'
+```
