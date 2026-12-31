@@ -18,7 +18,6 @@ Counts cover issue rounds. Outside pull requests contribute only to `reviewed`, 
 - `unaided` counts rounds Shipru merged without anyone sending the work back or requesting changes.
 - `redone` counts rounds where repeated review refusals made the writer start over.
 - `already_done` counts rounds where a reviewer agreed nothing needed changing.
-- `approvals_kept` counts approvals kept across catch-up commits that passed fresh checks with an unchanged patch, less those later lost to a base change.
 - `reviewed` counts outside pull request rounds that reached a verdict.
 - `stopped` counts rounds Shipru gave up on.
 - `withdrawn` counts rounds cancelled by closing or unlabelling.

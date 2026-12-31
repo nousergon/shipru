@@ -192,9 +192,7 @@ pub struct Item {
     pub refused_drafts: u32,
     /// What the provider said if it refused the last draft or review. Never sent to another agent.
     pub content_refused: Option<String>,
-    /// The commit actually read if a catch-up may keep (or has kept) its approval.
-    pub reviewed_head: Option<String>,
-    /// Who reviewed the change, or why nobody did. It passed, unless an offered one has `findings`.
+    /// Who reviewed `head`, or why nobody did. It passed, unless an offered one has `findings`.
     pub review: Option<Review>,
     /// The current landing commit needs a person to merge it.
     pub waits_for_person: bool,
@@ -249,15 +247,6 @@ impl Item {
             .map(|(_, _, reason)| reason.as_str())
     }
 
-    /// Only our own approved draft with a known base can carry its review through a clean merge.
-    pub fn can_keep_approval(&self) -> bool {
-        (self.stage == Stage::Landing || (self.stage == Stage::Reviewing && self.reviewed_head.is_some()))
-            && self.offered.is_none()
-            && !self.no_change
-            && self.base.is_some()
-            && matches!(self.review, Some(Review::By(_)))
-    }
-
     pub fn base_changed(&self, base: Option<&str>, change: Option<&str>, off_default: bool) -> bool {
         self.off_default != off_default
             || self.base.as_deref().is_some_and(|known| Some(known) != base)
@@ -294,7 +283,6 @@ impl Item {
             no_verdict: BTreeMap::new(),
             last_review: None,
             content_refused: None,
-            reviewed_head: None,
             review: None,
             waits_for_person: false,
             asked: false,
@@ -380,57 +368,29 @@ impl Item {
                 no_verdict: BTreeMap::new(),
                 last_review: None,
                 content_refused: None,
-                reviewed_head: None,
                 review: None,
                 asked: false,
                 told: None,
                 ..to(Stage::Checking)
             }),
-            (Stage::Checking | Stage::Reviewing | Stage::Landing, Event::CaughtUp { head, same_patch }) => {
-                let keep = *same_patch && !same_head(head) && item.can_keep_approval();
-                Ok(Self {
-                    head: Some(head.clone()),
-                    no_verdict: BTreeMap::new(),
-                    last_review: None,
-                    content_refused: None,
-                    reviewed_head: if keep {
-                        item.reviewed_head.clone().or_else(|| item.head.clone())
-                    } else {
-                        None
-                    },
-                    review: item.review.clone().filter(|_| keep),
-                    asked: false,
-                    told: None,
-                    caught_up: item.caught_up + 1,
-                    ..to(Stage::Checking)
-                })
-            }
+            (Stage::Checking | Stage::Reviewing | Stage::Landing, Event::CaughtUp { head }) => Ok(Self {
+                head: Some(head.clone()),
+                no_verdict: BTreeMap::new(),
+                last_review: None,
+                content_refused: None,
+                review: None,
+                asked: false,
+                told: None,
+                caught_up: item.caught_up + 1,
+                ..to(Stage::Checking)
+            }),
             (Stage::Checking, Event::CheckPassed { head }) if same_head(head) => Ok(to(Stage::Reviewing)),
-            (Stage::Reviewing, Event::ApprovalKept { head }) if same_head(head) && item.reviewed_head.is_some() => {
-                Ok(to(Stage::Landing))
-            }
-            (Stage::Landing, Event::ApprovalLost { head }) if same_head(head) && item.reviewed_head.is_some() => {
-                Ok(Self {
-                    reviewed_head: None,
-                    review: None,
-                    asked: false,
-                    told: None,
-                    ..to(Stage::Reviewing)
-                })
-            }
-            (Stage::Reviewing, Event::Approved { head, by, base }) if same_head(head) => Ok(Self {
-                base: if item.offered.is_some() {
-                    item.base.clone()
-                } else {
-                    base.clone()
-                },
-                reviewed_head: None,
+            (Stage::Reviewing, Event::Approved { head, by }) if same_head(head) => Ok(Self {
                 review: Some(Review::By(by.clone())),
                 turned_down: vec![],
                 ..to(Stage::Landing)
             }),
             (Stage::Reviewing, Event::ReviewSkipped { head, why }) if same_head(head) => Ok(Self {
-                reviewed_head: None,
                 review: Some(Review::Skipped(*why)),
                 ..to(Stage::Landing)
             }),
@@ -535,8 +495,6 @@ impl Item {
                         excused: item.excused.iter().copied().chain(excused).collect(),
                         writer: None,
                         head: None,
-                        reviewed_head: None,
-                        review: None,
                         turned_down: match what {
                             Some(Draft::ReviewFindings) => turned_down(detail, agent),
                             _ => item.turned_down.clone(),
@@ -683,7 +641,6 @@ mod tests {
             [Event::Approved {
                 head: "b".into(),
                 by: "two".into(),
-                base: None,
             }],
         );
         assert!(after(&approved_another).is_err());
@@ -694,7 +651,6 @@ mod tests {
                 Event::Approved {
                     head: "a".into(),
                     by: "two".into(),
-                    base: None,
                 },
                 Event::Merged {
                     head: "b".into(),
@@ -857,10 +813,9 @@ mod tests {
             1 => Just(Event::Relabelled { label: "2".into(), labels: vec![] }),
             3 => Just(started()),
             3 => head().prop_map(|h| committed(&h)),
-            2 => (head(), any::<bool>()).prop_map(|(head, same_patch)| Event::CaughtUp { head, same_patch }),
-            1 => head().prop_map(|head| Event::ApprovalKept { head }),
+            2 => head().prop_map(|head| Event::CaughtUp { head }),
             3 => head().prop_map(|head| Event::CheckPassed { head }),
-            3 => head().prop_map(|head| Event::Approved { head, by: "two".into(), base: Some("main".into()) }),
+            3 => head().prop_map(|head| Event::Approved { head, by: "two".into() }),
             1 => head().prop_map(|head| Event::ReviewSkipped { head, why: Unreviewed::Label }),
             2 => head().prop_map(|head| Event::Merged { head, commit: "m".into(), by: MergedBy::Shipru }),
             1 => fault.prop_map(failed),
@@ -880,9 +835,9 @@ mod tests {
             for event in &events {
                 let Ok(next) = Item::after(item.as_ref(), event, 0) else { continue };
                 match event {
-                    Event::Committed { head, .. } | Event::CaughtUp { head, .. } => (written, checked, passed) = (Some(head.clone()), false, false),
+                    Event::Committed { head, .. } | Event::CaughtUp { head } => (written, checked, passed) = (Some(head.clone()), false, false),
                     Event::CheckPassed { .. } => checked = true,
-                    Event::Approved { .. } | Event::ApprovalKept { .. } | Event::ReviewSkipped { .. } => passed = true,
+                    Event::Approved { .. } | Event::ReviewSkipped { .. } => passed = true,
                     Event::Failed { fault: Fault::Draft(_), .. } | Event::Relabelled { .. } => written = None,
                     Event::Merged { head, .. } => prop_assert!(checked && passed && written.as_ref() == Some(head)),
                     _ => {}

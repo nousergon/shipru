@@ -62,8 +62,6 @@ pub struct Round {
     pub sessions: Vec<Work>,
     /// Every review that ended with a verdict, in order.
     pub reviews: Vec<Reviewed>,
-    #[serde(skip)]
-    approvals_kept: u32,
     /// The reviewer awaiting a verdict.
     #[serde(skip)]
     judge: Option<String>,
@@ -158,8 +156,6 @@ pub struct Total {
     pub already_done: u32,
     /// Other people's pull requests that got a review. They are in no other number here but the faults of ours and `used`.
     pub reviewed: u32,
-    /// Checked catch-ups that kept a previous approval.
-    pub approvals_kept: u32,
     pub stopped: u32,
     pub withdrawn: u32,
     pub unfinished: u32,
@@ -297,7 +293,6 @@ fn land_the_round_of(head: &str, rounds: &mut Vec<Round>) {
         landed.redone |= round.redone;
         landed.sessions.extend(round.sessions);
         landed.reviews.extend(round.reviews);
-        landed.approvals_kept += round.approvals_kept;
         for failed in round.failures {
             landed.faults.add(failed.fault);
             landed.failures.push(failed);
@@ -335,7 +330,6 @@ impl Round {
             failures: vec![],
             sessions: vec![],
             reviews: vec![],
-            approvals_kept: 0,
             judge: None,
             draft_began: None,
             versions: vec![],
@@ -455,9 +449,7 @@ impl Round {
                 });
             }
             Event::Stopped { why } => self.why = Some(*why),
-            Event::ApprovalKept { .. } => self.approvals_kept += 1,
-            Event::ApprovalLost { .. } => self.approvals_kept -= 1,
-            Event::CaughtUp { head, .. } => {
+            Event::CaughtUp { head } => {
                 if let Some(last) = self.versions.last().cloned() {
                     self.counts(Version {
                         head: head.clone(),
@@ -675,7 +667,6 @@ fn total(rounds: &[Round], now: u64) -> Total {
     for round in rounds {
         round.sessions.iter().for_each(|work| total.used.add(work));
         total.faults.ours += round.faults.ours;
-        total.approvals_kept += round.approvals_kept;
         if round.offered {
             total.reviewed += u32::from(round.stage == Stage::Reviewed);
             continue;
@@ -1002,7 +993,6 @@ mod tests {
                 Event::Approved {
                     head: second.into(),
                     by: "x".into(),
-                    base: None,
                 },
                 merged(second),
             ];
@@ -1018,7 +1008,6 @@ mod tests {
         let approved = Event::Approved {
             head: "b".into(),
             by: "x".into(),
-            base: None,
         };
         let passed = Event::CheckPassed { head: "b".into() };
         let events = [admitted, asked, committed("b"), passed, approved, merged("b")];
@@ -1037,7 +1026,6 @@ mod tests {
         let approved = |head: &str| Event::Approved {
             head: head.into(),
             by: "x".into(),
-            base: None,
         };
         events.extend([
             Event::Started {
@@ -1052,10 +1040,7 @@ mod tests {
                 head: "a".into(),
                 waits_for_person: true,
             },
-            Event::CaughtUp {
-                head: "b".into(),
-                same_patch: false,
-            },
+            Event::CaughtUp { head: "b".into() },
             Event::CheckPassed { head: "b".into() },
             approved("b"),
         ]);
@@ -1098,7 +1083,6 @@ mod tests {
             Event::Approved {
                 head: "b".into(),
                 by: "x".into(),
-                base: None,
             },
         ];
         let metrics = Metrics::of(&entries("o/r#1", &events), 0, 99_000);
@@ -1158,7 +1142,6 @@ mod tests {
         let approved = Event::Approved {
             head: "a".into(),
             by: "a".into(),
-            base: None,
         };
         let events = [offer, work(Role::Reviewer, "strict", None), approved];
         let metrics = Metrics::of(&entries("o/r#1", &events), 0, 9000);
@@ -1207,17 +1190,12 @@ mod tests {
                 Event::Approved {
                     head: "b".into(),
                     by: "x".into(),
-                    base: None,
                 },
-                Event::CaughtUp {
-                    head: "b+".into(),
-                    same_patch: false,
-                },
+                Event::CaughtUp { head: "b+".into() },
                 Event::CheckPassed { head: "b+".into() },
                 Event::Approved {
                     head: "b+".into(),
                     by: "x".into(),
-                    base: None,
                 },
                 merged("b+", MergedBy::Shipru),
                 Event::Aged { kept: 4, added: 9 },

@@ -15,7 +15,6 @@ use shipru::{
         Settings, Shutdown, Told, Trouble, Workshop,
     },
     ledger::{Ledger, Reader},
-    metrics::Metrics,
 };
 use shipru_core::{
     Draft, Event, Fault, Finding, Item, ItemId, MergedBy, Ours, Role, Seconds, Stage, StopReason, Verdict, Work,
@@ -80,8 +79,6 @@ struct State {
     before: Option<String>,
     /// How often a draft finds newer code to take in.
     moved: u32,
-    different_patch: bool,
-    retargeted: bool,
     /// What each session was allowed to cost, and how many must have begun before the first one ends.
     budgets: Vec<Option<u64>>,
     together: usize,
@@ -231,19 +228,6 @@ impl Hub for &World {
             pull
         }))
     }
-    fn review_base(&self, id: &ItemId, head: &str) -> Result<Option<String>, Trouble> {
-        let s = self.state();
-        if s.mute {
-            return Err(Trouble {
-                detail: "private response".into(),
-                ..REFUSED
-            });
-        }
-        Ok(s.pulls
-            .get(id)
-            .filter(|pull| pull.head == head && !s.retargeted)
-            .map(|_| "main".into()))
-    }
     fn open_pull(&self, id: &ItemId, _: &str, _: &str, labels: &[String]) -> Result<(), Trouble> {
         self.change("open pull".into(), |s| {
             s.opened.push(id.clone());
@@ -354,9 +338,6 @@ impl Workshop for &World {
             s.moved = s.moved.saturating_sub(1);
             head.to_owned() + if newer { "+" } else { "" }
         }))
-    }
-    fn same_patch(&self, _: &ItemId, _: &str, _: &str) -> bool {
-        !self.state().different_patch
     }
     fn kept(&self, _: &ItemId, _: &str, _: u64) -> Result<(u32, u32), Trouble> {
         Ok(self.call(|_| (3, 10)))
@@ -2677,15 +2658,11 @@ fn unfinished_checks_cost_a_review_or_call_off_a_merge() {
 }
 
 #[test]
-fn an_unchanged_patch_costs_a_second_review_or_skips_fresh_checks() {
+fn a_repository_that_wants_the_newest_code_waits_for_ever_or_gets_code_nobody_reviewed() {
     let setup = Setup::new();
     setup.until_reviewed();
-    setup.world.state().blocked = vec![Blocked::Behind, Blocked::Pending, Blocked::Behind];
-    setup.world.state().moved = 2;
-    setup.world.state().checks = vec![Ok(()), Ok(())];
-    setup.drive();
-    assert_eq!(setup.item().stage, Stage::Reviewing);
-    assert!(!setup.world.state().verdicts.contains_key("c1+"));
+    setup.world.state().blocked = vec![Blocked::Behind];
+    setup.world.state().moved = 1;
     setup.drive();
     let state = setup.world.state();
     assert_eq!(
@@ -2695,100 +2672,13 @@ fn an_unchanged_patch_costs_a_second_review_or_skips_fresh_checks() {
             "open pull",
             "verdict c1",
             "push c1+",
-            "push c1++",
-            "verdict c1++",
-            "merge c1++"
+            "verdict c1+",
+            "merge c1+"
         ]
     );
-    assert_eq!(state.asked[1..], ["two reviews c1"]);
-    assert!(state.checks.is_empty());
-    assert!(state.verdicts["c1++"].contains("Reviewed c1. The patch is unchanged."));
+    assert_eq!(state.asked.len(), 3, "{:?}", state.asked);
     drop(state);
     assert_eq!(setup.item().stage, Stage::Landed);
-    let entries = Reader::open(&setup.dir.path().join("shipru.db"))
-        .unwrap()
-        .entries()
-        .unwrap();
-    let metrics = Metrics::of(&entries, 0, 0);
-    assert_eq!(metrics.total.approvals_kept, 1);
-    assert_eq!(metrics.rounds[0].reviews.len(), 1);
-}
-
-#[test]
-fn an_unchanged_patch_lands_after_a_failed_check() {
-    let setup = Setup::new();
-    setup.until_reviewed();
-    setup.world.state().blocked = vec![Blocked::Behind];
-    setup.world.state().moved = 1;
-    setup.world.state().checks = vec![Err(Failure {
-        fault: Fault::Draft(Draft::CheckFailed),
-        detail: "red".into(),
-    })];
-    setup.drive();
-    let state = setup.world.state();
-    assert!(!state.verdicts.contains_key("c1+"));
-    assert_eq!(state.asked.last().unwrap(), "two reviews c2");
-    assert_eq!(state.changes.last().unwrap(), "merge c2");
-}
-
-#[test]
-fn changed_context_or_a_new_base_keeps_an_old_approval() {
-    for retargeted in [false, true] {
-        let setup = Setup::new();
-        setup.until_reviewed();
-        setup.world.state().blocked = vec![Blocked::Behind];
-        setup.world.state().moved = 1;
-        setup.world.state().different_patch = !retargeted;
-        setup.world.state().retargeted = retargeted;
-        setup.drive();
-        assert_eq!(setup.world.state().asked[1..], ["two reviews c1", "two reviews c1+"]);
-    }
-}
-
-#[test]
-fn a_retargeted_pull_lands_on_an_approval_kept_before_a_restart() {
-    let setup = Setup::new();
-    setup.until_reviewed();
-    setup.world.state().blocked = vec![Blocked::Behind];
-    setup.world.state().moved = 1;
-    assert_eq!(setup.engine().step(&id()).unwrap(), Next::Again);
-    setup.until_reviewed();
-    assert_eq!(setup.item().reviewed_head.as_deref(), Some("c1"));
-
-    setup.world.state().mute = true;
-    setup.drive();
-    assert!(!setup.world.state().verdicts.contains_key("c1+"));
-    let entries = Reader::open(&setup.dir.path().join("shipru.db"))
-        .unwrap()
-        .entries()
-        .unwrap();
-    assert!(matches!(&entries.last().unwrap().event, Event::Failed { detail, .. }
-        if detail.contains("Engine::review_base") && !detail.contains("private response")));
-
-    setup.world.state().mute = false;
-    setup.world.state().retargeted = true;
-    setup.drive();
-    assert_eq!(setup.world.state().asked[1..], ["two reviews c1", "two reviews c1+"]);
-    assert!(!setup.world.state().verdicts["c1+"].contains("unchanged"));
-    let entries = Reader::open(&setup.dir.path().join("shipru.db"))
-        .unwrap()
-        .entries()
-        .unwrap();
-    assert_eq!(Metrics::of(&entries, 0, 0).total.approvals_kept, 0);
-}
-
-#[test]
-fn somebody_elses_push_of_the_same_patch_keeps_an_approval() {
-    let setup = Setup::new();
-    setup.world.state().issues.clear();
-    for head in ["p1", "p2"] {
-        let mut change = offer(head, "1");
-        change.follow = true;
-        change.families = vec!["red".into()];
-        setup.world.state().offer = Some(change);
-        setup.drive();
-    }
-    assert_eq!(setup.world.state().asked, ["two reviews p1", "two reviews p2"]);
 }
 
 #[test]
