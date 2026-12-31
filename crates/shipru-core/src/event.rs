@@ -64,6 +64,8 @@ pub enum Event {
         #[serde(default)]
         patch: Option<String>,
     },
+    /// A takeover invalidated the approval before we could review again or tell the author.
+    ApprovalCleared { head: String },
     /// Only Shipru's catch-ups separate this checked commit from the one the reviewer read.
     ApprovalKept { head: String, patch: String },
     /// The user's settings ask for no review of this commit.

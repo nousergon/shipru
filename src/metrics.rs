@@ -66,6 +66,7 @@ pub struct Round {
     pub sessions: Vec<Work>,
     /// Every review that ended with a verdict, in order.
     pub reviews: Vec<Reviewed>,
+    /// Checked commits that reused an approval without another reviewer session.
     pub approvals_kept: u32,
     /// The reviewer awaiting a verdict.
     #[serde(skip)]
@@ -409,6 +410,7 @@ impl Round {
             | Event::Worked(_)
             | Event::Intended { .. }
             | Event::Settled { .. }
+            | Event::ApprovalCleared { .. }
             | Event::MergeWait { .. } => {}
             _ => (self.trouble, self.tries) = (None, 0),
         }

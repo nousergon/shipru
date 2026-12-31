@@ -1054,7 +1054,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                     if !self.publish(id, &issue, head, false)? {
                         return self.stop(id, item, StopReason::TakenOver);
                     }
-                    match self.blocked(id, head)? {
+                    match self.blocked(id, item, head)? {
                         Some(Blocked::Draft(what, detail)) => {
                             let fault = Fault::Draft(what);
                             return Err(Interrupted::Failed(Failure { fault, detail }, None));
@@ -1067,6 +1067,8 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 };
                 self.review(id, item, &issue, head, mode)
             }
+            // A takeover cleared the verdict, but we may still owe the author the stop comment.
+            Stage::Landing if item.review.is_none() => self.stop(id, item, StopReason::TakenOver),
             Stage::Landing if item.no_change => self.already_done(id, item, head),
             Stage::Landing => {
                 let land = self.lands(id);
@@ -1125,15 +1127,20 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                         },
                     )?;
                 }
-                let reviewed = matches!(item.review, Some(Review::By(_)));
                 if let Some(reason) = item.refusal(head, pull.number) {
                     return self.stop_with_refusal(id, item, head, pull.number, reason);
                 }
-                if reviewed && item.told != Some(pull.number) && self.hub.tells() {
-                    // Whoever waits for that program's word must not see a merge before it.
-                    if !self.let_go(id, item)? {
-                        return Ok(Next::Again);
-                    }
+                let tell =
+                    matches!(item.review, Some(Review::By(_))) && item.told != Some(pull.number) && self.hub.tells();
+                // Whoever waits for that program's word must not see a merge before it.
+                if tell && !self.let_go(id, item)? {
+                    return Ok(Next::Again);
+                }
+                let blocked = self.blocked(id, item, head)?.filter(|why| *why != Blocked::Pending);
+                if blocked == Some(Blocked::TakenOver) {
+                    return self.stop(id, item, StopReason::TakenOver);
+                }
+                if tell {
                     let writers = self.writers(id, item)?;
                     let text = self.reviewed(item, &writers);
                     let family = |name: &String| self.family(name).map_or("unknown", String::as_str).to_owned();
@@ -1153,7 +1160,6 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                     },
                 )?;
                 let held = held.map_err(|failure| Interrupted::Failed(failure, None))?;
-                let blocked = self.blocked(id, head)?.filter(|why| *why != Blocked::Pending);
                 // What comes next is another commit, and GitHub would merge that one before anyone reviewed it.
                 if blocked.is_some() && !self.let_go(id, item)? {
                     return Ok(Next::Again);
@@ -1165,9 +1171,6 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                     }
                     Some(Blocked::Behind) if land && held.is_empty() => {
                         return self.catch_up(id, item, head);
-                    }
-                    Some(Blocked::TakenOver) if land && held.is_empty() => {
-                        return self.stop(id, item, StopReason::TakenOver);
                     }
                     _ => {}
                 }
@@ -1200,11 +1203,15 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         }
     }
 
-    fn blocked(&self, id: &ItemId, head: &str) -> Result<Option<Blocked>, Trouble> {
-        self.hub.blocked(id, head).map_err(|error| Trouble {
+    fn blocked(&self, id: &ItemId, item: &Item, head: &str) -> Result<Option<Blocked>, Interrupted> {
+        let blocked = self.hub.blocked(id, head).map_err(|error| Trouble {
             what: error.what,
             detail: "Could not check the pull request in Engine::blocked".into(),
-        })
+        })?;
+        if blocked == Some(Blocked::TakenOver) && item.approval.is_some() {
+            self.record(id, &Event::ApprovalCleared { head: head.to_owned() })?;
+        }
+        Ok(blocked)
     }
 
     fn catch_up(&self, id: &ItemId, item: &Item, head: &str) -> Result<Next, Interrupted> {

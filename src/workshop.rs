@@ -539,6 +539,7 @@ impl<S: Source> Workshop for Shop<S> {
     }
 
     fn patch_id(&self, id: &ItemId, head: &str) -> Result<Option<String>, Trouble> {
+        // changes_workflows already fetched the default branch for this review.
         self.repo(id)?.patch_id(head)
     }
 

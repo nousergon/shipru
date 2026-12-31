@@ -2523,11 +2523,35 @@ fn a_push_that_github_shows_late_looks_like_someone_elses() {
 
 #[test]
 fn a_person_who_stops_a_merge_is_overruled() {
+    for mode in ["automatic", "held", "manual"] {
+        let mut setup = Setup::new();
+        setup.until_reviewed();
+        match mode {
+            "held" => setup.world.state().held = vec!["migrations/1".into()],
+            "manual" => setup.settings.land.clear(),
+            _ => {}
+        }
+        setup.world.state().tells = true;
+        setup.world.state().blocked = vec![Blocked::TakenOver];
+        setup.drive();
+        assert_eq!(setup.changes(), ["push c1", "open pull", "comment"], "{mode}");
+        assert_eq!(setup.item().stage, Stage::Stopped);
+        assert!(setup.world.state().told.is_empty());
+        assert!(setup.item().approval.is_none());
+    }
+}
+
+#[test]
+fn a_failed_stop_comment_restores_an_approval_after_a_takeover() {
     let setup = Setup::new();
     setup.until_reviewed();
     setup.world.state().blocked = vec![Blocked::TakenOver];
+    setup.world.state().reject_comment = true;
     setup.drive();
-    assert_eq!(setup.changes(), ["push c1", "open pull", "verdict c1", "comment"]);
+    assert!(setup.item().approval.is_none());
+    setup.world.state().reject_comment = false;
+    setup.drive();
+    assert_eq!(setup.changes(), ["push c1", "open pull", "comment"]);
     assert_eq!(setup.item().stage, Stage::Stopped);
 }
 
@@ -2924,6 +2948,21 @@ fn an_approval_is_kept_before_github_confirms_the_checks() {
             _ => assert_eq!(setup.world.state().drafts, 2),
         }
     }
+}
+
+#[test]
+fn an_approval_returns_when_a_takeover_ends_before_a_reviewer_is_free() {
+    let setup = Setup::new();
+    setup.until_reviewed();
+    setup.world.state().blocked = vec![Blocked::TakenOver, Blocked::Behind];
+    setup.world.state().moved = 1;
+    setup.world.state().resting = vec!["two".into(), "three".into()];
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Reviewing);
+    setup.world.state().resting.clear();
+    setup.drive();
+    assert_eq!(setup.world.state().asked[2], "two reviews c1+");
+    assert_eq!(approvals_kept(&setup), 0);
 }
 
 #[test]

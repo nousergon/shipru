@@ -161,7 +161,7 @@ fn reviewed(number: u64) -> Pull {
 fn pull(number: u64, state: &str, ended: Option<&str>, fork: bool) -> Value {
     json!({
         "id": format!("P{number}"), "number": number, "state": state, "headRefOid": format!("c{number}"),
-        "closedAt": ended, "isCrossRepository": fork,
+        "baseRefName": "main", "closedAt": ended, "isCrossRepository": fork,
         "mergeCommit": (state == "MERGED").then(|| json!({ "oid": "m" })),
         "mergedBy": (state == "MERGED").then(|| json!({ "login": "shipru-for-o" })),
         "autoMergeRequest": null, "mergeQueueEntry": null,
@@ -257,17 +257,18 @@ fn a_pull_request_that_is_not_ours_or_not_from_this_round() {
     );
 }
 
-#[test]
-fn a_merge_of_something_other_than_the_checked_commit() {
-    let setup = Setup::new(
+fn ready_to_merge(base: &'static str) -> Setup {
+    Setup::new(
         SignIn::Token("t".into()),
-        Box::new(|what, body| match what {
+        Box::new(move |what, body| match what {
             "POST /graphql" if body["query"].as_str().unwrap().contains("mutation") => (
                 200,
                 json!({ "errors": [{ "type": "UNPROCESSABLE", "message": "in clean status" }] }),
             ),
             "POST /graphql" => {
-                let pulls = json!({ "nodes": [pull(9, "OPEN", None, false)] });
+                let mut current = pull(9, "OPEN", None, false);
+                current["baseRefName"] = json!(base);
+                let pulls = json!({ "nodes": [current] });
                 (
                     200,
                     json!({ "data": { "repository": { "squashMergeAllowed": true, "pullRequests": pulls } } }),
@@ -278,7 +279,20 @@ fn a_merge_of_something_other_than_the_checked_commit() {
             "GET /repos/o/r/branches/main" => (200, no_branch_protection()),
             _ => (200, json!({})),
         }),
-    );
+    )
+}
+
+#[test]
+fn a_pull_request_retargeted_during_the_verdict_merges_into_the_wrong_branch() {
+    let setup = ready_to_merge("release");
+    assert!((&setup.github).request_merge(&id(), &reviewed(9)).is_err());
+    assert_eq!(setup.requests("POST /graphql").len(), 1);
+    assert!(setup.requests("PUT /repos/o/r/pulls/9/merge").is_empty());
+}
+
+#[test]
+fn a_merge_of_something_other_than_the_checked_commit() {
+    let setup = ready_to_merge("main");
     // Another pull request for the same commit took the place of the one that was looked at.
     assert!((&setup.github).request_merge(&id(), &reviewed(8)).is_err());
     assert!(setup.requests("PUT /repos/o/r/pulls/9/merge").is_empty());
@@ -421,7 +435,9 @@ fn with_checks(
         json!({ "statusCheckRollup": { "contexts": { "nodes": [check], "pageInfo": { "hasNextPage": false } } } })
     });
     node["baseRefOid"] = json!("base");
-    node["baseRefName"] = json!("main");
+    if node.get("baseRefName").is_none() {
+        node["baseRefName"] = json!("main");
+    }
     let setup = Setup::new(
         SignIn::Token("t".into()),
         Box::new(move |what, body| match what {
@@ -476,6 +492,22 @@ fn lint(pages: Vec<(&'static str, Value)>) -> Option<Blocked> {
     ]);
     let node = json!({ "mergeable": "MERGEABLE", "mergeStateStatus": "BLOCKED" });
     with_checks(node, pages, ["SUCCESS"; 2], rules).unwrap()
+}
+
+#[test]
+fn a_retargeted_pull_request_waits_for_checks_required_only_on_the_default_branch() {
+    let rules = json!([{ "type": "required_status_checks", "parameters": {
+        "required_status_checks": [{ "context": "lint" }]
+    } }]);
+    let blocked = |base, mergeable| {
+        let node = json!({ "baseRefName": base, "mergeable": mergeable, "mergeStateStatus": "BLOCKED" });
+        with_checks(node, vec![("c9", json!([]))], ["SUCCESS"; 2], rules.clone())
+    };
+    assert_eq!(blocked(json!("main"), "MERGEABLE").unwrap(), Some(Blocked::Pending));
+    for state in ["UNKNOWN", "MERGEABLE"] {
+        assert_eq!(blocked(json!("release"), state).unwrap(), Some(Blocked::TakenOver));
+    }
+    assert!(blocked(Value::Null, "MERGEABLE").is_err());
 }
 
 #[test]

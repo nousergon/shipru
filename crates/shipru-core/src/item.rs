@@ -443,6 +443,15 @@ impl Item {
                 turned_down: vec![],
                 ..to(Stage::Landing)
             }),
+            (Stage::Reviewing | Stage::Landing, Event::ApprovalCleared { head })
+                if same_head(head) && item.approval.is_some() =>
+            {
+                Ok(Self {
+                    approval: None,
+                    review: None,
+                    ..item.clone()
+                })
+            }
             (Stage::Reviewing, Event::ApprovalKept { head, patch }) if same_head(head) => {
                 let approval = item.approval_for(head, patch).ok_or_else(illegal)?;
                 Ok(Self {
@@ -579,6 +588,7 @@ impl Item {
                 (_, Fault::Issue(_)) => to(Stage::Stopped),
             }),
             (stage, Event::Stopped { why }) if stage.unfinished() => Ok(Self {
+                approval: None,
                 used_up: *why == crate::StopReason::UsedUp || item.used_up,
                 ..to(Stage::Stopped)
             }),
