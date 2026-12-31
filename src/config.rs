@@ -7,7 +7,7 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -20,7 +20,7 @@ use crate::{
     alert::Alerts,
     alone,
     compare::Choice,
-    engine::{Agent, ReviewBy, Settings},
+    engine::{Agent, ReviewBy, Settings, Shutdown},
     git::WORKFLOWS,
     github::{self, App, Github, Labels, Linear, SignIn},
     installed,
@@ -255,14 +255,13 @@ struct LimitSettings {
     attempts: u32,
     /// This many reviews in a row may turn one version of a change down. Then its author thinks it through first.
     review_rounds: u32,
-    life_refusals: u32,
-    life_sessions: u32,
     /// A change that adds more lines gets no review, unless its issue or pull request says why it has to.
     review_lines: Option<u32>,
     /// Files that don't count there, because nobody writes them by hand.
     uncounted: Vec<String>,
     /// Whether somebody else's pull request has to answer the rules in `rules_file` before it is reviewed.
     rules_answered: bool,
+    drain_minutes: u32,
     write_minutes: u64,
     review_minutes: u64,
     check_minutes: u64,
@@ -277,13 +276,12 @@ impl Default for LimitSettings {
             one_check: false,
             attempts: 3,
             review_rounds: 2,
-            life_refusals: 4,
-            life_sessions: 40,
             review_lines: None,
             uncounted: ["*.lock", "*package-lock.json", "*pnpm-lock.yaml", "*go.sum"]
                 .map(String::from)
                 .into(),
             rules_answered: false,
+            drain_minutes: 0,
             write_minutes: 60,
             review_minutes: 30,
             check_minutes: 30,
@@ -588,6 +586,11 @@ impl Config {
         names.iter().map(agent).collect()
     }
 
+    /// How long running sessions may continue after the first stop signal.
+    pub fn drain(&self) -> Duration {
+        Duration::from_secs(u64::from(self.limits.drain_minutes) * 60)
+    }
+
     pub fn settings(&self) -> Result<Settings, Error> {
         Ok(Settings {
             priority_labels: self.priority_labels.clone(),
@@ -602,8 +605,6 @@ impl Config {
             unreviewed_labels: self.roles.unreviewed_labels.clone(),
             attempts: self.limits.attempts,
             review_rounds: self.limits.review_rounds.max(1) as usize,
-            life_refusals: self.limits.life_refusals.max(1),
-            life_sessions: self.limits.life_sessions.max(1),
             finished_a_day: self.finished_a_day,
             pause_file: self.pause_file(),
             land: self.lands().map(str::to_lowercase).collect(),
@@ -626,7 +627,7 @@ impl Config {
         &self,
         agents: &[String],
         source: S,
-        stop: Arc<AtomicBool>,
+        stop: Arc<Shutdown>,
         variable: impl Fn(&str) -> Option<String>,
     ) -> Result<Shop<S>, Error> {
         let mut programs = HashMap::new();

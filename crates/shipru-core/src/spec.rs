@@ -1,10 +1,5 @@
 //! What an issue's text says in a form that can be checked without a model.
 
-/// The exact words under review, with the boundary between title and body unambiguous.
-pub fn words(title: &str, body: &str) -> String {
-    format!("{}:{title}{body}", title.len())
-}
-
 /// How a writer says that it left a listed file as it is, before the file's name and the reason.
 pub const UNCHANGED: &str = "UNCHANGED:";
 

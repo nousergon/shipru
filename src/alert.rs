@@ -44,7 +44,6 @@ impl Alerts {
         let kind = match why {
             StopReason::OutOfAttempts => "stopped_out_of_attempts",
             StopReason::Unwritable => "stopped_unwritable",
-            StopReason::UsedUp => "stopped_used_up",
             StopReason::TurnedDown => "stopped_turned_down",
             StopReason::NoAgent => "stopped_no_agent",
             StopReason::NoVerdict => "stopped_no_verdict",
