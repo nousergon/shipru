@@ -4,10 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::PathBuf,
-    sync::{
-        Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Mutex, MutexGuard},
     time::{Duration, SystemTime},
 };
 
@@ -15,10 +12,9 @@ use shipru::{
     alert::Alerts,
     engine::{
         Agent, Blocked, Change, Delivery, Engine, Failure, Hub, Issue, Next, Offer, Pull, PullState, ReviewBy, Session,
-        Settings, Told, Trouble, Workshop,
+        Settings, Shutdown, Told, Trouble, Workshop,
     },
     ledger::{Ledger, Reader},
-    metrics::Metrics,
 };
 use shipru_core::{
     Draft, Event, Fault, Finding, Item, ItemId, MergedBy, Ours, Role, Seconds, Stage, StopReason, Verdict, Work,
@@ -27,7 +23,10 @@ use tempfile::TempDir;
 
 /// Everything outside Shipru. It outlives a crash, as GitHub does.
 #[derive(Default)]
-struct World(Mutex<State>);
+struct World {
+    state: Mutex<State>,
+    stop: Shutdown,
+}
 
 #[derive(Default)]
 struct State {
@@ -55,6 +54,7 @@ struct State {
     /// The writer says that there is nothing to change.
     already_done: bool,
     held: Vec<String>,
+    hold_failed: bool,
     unready: Option<String>,
     /// Whose lines are in the branch.
     wrote: Vec<String>,
@@ -79,11 +79,10 @@ struct State {
     before: Option<String>,
     /// How often a draft finds newer code to take in.
     moved: u32,
-    different_patch: bool,
-    retargeted: bool,
     /// What each session was allowed to cost, and how many must have begun before the first one ends.
     budgets: Vec<Option<u64>>,
     together: usize,
+    left_at_shutdown: Option<Duration>,
     /// GitHub doesn't answer.
     dark: bool,
     /// The issue can be listed, but its details cannot be read.
@@ -109,7 +108,7 @@ const REFUSED: Trouble = Trouble {
 
 impl World {
     fn call<T>(&self, act: impl FnOnce(&mut State) -> T) -> T {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         let burnt = match &mut state.fuse {
             Some((0, before)) => Some(*before),
             Some((left, _)) => {
@@ -131,7 +130,7 @@ impl World {
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
-        self.0.lock().unwrap()
+        self.state.lock().unwrap()
     }
 
     fn waits(&self) -> bool {
@@ -228,19 +227,6 @@ impl Hub for &World {
             }
             pull
         }))
-    }
-    fn review_base(&self, id: &ItemId, head: &str) -> Result<Option<String>, Trouble> {
-        let s = self.state();
-        if s.mute {
-            return Err(Trouble {
-                detail: "private response".into(),
-                ..REFUSED
-            });
-        }
-        Ok(s.pulls
-            .get(id)
-            .filter(|pull| pull.head == head && !s.retargeted)
-            .map(|_| "main".into()))
     }
     fn open_pull(&self, id: &ItemId, _: &str, _: &str, labels: &[String]) -> Result<(), Trouble> {
         self.change("open pull".into(), |s| {
@@ -353,14 +339,16 @@ impl Workshop for &World {
             head.to_owned() + if newer { "+" } else { "" }
         }))
     }
-    fn same_patch(&self, _: &ItemId, _: &str, _: &str) -> bool {
-        !self.state().different_patch
-    }
     fn kept(&self, _: &ItemId, _: &str, _: u64) -> Result<(u32, u32), Trouble> {
         Ok(self.call(|_| (3, 10)))
     }
     fn held(&self, _: &ItemId, _: &Issue, _: &str) -> Result<Vec<String>, Failure> {
-        Ok(self.call(|s| s.held.clone()))
+        self.call(|s| {
+            if s.hold_failed {
+                return Err(REFUSED.into());
+            }
+            Ok(s.held.clone())
+        })
     }
     fn unready(&self, _: &ItemId, _: &Issue, _: &str) -> Result<Option<String>, Failure> {
         Ok(self.call(|s| s.unready.clone()))
@@ -384,6 +372,17 @@ impl Workshop for &World {
         budget: Option<u64>,
     ) -> Session<Change> {
         self.state().budgets.push(budget);
+        let left = self.state().left_at_shutdown;
+        if let Some(left) = left {
+            self.stop.request();
+            std::thread::sleep(left.min(self.stop.remaining()));
+            if self.stop.remaining().is_zero() {
+                return Session {
+                    work: Some(work(writer, Role::Writer)),
+                    result: Err(ours(Ours::Interrupted)),
+                };
+            }
+        }
         while self.waits() {
             std::thread::yield_now();
         }
@@ -2172,6 +2171,52 @@ fn shipru_merges_when_a_person_should() {
     setup.drive();
     assert_eq!(setup.changes(), ["push c1", "open pull", "verdict c1"]);
     assert_eq!(setup.item().stage, Stage::Landing);
+    assert!(setup.item().waits_for_person);
+}
+
+#[test]
+fn a_failed_lookup_clears_a_hold_or_each_poll_records_it_again() {
+    let setup = Setup::new();
+    setup.until_reviewed();
+    let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+    let waits = || {
+        let entries = reader.entries().unwrap();
+        let json = serde_json::to_value(shipru::metrics::Metrics::of(&entries, 0, 0)).unwrap();
+        json["rounds"][0]["waits_for_person"].as_bool().unwrap()
+    };
+    assert!(!waits());
+    setup.world.state().held = vec!["So a person merges it.".into()];
+    setup.drive();
+    setup.drive();
+    assert!(waits());
+    // A second poll that read the old state tries to append the same transition.
+    let entries = reader.entries().unwrap();
+    let transition = entries
+        .iter()
+        .find(|e| matches!(e.event, Event::MergeWait { .. }))
+        .unwrap();
+    Ledger::open(&setup.dir.path().join("shipru.db"))
+        .unwrap()
+        .record(&id(), &transition.event)
+        .unwrap();
+    setup.world.state().held.clear();
+    setup.world.state().hold_failed = true;
+    setup.drive();
+    assert!(waits());
+    setup.world.state().hold_failed = false;
+    setup.world.state().blocked.push(Blocked::Pending);
+    assert_eq!(setup.engine().step(&id()).unwrap(), Next::Later);
+    assert!(!waits());
+    let transitions: Vec<_> = reader
+        .entries()
+        .unwrap()
+        .into_iter()
+        .filter_map(|entry| match entry.event {
+            Event::MergeWait { head, waits_for_person } => Some((head, waits_for_person)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(transitions, [("c1".into(), true), ("c1".into(), false)]);
 }
 
 #[test]
@@ -2186,13 +2231,13 @@ fn many_items_at_once_get_mixed_up() {
             .insert(format!("acme/app#{number}").parse().unwrap(), issue.clone());
     }
     let engine = setup.engine();
-    let stop = AtomicBool::new(false);
+    let stop = &setup.world.stop;
     std::thread::scope(|scope| {
-        scope.spawn(|| engine.run(&stop).unwrap());
+        scope.spawn(|| engine.run(stop).unwrap());
         while setup.world.state().merging.len() < 20 {
             std::thread::yield_now();
         }
-        stop.store(true, Ordering::Relaxed);
+        stop.request();
     });
     drop(engine);
     let ledger = Ledger::open(&setup.dir.path().join("shipru.db")).unwrap();
@@ -2314,6 +2359,53 @@ fn an_agent_that_works_past_its_daily_limit() {
     );
 }
 
+fn shutdown_during_draft(drain: Duration, left: Duration) -> Setup {
+    let mut setup = Setup::new();
+    setup.settings.parallel = 1;
+    setup.world.stop = Shutdown::new(drain);
+    let mut state = setup.world.state();
+    state.left_at_shutdown = Some(left);
+    let issue = state.issues[&id()].clone();
+    state.issues.insert("acme/app#2".parse().unwrap(), issue);
+    drop(state);
+    setup.engine().run(&setup.world.stop).unwrap();
+    assert_eq!(setup.world.state().budgets.len(), 1);
+    setup
+}
+
+#[test]
+fn shutdown_loses_a_finished_draft_or_starts_another() {
+    let setup = shutdown_during_draft(Duration::from_secs(60), Duration::from_millis(10));
+    assert_eq!(setup.item().head.as_deref(), Some("c1"));
+    assert_eq!(setup.item().stage, Stage::Checking);
+}
+
+fn assert_interrupted(setup: &Setup) {
+    let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+    let entries = reader.entries().unwrap();
+    assert!(entries.iter().any(|entry| matches!(entry.event, Event::Worked(_))));
+    assert!(entries.iter().any(|entry| matches!(
+        entry.event,
+        Event::Failed {
+            fault: Fault::Ours(Ours::Interrupted),
+            ..
+        }
+    )));
+}
+
+#[test]
+fn shutdown_leaves_a_draft_running_past_the_deadline() {
+    assert_interrupted(&shutdown_during_draft(
+        Duration::from_millis(20),
+        Duration::from_secs(1),
+    ));
+}
+
+#[test]
+fn shutdown_waits_even_with_zero_minutes() {
+    assert_interrupted(&shutdown_during_draft(Duration::ZERO, Duration::ZERO));
+}
+
 #[test]
 fn sessions_at_the_same_time_that_are_each_given_all_the_money() {
     let mut setup = Setup::new();
@@ -2326,13 +2418,13 @@ fn sessions_at_the_same_time_that_are_each_given_all_the_money() {
     state.issues.insert("acme/app#2".parse().unwrap(), issue);
     drop(state);
     let engine = setup.engine();
-    let stop = AtomicBool::new(false);
+    let stop = &setup.world.stop;
     std::thread::scope(|scope| {
-        scope.spawn(|| engine.run(&stop).unwrap());
+        scope.spawn(|| engine.run(stop).unwrap());
         while setup.world.state().merging.len() < 2 {
             std::thread::yield_now();
         }
-        stop.store(true, Ordering::Relaxed);
+        stop.request();
     });
     assert_eq!(setup.world.state().budgets, [Some(50), Some(50)]);
 }
@@ -2363,9 +2455,9 @@ fn a_shipru_that_is_busy_with_a_slow_draft_looks_stuck() {
     // Its writer goes on until there are two.
     setup.world.state().together = 2;
     let engine = setup.engine();
-    let stop = AtomicBool::new(false);
+    let stop = &setup.world.stop;
     std::thread::scope(|scope| {
-        scope.spawn(|| engine.run(&stop).unwrap());
+        scope.spawn(|| engine.run(stop).unwrap());
         while setup.world.state().budgets.is_empty() {
             std::thread::yield_now();
         }
@@ -2375,7 +2467,7 @@ fn a_shipru_that_is_busy_with_a_slow_draft_looks_stuck() {
             std::thread::sleep(Duration::from_millis(10));
             healthy()
         });
-        stop.store(true, Ordering::Relaxed);
+        stop.request();
         setup.world.state().together = 0;
         assert!(healthy);
     });
@@ -2393,9 +2485,9 @@ fn a_review_that_others_asked_for_waits_until_a_draft_ends() {
     state.together = 3;
     drop(state);
     let engine = setup.engine();
-    let stop = AtomicBool::new(false);
+    let stop = &setup.world.stop;
     std::thread::scope(|scope| {
-        scope.spawn(|| engine.run(&stop).unwrap());
+        scope.spawn(|| engine.run(stop).unwrap());
         while setup.world.state().budgets.len() < 2 {
             std::thread::yield_now();
         }
@@ -2410,7 +2502,7 @@ fn a_review_that_others_asked_for_waits_until_a_draft_ends() {
             std::thread::sleep(Duration::from_millis(10));
             !setup.world.state().comments.is_empty()
         });
-        stop.store(true, Ordering::Relaxed);
+        stop.request();
         setup.world.state().together = 0;
         assert!(answered);
     });
@@ -2439,14 +2531,14 @@ fn a_draft_with_time_to_spare_goes_before_the_review_that_somebody_waits_for() {
     let issue = setup.world.state().issues.remove(&id()).unwrap();
     setup.world.state().offer = Some(offer("p1", "1"));
     setup.world.state().issues.insert(draft, issue);
-    let (engine, stop) = (setup.engine(), AtomicBool::new(false));
+    let (engine, stop) = (setup.engine(), &setup.world.stop);
     engine.admit().unwrap();
     std::thread::scope(|scope| {
-        let run = scope.spawn(|| engine.run(&stop));
+        let run = scope.spawn(|| engine.run(stop));
         while !run.is_finished() && setup.world.state().opened.is_empty() {
             std::thread::sleep(Duration::from_millis(5));
         }
-        stop.store(true, Ordering::Relaxed);
+        stop.request();
         run.join().unwrap().unwrap();
     });
     assert_eq!(setup.world.state().changes[0], "comment");
@@ -2503,14 +2595,14 @@ fn an_item_of_a_former_repository_is_worked_on() {
     ledger.record(&former, &labelled).unwrap();
     drop(ledger);
 
-    let (engine, stop) = (setup.engine(), AtomicBool::new(false));
+    let (engine, stop) = (setup.engine(), &setup.world.stop);
     std::thread::scope(|scope| {
         // The outside world doesn't know the former item and panics if asked.
-        let run = scope.spawn(|| engine.run(&stop));
+        let run = scope.spawn(|| engine.run(stop));
         while !run.is_finished() && setup.world.state().merging.is_empty() {
             std::thread::sleep(Duration::from_millis(5));
         }
-        stop.store(true, Ordering::Relaxed);
+        stop.request();
         run.join().unwrap().unwrap();
     });
 }
@@ -2566,15 +2658,11 @@ fn unfinished_checks_cost_a_review_or_call_off_a_merge() {
 }
 
 #[test]
-fn an_unchanged_patch_costs_a_second_review_or_skips_fresh_checks() {
+fn a_repository_that_wants_the_newest_code_waits_for_ever_or_gets_code_nobody_reviewed() {
     let setup = Setup::new();
     setup.until_reviewed();
-    setup.world.state().blocked = vec![Blocked::Behind, Blocked::Pending, Blocked::Behind];
-    setup.world.state().moved = 2;
-    setup.world.state().checks = vec![Ok(()), Ok(())];
-    setup.drive();
-    assert_eq!(setup.item().stage, Stage::Reviewing);
-    assert!(!setup.world.state().verdicts.contains_key("c1+"));
+    setup.world.state().blocked = vec![Blocked::Behind];
+    setup.world.state().moved = 1;
     setup.drive();
     let state = setup.world.state();
     assert_eq!(
@@ -2584,100 +2672,13 @@ fn an_unchanged_patch_costs_a_second_review_or_skips_fresh_checks() {
             "open pull",
             "verdict c1",
             "push c1+",
-            "push c1++",
-            "verdict c1++",
-            "merge c1++"
+            "verdict c1+",
+            "merge c1+"
         ]
     );
-    assert_eq!(state.asked[1..], ["two reviews c1"]);
-    assert!(state.checks.is_empty());
-    assert!(state.verdicts["c1++"].contains("Reviewed c1. The patch is unchanged."));
+    assert_eq!(state.asked.len(), 3, "{:?}", state.asked);
     drop(state);
     assert_eq!(setup.item().stage, Stage::Landed);
-    let entries = Reader::open(&setup.dir.path().join("shipru.db"))
-        .unwrap()
-        .entries()
-        .unwrap();
-    let metrics = Metrics::of(&entries, 0, 0);
-    assert_eq!(metrics.total.approvals_kept, 1);
-    assert_eq!(metrics.rounds[0].reviews.len(), 1);
-}
-
-#[test]
-fn an_unchanged_patch_lands_after_a_failed_check() {
-    let setup = Setup::new();
-    setup.until_reviewed();
-    setup.world.state().blocked = vec![Blocked::Behind];
-    setup.world.state().moved = 1;
-    setup.world.state().checks = vec![Err(Failure {
-        fault: Fault::Draft(Draft::CheckFailed),
-        detail: "red".into(),
-    })];
-    setup.drive();
-    let state = setup.world.state();
-    assert!(!state.verdicts.contains_key("c1+"));
-    assert_eq!(state.asked.last().unwrap(), "two reviews c2");
-    assert_eq!(state.changes.last().unwrap(), "merge c2");
-}
-
-#[test]
-fn changed_context_or_a_new_base_keeps_an_old_approval() {
-    for retargeted in [false, true] {
-        let setup = Setup::new();
-        setup.until_reviewed();
-        setup.world.state().blocked = vec![Blocked::Behind];
-        setup.world.state().moved = 1;
-        setup.world.state().different_patch = !retargeted;
-        setup.world.state().retargeted = retargeted;
-        setup.drive();
-        assert_eq!(setup.world.state().asked[1..], ["two reviews c1", "two reviews c1+"]);
-    }
-}
-
-#[test]
-fn a_retargeted_pull_lands_on_an_approval_kept_before_a_restart() {
-    let setup = Setup::new();
-    setup.until_reviewed();
-    setup.world.state().blocked = vec![Blocked::Behind];
-    setup.world.state().moved = 1;
-    assert_eq!(setup.engine().step(&id()).unwrap(), Next::Again);
-    setup.until_reviewed();
-    assert_eq!(setup.item().reviewed_head.as_deref(), Some("c1"));
-
-    setup.world.state().mute = true;
-    setup.drive();
-    assert!(!setup.world.state().verdicts.contains_key("c1+"));
-    let entries = Reader::open(&setup.dir.path().join("shipru.db"))
-        .unwrap()
-        .entries()
-        .unwrap();
-    assert!(matches!(&entries.last().unwrap().event, Event::Failed { detail, .. }
-        if detail.contains("Engine::review_base") && !detail.contains("private response")));
-
-    setup.world.state().mute = false;
-    setup.world.state().retargeted = true;
-    setup.drive();
-    assert_eq!(setup.world.state().asked[1..], ["two reviews c1", "two reviews c1+"]);
-    assert!(!setup.world.state().verdicts["c1+"].contains("unchanged"));
-    let entries = Reader::open(&setup.dir.path().join("shipru.db"))
-        .unwrap()
-        .entries()
-        .unwrap();
-    assert_eq!(Metrics::of(&entries, 0, 0).total.approvals_kept, 0);
-}
-
-#[test]
-fn somebody_elses_push_of_the_same_patch_keeps_an_approval() {
-    let setup = Setup::new();
-    setup.world.state().issues.clear();
-    for head in ["p1", "p2"] {
-        let mut change = offer(head, "1");
-        change.follow = true;
-        change.families = vec!["red".into()];
-        setup.world.state().offer = Some(change);
-        setup.drive();
-    }
-    assert_eq!(setup.world.state().asked, ["two reviews p1", "two reviews p2"]);
 }
 
 #[test]
@@ -2700,6 +2701,7 @@ fn a_change_that_never_catches_up_is_reviewed_for_ever() {
 fn a_merge_by_a_person_counts_as_unaided() {
     let by = |setup: Setup| {
         setup.drive();
+        assert!(!setup.item().waits_for_person);
         setup.merged_by()
     };
     assert_eq!(by(Setup::new()), MergedBy::Shipru);
@@ -2811,13 +2813,13 @@ fn a_pause_starts_new_work_or_leaves_begun_work_lying() {
     })];
     engine.step(&begun).unwrap();
     engine.step(&begun).unwrap();
-    let stop = AtomicBool::new(false);
+    let stop = &setup.world.stop;
     std::thread::scope(|scope| {
-        let run = scope.spawn(|| engine.run(&stop));
+        let run = scope.spawn(|| engine.run(stop));
         while !run.is_finished() && setup.world.state().merging.is_empty() {
             std::thread::sleep(Duration::from_millis(5));
         }
-        stop.store(true, Ordering::Relaxed);
+        stop.request();
         run.join().unwrap().unwrap();
     });
     assert_eq!(setup.world.state().opened, [begun]);
@@ -2880,14 +2882,14 @@ fn an_urgent_issue_waits_behind_the_others_or_begun_work_is_left_lying() {
         );
     }
     drop(ledger);
-    let (engine, stop) = (setup.engine(), AtomicBool::new(false));
+    let (engine, stop) = (setup.engine(), &setup.world.stop);
     engine.admit().unwrap();
     std::thread::scope(|scope| {
-        let run = scope.spawn(|| engine.run(&stop));
+        let run = scope.spawn(|| engine.run(stop));
         while !run.is_finished() && setup.world.state().opened.len() < 4 {
             std::thread::sleep(Duration::from_millis(5));
         }
-        stop.store(true, Ordering::Relaxed);
+        stop.request();
         run.join().unwrap().unwrap();
     });
     let opened: Vec<_> = setup.world.state().opened.iter().map(ItemId::number).collect();

@@ -30,10 +30,13 @@ pub struct Round {
     pub labels: Vec<String>,
     /// Milliseconds since 1970, UTC.
     pub taken: u64,
+    /// When the first writer began, in milliseconds since 1970, UTC.
+    pub began: Option<u64>,
     pub ended: Option<u64>,
     /// It is somebody else's pull request, and only its review was asked for.
     pub offered: bool,
     pub stage: Stage,
+    pub waits_for_person: bool,
     pub why: Option<StopReason>,
     /// What keeps it from going on, and how often in a row it did. It is our fault, not the item's.
     pub trouble: Option<Ours>,
@@ -59,14 +62,12 @@ pub struct Round {
     pub sessions: Vec<Work>,
     /// Every review that ended with a verdict, in order.
     pub reviews: Vec<Reviewed>,
-    #[serde(skip)]
-    approvals_kept: u32,
     /// The reviewer awaiting a verdict.
     #[serde(skip)]
     judge: Option<String>,
     /// When its last writer began, in milliseconds since 1970.
     #[serde(skip)]
-    began: Option<u64>,
+    draft_began: Option<u64>,
     /// Every version of its drafts, the one that counts last.
     #[serde(skip)]
     versions: Vec<Version>,
@@ -155,8 +156,6 @@ pub struct Total {
     pub already_done: u32,
     /// Other people's pull requests that got a review. They are in no other number here but the faults of ours and `used`.
     pub reviewed: u32,
-    /// Checked catch-ups that kept a previous approval.
-    pub approvals_kept: u32,
     pub stopped: u32,
     pub withdrawn: u32,
     pub unfinished: u32,
@@ -294,7 +293,6 @@ fn land_the_round_of(head: &str, rounds: &mut Vec<Round>) {
         landed.redone |= round.redone;
         landed.sessions.extend(round.sessions);
         landed.reviews.extend(round.reviews);
-        landed.approvals_kept += round.approvals_kept;
         for failed in round.failures {
             landed.faults.add(failed.fault);
             landed.failures.push(failed);
@@ -311,6 +309,8 @@ impl Round {
             item: entry.id.to_string(),
             labels: labels.to_vec(),
             taken: entry.at,
+            began: None,
+            waits_for_person: false,
             ended: None,
             offered: entry.after.offered.is_some(),
             stage: entry.after.stage,
@@ -330,9 +330,8 @@ impl Round {
             failures: vec![],
             sessions: vec![],
             reviews: vec![],
-            approvals_kept: 0,
             judge: None,
-            began: None,
+            draft_began: None,
             versions: vec![],
             reviewing_since: None,
             again: false,
@@ -367,6 +366,7 @@ impl Round {
     }
 
     fn note(&mut self, entry: &Entry, until: u64) {
+        self.waits_for_person = entry.after.waits_for_person;
         let stage = entry.after.stage;
         let before = std::mem::replace(&mut self.stage, stage);
         if stage == Stage::Reviewing {
@@ -388,14 +388,19 @@ impl Round {
                 self.tries += 1;
             }
             // None of these is progress.
-            Event::Started { .. } | Event::Worked(_) | Event::Intended { .. } | Event::Settled { .. } => {}
+            Event::Started { .. }
+            | Event::Worked(_)
+            | Event::Intended { .. }
+            | Event::Settled { .. }
+            | Event::MergeWait { .. } => {}
             _ => (self.trouble, self.tries) = (None, 0),
         }
         match &entry.event {
             Event::Started { wishes, anew, .. } => {
                 self.again |= *wishes > 0;
                 self.redone |= *anew;
-                self.began = Some(entry.at);
+                self.began.get_or_insert(entry.at);
+                self.draft_began = Some(entry.at);
             }
             Event::Committed {
                 head,
@@ -409,7 +414,7 @@ impl Round {
                 self.counts(Version {
                     head: head.clone(),
                     model: writers.next().map(|work| work.agent.model.clone()).unwrap_or_default(),
-                    began: self.began,
+                    began: self.draft_began,
                     answers: answers.clone(),
                     files: *files,
                     added: *added,
@@ -444,9 +449,7 @@ impl Round {
                 });
             }
             Event::Stopped { why } => self.why = Some(*why),
-            Event::ApprovalKept { .. } => self.approvals_kept += 1,
-            Event::ApprovalLost { .. } => self.approvals_kept -= 1,
-            Event::CaughtUp { head, .. } => {
+            Event::CaughtUp { head } => {
                 if let Some(last) = self.versions.last().cloned() {
                     self.counts(Version {
                         head: head.clone(),
@@ -664,7 +667,6 @@ fn total(rounds: &[Round], now: u64) -> Total {
     for round in rounds {
         round.sessions.iter().for_each(|work| total.used.add(work));
         total.faults.ours += round.faults.ours;
-        total.approvals_kept += round.approvals_kept;
         if round.offered {
             total.reviewed += u32::from(round.stage == Stage::Reviewed);
             continue;
@@ -991,7 +993,6 @@ mod tests {
                 Event::Approved {
                     head: second.into(),
                     by: "x".into(),
-                    base: None,
                 },
                 merged(second),
             ];
@@ -1007,12 +1008,45 @@ mod tests {
         let approved = Event::Approved {
             head: "b".into(),
             by: "x".into(),
-            base: None,
         };
         let passed = Event::CheckPassed { head: "b".into() };
         let events = [admitted, asked, committed("b"), passed, approved, merged("b")];
         let total = Metrics::of(&entries("o/r#1", &events), 0, 9000).total;
         assert_eq!((total.landed, total.unaided, total.redone), (1, 0, 1));
+    }
+
+    #[test]
+    fn a_new_commit_inherits_a_wait_for_a_person() {
+        let mut events = vec![Event::Admitted {
+            label: "1".into(),
+            labels: vec![],
+        }];
+        let json = |events: &[Event]| serde_json::to_value(Metrics::of(&entries("o/r#1", events), 0, 9000)).unwrap();
+        assert_eq!(json(&events)["rounds"][0].get("began"), Some(&serde_json::Value::Null));
+        let approved = |head: &str| Event::Approved {
+            head: head.into(),
+            by: "x".into(),
+        };
+        events.extend([
+            Event::Started {
+                writer: "a".into(),
+                wishes: 0,
+                anew: false,
+            },
+            committed("a"),
+            Event::CheckPassed { head: "a".into() },
+            approved("a"),
+            Event::MergeWait {
+                head: "a".into(),
+                waits_for_person: true,
+            },
+            Event::CaughtUp { head: "b".into() },
+            Event::CheckPassed { head: "b".into() },
+            approved("b"),
+        ]);
+        let metrics = json(&events);
+        assert_eq!(metrics["rounds"][0]["began"], 1000);
+        assert_eq!(metrics["rounds"][0]["waits_for_person"], false);
     }
 
     #[test]
@@ -1049,7 +1083,6 @@ mod tests {
             Event::Approved {
                 head: "b".into(),
                 by: "x".into(),
-                base: None,
             },
         ];
         let metrics = Metrics::of(&entries("o/r#1", &events), 0, 99_000);
@@ -1067,6 +1100,7 @@ mod tests {
         assert_eq!(said, [Some("a.rs:1: wrong"), None]);
         // Which rules a writer had depends on when it began.
         let began: Vec<_> = metrics.rounds[0].reviews.iter().map(|one| one.began).collect();
+        assert_eq!(metrics.rounds[0].began, Some(1000));
         assert_eq!(began, [Some(1000), Some(9000)]);
     }
 
@@ -1108,7 +1142,6 @@ mod tests {
         let approved = Event::Approved {
             head: "a".into(),
             by: "a".into(),
-            base: None,
         };
         let events = [offer, work(Role::Reviewer, "strict", None), approved];
         let metrics = Metrics::of(&entries("o/r#1", &events), 0, 9000);
@@ -1157,17 +1190,12 @@ mod tests {
                 Event::Approved {
                     head: "b".into(),
                     by: "x".into(),
-                    base: None,
                 },
-                Event::CaughtUp {
-                    head: "b+".into(),
-                    same_patch: false,
-                },
+                Event::CaughtUp { head: "b+".into() },
                 Event::CheckPassed { head: "b+".into() },
                 Event::Approved {
                     head: "b+".into(),
                     by: "x".into(),
-                    base: None,
                 },
                 merged("b+", MergedBy::Shipru),
                 Event::Aged { kept: 4, added: 9 },

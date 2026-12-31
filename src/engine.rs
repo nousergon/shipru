@@ -7,7 +7,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::{
-        Condvar, Mutex, MutexGuard, PoisonError,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -177,10 +177,6 @@ pub trait Hub: Sync {
     fn push(&self, id: &ItemId, head: &str, workflows: bool) -> Result<bool, Trouble>;
 
     fn pull(&self, id: &ItemId) -> Result<Option<Pull>, Trouble>;
-    /// Only an open pull still targeting its original default branch can keep an approval.
-    fn review_base(&self, _id: &ItemId, _head: &str) -> Result<Option<String>, Trouble> {
-        Ok(None)
-    }
     fn open_pull(&self, id: &ItemId, title: &str, text: &str, labels: &[String]) -> Result<(), Trouble>;
 
     /// Whether the operator has a program that wants each verdict.
@@ -244,8 +240,6 @@ pub trait Workshop: Sync {
     fn review(&self, id: &ItemId, issue: &Issue, head: &str, reviewer: &str, budget: Option<u64>) -> Session<Verdict>;
     /// The same change with the newest code merged into it.
     fn catch_up(&self, id: &ItemId, head: &str) -> Result<String, Failure>;
-    /// Whether our clean catch-up left the patch unchanged and touched no workflows.
-    fn same_patch(&self, id: &ItemId, head: &str, newer: &str) -> bool;
     /// How many lines a landed change added, and how many were still there at `then`, in seconds since 1970.
     fn kept(&self, id: &ItemId, commit: &str, then: u64) -> Result<(u32, u32), Trouble>;
     /// What only a person may merge: files in the change, and what a program finds in it or in its issue.
@@ -347,6 +341,69 @@ impl From<Trouble> for Interrupted {
     }
 }
 
+/// A stop closes admission at once. Running sessions share one deadline, even while the engine is asking GitHub.
+#[derive(Default)]
+pub struct Shutdown {
+    pub requested: Arc<AtomicBool>,
+    drain: Duration,
+    since: OnceLock<Instant>,
+    failed: AtomicBool,
+    ended: Mutex<(usize, usize)>,
+}
+
+impl Shutdown {
+    pub fn new(drain: Duration) -> Self {
+        Self {
+            drain,
+            ..Self::default()
+        }
+    }
+
+    pub fn request(&self) {
+        self.requested.store(true, Ordering::Relaxed);
+    }
+
+    fn fail(&self) {
+        self.failed.store(true, Ordering::Relaxed);
+        self.request();
+    }
+
+    fn since(&self) -> Option<&Instant> {
+        self.requested
+            .load(Ordering::Relaxed)
+            .then(|| self.since.get_or_init(Instant::now))
+    }
+
+    pub fn stopping(&self) -> bool {
+        self.since().is_some()
+    }
+
+    /// Time a running session may still use. A broken ledger never gets a grace period.
+    pub fn remaining(&self) -> Duration {
+        if self.failed.load(Ordering::Relaxed) {
+            return Duration::ZERO;
+        }
+        self.since()
+            .map_or(Duration::MAX, |at| self.drain.saturating_sub(at.elapsed()))
+    }
+
+    pub fn log_summary(&self) {
+        let (finished, cut_off) = *lock(&self.ended);
+        info!(finished, cut_off, "stopped");
+    }
+
+    pub(crate) fn ended(&self, interrupted: bool) {
+        if self.stopping() {
+            let mut ended = lock(&self.ended);
+            if interrupted {
+                ended.1 += 1;
+            } else {
+                ended.0 += 1;
+            }
+        }
+    }
+}
+
 pub struct Engine<H, W> {
     ledger: Mutex<Ledger>,
     hub: H,
@@ -393,7 +450,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
     }
 
     /// Works until `stop` is set. A ledger that can't be trusted ends it at once.
-    pub fn run(&self, stop: &AtomicBool) -> Result<(), ledger::Error> {
+    pub fn run(&self, stop: &Shutdown) -> Result<(), ledger::Error> {
         let newer = self.ledger().newer().clone();
         if !newer.is_empty() {
             let newer: Vec<_> = newer.iter().map(ToString::to_string).collect();
@@ -404,13 +461,16 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             let workers: Vec<_> = (0..self.settings.reviews + self.settings.parallel.max(1))
                 .map(|place| {
                     let queue = &queue;
-                    log::spawn(scope, move || self.work(queue, place < self.settings.reviews, stop))
+                    log::spawn(scope, move || {
+                        self.work(queue, place < self.settings.reviews, stop)
+                            .inspect_err(|_| stop.fail())
+                    })
                 })
                 .collect();
             let mut result = Ok(());
             let mut looked: Option<Instant> = None;
             let mut looked_back: Option<Instant> = None;
-            while !stop.load(Ordering::Relaxed) {
+            while !stop.stopping() {
                 if looked.is_none_or(|at| at.elapsed() >= REST) {
                     looked = Some(Instant::now());
                     result = self.admit();
@@ -422,8 +482,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                         .and_then(|()| self.keeps_up(SystemTime::now()));
                 }
                 // A worker only ends early if the ledger failed or it panicked. Then nothing may go on.
-                if result.is_err() || workers.iter().any(std::thread::ScopedJoinHandle::is_finished) {
-                    stop.store(true, Ordering::Relaxed);
+                if result.is_err()
+                    || (workers.iter().any(std::thread::ScopedJoinHandle::is_finished) && !stop.stopping())
+                {
+                    stop.fail();
                 }
                 queue.wait(stop, Duration::from_secs(1));
             }
@@ -434,18 +496,22 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                     Err(panic) => std::panic::resume_unwind(panic),
                 }
             }
+            stop.log_summary();
             result
         })
     }
 
-    fn work(&self, queue: &Queue, only_offers: bool, stop: &AtomicBool) -> Result<(), ledger::Error> {
-        while !stop.load(Ordering::Relaxed) {
+    fn work(&self, queue: &Queue, only_offers: bool, stop: &Shutdown) -> Result<(), ledger::Error> {
+        while !stop.stopping() {
             let mut unfinished = self.ledger().unfinished()?;
             unfinished.retain(|item| item.offered || !only_offers);
             let Some(id) = queue.take(self.in_order(unfinished), Instant::now()) else {
                 queue.wait(stop, Duration::from_secs(1));
                 continue;
             };
+            if stop.stopping() {
+                break;
+            }
             let next = self.step(&id);
             queue.give_back(&id, matches!(next, Ok(Next::Later)), Instant::now());
             next?;
@@ -855,13 +921,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                         && let Ok(newer) = self.workshop.catch_up(id, head)
                         && newer != head
                     {
-                        self.record(
-                            id,
-                            &Event::CaughtUp {
-                                head: newer,
-                                same_patch: false,
-                            },
-                        )?;
+                        self.record(id, &Event::CaughtUp { head: newer })?;
                         return Ok(Next::Again);
                     }
                     return Err(Interrupted::Failed(failure, None));
@@ -886,10 +946,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                         }
                         Some(Blocked::Behind) => return self.catch_up(id, item, head),
                         Some(Blocked::Pending) => return Ok(Next::Later),
-                        Some(Blocked::TakenOver) => {
-                            return self.review(id, item, &issue, head, item.reviewed_head.is_some());
-                        }
-                        None => {}
+                        Some(Blocked::TakenOver) | None => {}
                     }
                 }
                 self.review(id, item, &issue, head, workflows)
@@ -921,18 +978,6 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                     }
                     return self.stop(id, item, StopReason::TakenOver);
                 };
-                // The base can change between recording the decision and publishing it, including across a restart.
-                if item.reviewed_head.is_some() {
-                    let base = self.review_base(id, head);
-                    if base.as_ref().ok() != Some(&item.base) {
-                        if !self.let_go(id, item)? {
-                            return Ok(Next::Again);
-                        }
-                        base?;
-                        self.record(id, &Event::ApprovalLost { head: head.to_owned() })?;
-                        return Ok(Next::Again);
-                    }
-                }
                 let held = self.workshop.held(id, &issue, head).map(|mut held| {
                     // A stranger may have taken out what asked for a person.
                     use shipru_core::Issue::{ChangedAfterLabel, LabelledByStranger};
@@ -944,8 +989,25 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 });
                 // The settings may have changed since we asked. What may merge without a person is decided every time,
                 // before anything else that can fail.
-                if (!land || !held.as_ref().is_ok_and(Vec::is_empty)) && !self.let_go(id, item)? {
+                let wait = if land {
+                    held.as_ref().ok().map(|reasons| !reasons.is_empty())
+                } else {
+                    Some(true)
+                };
+                // A failed lookup calls off a merge but tells us nothing new about a hold.
+                if wait != Some(false) && !self.let_go(id, item)? {
                     return Ok(Next::Again);
+                }
+                if let Some(waits_for_person) = wait
+                    && waits_for_person != item.waits_for_person
+                {
+                    self.record(
+                        id,
+                        &Event::MergeWait {
+                            head: head.to_owned(),
+                            waits_for_person,
+                        },
+                    )?;
                 }
                 let reviewed = matches!(item.review, Some(Review::By(_)));
                 if let Some(reason) = item.refusal(head, pull.number) {
@@ -1022,13 +1084,6 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         }
     }
 
-    fn review_base(&self, id: &ItemId, head: &str) -> Result<Option<String>, Trouble> {
-        self.hub.review_base(id, head).map_err(|error| Trouble {
-            what: error.what,
-            detail: "Could not check the pull request base in Engine::review_base".into(),
-        })
-    }
-
     fn blocked(&self, id: &ItemId, head: &str) -> Result<Option<Blocked>, Trouble> {
         self.hub.blocked(id, head).map_err(|error| Trouble {
             what: error.what,
@@ -1045,14 +1100,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         if newer == head {
             return Ok(Next::Later);
         }
-        let same_patch = item.can_keep_approval() && self.workshop.same_patch(id, head, &newer);
-        self.record(
-            id,
-            &Event::CaughtUp {
-                head: newer,
-                same_patch,
-            },
-        )?;
+        self.record(id, &Event::CaughtUp { head: newer })?;
         Ok(Next::Again)
     }
 
@@ -1175,15 +1223,6 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             let mark = format!("unready-{}-{head}", item.label);
             return self.say_stop(id, item, why, &mark, &explain(why, &format!(" {lacks}")));
         }
-        let base = if must || item.no_change || item.offered.is_some() {
-            None
-        } else {
-            self.review_base(id, head)?
-        };
-        if item.reviewed_head.is_some() && base.is_some() && item.base == base {
-            self.record(id, &Event::ApprovalKept { head: head.to_owned() })?;
-            return Ok(Next::Again);
-        }
         let families = match &item.offered {
             Some(families) => Some(families.clone()),
             None => self.barred(&self.writers(id, item)?),
@@ -1259,7 +1298,6 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                     &Event::Approved {
                         head: head.to_owned(),
                         by: reviewer.name.clone(),
-                        base,
                     },
                 )?;
                 Ok(Next::Again)
@@ -1473,11 +1511,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 };
                 let did = if item.no_change { "Found" } else { "Written" };
                 let writers = writers.join(" and ");
-                let verdict = format!("{did} by {writers}. Reviewed and passed by {reviewer}, from {kin}.");
-                match &item.reviewed_head {
-                    Some(read) => format!("Reviewed {read}. The patch is unchanged. {verdict}"),
-                    None => verdict,
-                }
+                format!("{did} by {writers}. Reviewed and passed by {reviewer}, from {kin}.")
             }
             Some(Review::Skipped(Unreviewed::Label)) => "Not reviewed. The issue's label says it needs none.".into(),
             Some(Review::Skipped(Unreviewed::Off)) => "Not reviewed. The settings turn review off.".into(),
@@ -1852,8 +1886,8 @@ impl Queue {
         self.wake();
     }
 
-    fn wait(&self, stop: &AtomicBool, most: Duration) {
-        if !stop.load(Ordering::Relaxed) {
+    fn wait(&self, stop: &Shutdown, most: Duration) {
+        if !stop.stopping() {
             drop(self.changed.wait_timeout(lock(&self.state), most));
         }
     }

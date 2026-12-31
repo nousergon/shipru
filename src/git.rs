@@ -7,7 +7,7 @@ use std::{
     ffi::OsStr,
     fmt::Write as _,
     fs::{self, File},
-    io::{self, BufRead, BufReader, Seek as _},
+    io::{self, BufRead, BufReader},
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
         fs::PermissionsExt,
@@ -421,49 +421,6 @@ impl Repo {
     pub fn changes_workflows(&self, base: &str, head: &str) -> Result<bool, Trouble> {
         let same = self.try_git(["diff", "--quiet", "--no-renames", base, head, "--", WORKFLOWS])?;
         Ok(same.is_none())
-    }
-
-    /// A published draft is the first parent of our clean merge. Pin both comparisons to
-    /// its second parent, even if another fetch has already moved the default ref.
-    pub fn same_patch(&self, head: &str, newer: &str) -> bool {
-        let base = format!("{newer}^2");
-        self.parent(newer).is_ok_and(|first| first == head)
-            && matches!(self.changes_workflows(head, newer), Ok(false))
-            && self
-                .patch_id(&base, head)
-                .is_some_and(|old| self.patch_id(&base, newer) == Some(old))
-    }
-
-    fn patch_id(&self, base: &str, head: &str) -> Option<String> {
-        // Keep arbitrary patch bytes out of strings. Empty output, warnings and failures all require review.
-        let mut patch = tempfile::tempfile().ok()?;
-        let diff = self
-            .command([
-                "diff",
-                "--merge-base",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-color",
-                "--binary",
-                base,
-                head,
-                "--",
-            ])
-            .stdout(patch.try_clone().ok()?)
-            .output()
-            .ok()?;
-        if !diff.status.success() || !diff.stderr.is_empty() {
-            return None;
-        }
-        patch.rewind().ok()?;
-        let result = self.command(["patch-id", "--stable"]).stdin(patch).output().ok()?;
-        if !result.status.success() || !result.stderr.is_empty() {
-            return None;
-        }
-        let line = std::str::from_utf8(&result.stdout).ok()?.strip_suffix('\n')?;
-        let (id, commit) = line.split_once(' ')?;
-        (id.len() == head.len() && id.bytes().all(|b| b.is_ascii_hexdigit()) && commit == "0".repeat(id.len()))
-            .then(|| id.to_owned())
     }
 
     /// All that the issue's branch changes, seen from where it left the default branch.

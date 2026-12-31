@@ -5,7 +5,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -98,7 +98,7 @@ impl Setup {
                 uncounted: vec![],
                 rules_answered: false,
             },
-            stop: Arc::new(AtomicBool::new(false)),
+            stop: Arc::default(),
             sound: HashMap::new().into(),
             one_check: None,
         };
@@ -1259,32 +1259,6 @@ fn a_push_over_the_work_of_someone_else() {
     assert!(!repo.push(&remote, "7", &head).unwrap());
     git(&origin, &["branch", "-qD", "shipru/7"]);
     assert!(repo.push(&remote, "7", &head).unwrap());
-}
-
-#[test]
-fn a_clean_merge_keeps_approval_despite_a_changed_patch_or_workflow() {
-    let setup = Setup::new("", "");
-    let origin = setup.dir.path().join("origin");
-    setup.publish("kept.txt", "one\ntwo\nthree\nfour\n");
-    git(&origin, &["checkout", "-qb", "shipru/7"]);
-    setup.publish("kept.txt", "ONE\ntwo\nthree\nfour\n");
-    let head = git(&origin, &["rev-parse", "HEAD"]).trim().to_owned();
-    git(&origin, &["checkout", "-q", "main"]);
-    let repo = Repo::open(&setup.shop.dir, "o/r").unwrap();
-    let remote = setup.shop.source.remote("o/r").unwrap();
-    let same = || {
-        let default = repo.fetch(&remote).unwrap();
-        let newer = repo.catch_up("7", &head, &default).unwrap().unwrap();
-        setup.shop.same_patch(&setup.id, &head, &newer)
-    };
-    setup.publish("old.txt", "newer\n");
-    assert!(same());
-    setup.publish("kept.txt", "one\ntwo\nTHREE\nfour\n");
-    assert!(!same());
-    setup.publish("kept.txt", "one\ntwo\nthree\nfour\n");
-    fs::create_dir_all(origin.join(".github/workflows")).unwrap();
-    setup.publish(".github/workflows/a.yml", "new\n");
-    assert!(!same());
 }
 
 #[test]

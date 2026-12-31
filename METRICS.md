@@ -18,7 +18,6 @@ Counts cover issue rounds. Outside pull requests contribute only to `reviewed`, 
 - `unaided` counts rounds Shipru merged without anyone sending the work back or requesting changes.
 - `redone` counts rounds where repeated review refusals made the writer start over.
 - `already_done` counts rounds where a reviewer agreed nothing needed changing.
-- `approvals_kept` counts catch-up commits that passed fresh checks and kept an earlier approval because the patch was unchanged.
 - `reviewed` counts outside pull request rounds that reached a verdict.
 - `stopped` counts rounds Shipru gave up on.
 - `withdrawn` counts rounds cancelled by closing or unlabelling.
@@ -71,6 +70,8 @@ Missing reports are excluded. Even a zero sum cannot tell you what unreported wo
 
 - `item` identifies the issue or pull request. `labels` lists its starting labels.
 - `taken` records when the round began.
+- `began` records the first writer start in the round in UTC epoch milliseconds, or `null` if no writer started.
+- `waits_for_person` flags a landing commit that needs a person to merge it. It is false without a recorded wait for that commit.
 - `ended` records when it finished.
 - `offered` flags outside review requests.
 - `stage` names the latest step. `why` explains a stop.

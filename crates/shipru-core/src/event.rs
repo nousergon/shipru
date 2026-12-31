@@ -55,25 +55,14 @@ pub enum Event {
     /// The project's check passed on this commit.
     CheckPassed { head: String },
     /// A reviewer passed this commit.
-    Approved {
-        head: String,
-        by: String,
-        /// The default branch of our pull request at review time, when known.
-        #[serde(default)]
-        base: Option<String>,
-    },
-    /// The new commit passed its checks and has the same patch as the one reviewed.
-    ApprovalKept { head: String },
-    /// The pull no longer has the base that allowed us to keep the approval.
-    ApprovalLost { head: String },
+    Approved { head: String, by: String },
     /// The user's settings ask for no review of this commit.
     ReviewSkipped { head: String, why: Unreviewed },
-    /// Shipru merged the newest code. The new commit always needs fresh checks.
-    CaughtUp {
-        head: String,
-        #[serde(default)]
-        same_patch: bool,
-    },
+    /// The newest code was merged into a reviewed change, because GitHub takes only changes that have it.
+    /// It is a new commit, so it is checked and reviewed again.
+    CaughtUp { head: String },
+    /// Whether this commit needs a person to merge it changed.
+    MergeWait { head: String, waits_for_person: bool },
     /// GitHub merged the pull request.
     Merged { head: String, commit: String, by: MergedBy },
     /// The code at this commit already did what the issue asks, and that was reviewed. Nothing was merged.
