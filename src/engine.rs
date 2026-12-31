@@ -14,6 +14,7 @@ use std::{
 };
 
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use shipru_core::{
     Action, Cancelled, Draft, Event, Fault, Item, ItemId, LINEAR, MergedBy, Ours, Review, Stage, StopReason,
     TurnedDown, Unreviewed, Verdict, Work,
@@ -251,8 +252,6 @@ pub trait Workshop: Sync {
     fn start_again(&self, id: &ItemId) -> Result<bool, Trouble>;
     /// What a change lacks to be worth a review, if anything, and what to do about it.
     fn unready(&self, id: &ItemId, issue: &Issue, head: &str) -> Result<Option<String>, Failure>;
-    /// Git's stable patch id, absent for an empty change.
-    fn patch_id(&self, id: &ItemId, head: &str) -> Result<Option<String>, Trouble>;
     /// Whether it changes workflow files. GitHub runs those with the repository's secrets as soon as they are pushed, so
     /// nothing may leave this machine before a review has passed it.
     fn changes_workflows(&self, id: &ItemId, head: &str) -> Result<bool, Failure>;
@@ -294,6 +293,8 @@ pub struct Settings {
     pub attempts: u32,
     /// Reviews in a row that may turn one version down.
     pub review_rounds: usize,
+    pub life_refusals: u32,
+    pub life_sessions: u32,
     /// Tells a person if fewer were finished in 24 hours while others waited all that time.
     pub finished_a_day: Option<u32>,
     /// While this file is there, no new issue is begun.
@@ -314,7 +315,7 @@ pub enum Blocked {
     Draft(Draft, String),
     /// It lacks the newest code, and the repository's rules ask for that.
     Behind,
-    /// Someone else changed its base or told GitHub not to merge it.
+    /// Someone else told GitHub not to merge it.
     TakenOver,
 }
 
@@ -324,12 +325,6 @@ pub enum Next {
     Again,
     Later,
     Finished,
-}
-
-enum ReviewMode {
-    Ordinary,
-    ChecksPassed,
-    Workflows,
 }
 
 enum Interrupted {
@@ -622,7 +617,21 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             let (label, labels) = (label, issue.labels);
             let event = match self.item(&id)? {
                 None => Event::Admitted { label, labels },
-                Some(item) if wants_round(&item, &label) => Event::Relabelled { label, labels },
+                Some(item) if wants_round(&item, &label) => {
+                    if self.same_words(&item, &issue.title, &issue.body) && !self.used_up(&item) {
+                        match self.decline_label(&id, &item, label, &issue.title, &issue.body) {
+                            Ok(()) => {}
+                            Err(Interrupted::Ledger(error)) => return Err(error),
+                            Err(Interrupted::Failed(failure, _)) => {
+                                if let Fault::Ours(what) = failure.fault {
+                                    self.alerts.fault(what, id.repo());
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    Event::Relabelled { label, labels }
+                }
                 Some(_) => continue,
             };
             self.record(&id, &event)?;
@@ -642,6 +651,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                         && !self.is_turned_down(&item)
                         && item.head.as_ref() != Some(&offer.head);
                     item.offered.is_some()
+                        && !item.used_up
                         && !item.stage.unfinished()
                         && label.is_some_and(|label| base_changed(&offer, &item) || pushed || label != item.label)
                 }
@@ -833,10 +843,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 return self.stop_with_advice(id, item, StopReason::TurnedDown, Some(RETHINK));
             }
             // Asked again about the same commit, another reviewer judges whether the findings are right.
-            if self.is_turned_down(item) && item.turned_down.iter().all(|one| one.head != head) {
+            if !self.can_review(item, head) {
                 return self.stop(id, item, StopReason::TurnedDown);
             }
-            return self.review(id, item, &offer.issue, head, ReviewMode::Ordinary);
+            return self.review(id, item, &offer.issue, head, false);
         }
         let mark = match (&item.base, &item.base_change) {
             (Some(base), Some(change)) => format!("review-{}-{head}-{base}-{change}", item.label),
@@ -867,11 +877,51 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         Ok(Next::Finished)
     }
 
+    fn used_up(&self, item: &Item) -> bool {
+        item.used_up
+            || item.refusals_ever >= self.settings.life_refusals
+            || item.sessions_ever >= self.settings.life_sessions
+    }
+
+    fn same_words(&self, item: &Item, title: &str, body: &str) -> bool {
+        // Older ledgers have no digest. Remember the first request we see before allowing another.
+        self.is_turned_down(item) && item.rejected_words.is_none_or(|known| known == digest(title, body))
+    }
+
+    fn decline_label(
+        &self,
+        id: &ItemId,
+        item: &Item,
+        label: String,
+        title: &str,
+        body: &str,
+    ) -> Result<(), Interrupted> {
+        let mark = format!("unchanged-{label}");
+        let text = "Reviews turned this design down. A new label alone starts no work. Change the issue title or text \
+                    first, then add the label again.";
+        self.comment_once(id, &mark, text)?;
+        let words = Event::RejectedWords {
+            digest: digest(title, body),
+            label,
+        };
+        if item.stage.unfinished() {
+            let why = StopReason::TurnedDown;
+            self.record_both(id, &words, &Event::Stopped { why })?;
+            self.alerts.stopped(&id.to_string(), why);
+        } else {
+            self.record(id, &words)?;
+        }
+        Ok(())
+    }
+
     fn advance(&self, id: &ItemId, item: &Item, missing: bool) -> Result<Next, Interrupted> {
         if missing && (item.stage != Stage::Ready || item.offered.is_some()) {
             return Ok(Next::Again);
         }
         if item.offered.is_some() {
+            if self.used_up(item) {
+                return self.stop(id, item, StopReason::UsedUp);
+            }
             return self.answer(id, item);
         }
         let mut issue = self.hub.issue(id)?;
@@ -914,6 +964,9 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         } else {
             item
         };
+        if self.used_up(item) {
+            return self.stop(id, item, StopReason::UsedUp);
+        }
         if !issue.open || issue.label.as_ref() != Some(&item.label) {
             let why = if issue.open {
                 Cancelled::Unlabelled
@@ -932,13 +985,13 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 self.record(id, &withdrawn)?;
                 return Ok(Next::Finished);
             };
-            // Taken off and put on again, the label asks for another round. The item never leaves our work for that: a
-            // person may merge at any moment, which closes the issue, and then no listing would bring it back.
+            if self.same_words(item, &issue.title, &issue.body) {
+                self.decline_label(id, item, label, &issue.title, &issue.body)?;
+                return Ok(Next::Finished);
+            }
+            // Keep the item in our work. A person may merge at any moment, closing the issue so no listing brings it back.
             let labels = issue.labels;
-            let relabelled = Event::Relabelled { label, labels };
-            let [ended, begun] = self.ledger().record_both(id, [&withdrawn, &relabelled])?;
-            log(id, &withdrawn, &ended);
-            log(id, &relabelled, &begun);
+            self.record_both(id, &withdrawn, &Event::Relabelled { label, labels })?;
             return Ok(Next::Again);
         }
 
@@ -982,14 +1035,13 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 self.record(id, &Event::CheckPassed { head: head.to_owned() })?;
                 Ok(Next::Again)
             }
-            Stage::Reviewing if item.no_change => self.review(id, item, &issue, head, ReviewMode::Ordinary),
+            Stage::Reviewing if item.no_change => self.review(id, item, &issue, head, false),
             Stage::Reviewing => {
                 if pull.is_some_and(|pull| pull.state == PullState::Closed) {
                     return self.stop(id, item, StopReason::TakenOver);
                 }
-                let mode = if self.changes_workflows(id, head)? {
-                    ReviewMode::Workflows
-                } else {
+                let workflows = self.changes_workflows(id, head)?;
+                if !workflows {
                     if !self.publish(id, &issue, head, false)? {
                         return self.stop(id, item, StopReason::TakenOver);
                     }
@@ -1000,11 +1052,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                         }
                         Some(Blocked::Behind) => return self.catch_up(id, item, head),
                         Some(Blocked::Pending) => return Ok(Next::Later),
-                        Some(Blocked::TakenOver) => ReviewMode::Ordinary,
-                        None => ReviewMode::ChecksPassed,
+                        Some(Blocked::TakenOver) | None => {}
                     }
-                };
-                self.review(id, item, &issue, head, mode)
+                }
+                self.review(id, item, &issue, head, workflows)
             }
             Stage::Landing if item.no_change => self.already_done(id, item, head),
             Stage::Landing => {
@@ -1217,19 +1268,19 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 anew: false,
             },
         )?;
-        let mut session = self
+        let session = self
             .workshop
             .write(id, issue, &writer.name, item.findings.as_deref(), allowance.budget);
+        let mut change = self.finish(id, &writer.name, session);
+        drop(allowance);
         // There was room when it began, and there is again now. Asked the same way, it would do the same for the same money.
-        if let (Some(_), Err(failure)) = (&session.work, &mut session.result)
+        if let Err(Interrupted::Failed(failure, Some(_))) = &mut change
             && failure.fault == Fault::Ours(Ours::Disk)
         {
             failure.fault = Fault::Draft(Draft::CheckFailed);
             let why = &failure.detail;
-            failure.detail = format!("The last session was ended before it was done, because {why}. Build less.");
+            failure.detail = format!("{}{why}. Build less.", Fault::DISK_INTERRUPTION);
         }
-        let change = self.finish(id, &writer.name, session);
-        drop(allowance);
         let Change {
             head,
             files,
@@ -1250,17 +1301,9 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         Ok(Next::Again)
     }
 
-    fn review(
-        &self,
-        id: &ItemId,
-        item: &Item,
-        issue: &Issue,
-        head: &str,
-        mode: ReviewMode,
-    ) -> Result<Next, Interrupted> {
-        let skips = self
-            .skips_review(issue)
-            .filter(|_| !matches!(mode, ReviewMode::Workflows));
+    /// `must` says that nothing excuses this change from a review.
+    fn review(&self, id: &ItemId, item: &Item, issue: &Issue, head: &str, must: bool) -> Result<Next, Interrupted> {
+        let skips = self.skips_review(issue).filter(|_| !must);
         let unready = match skips {
             Some(Unreviewed::Label) if issue.offered => {
                 Some("A change with this label needs no review. To ask for one, give it another complexity.".into())
@@ -1285,23 +1328,6 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             let why = StopReason::Unready;
             let mark = format!("unready-{}-{head}", item.label);
             return self.say_stop(id, item, why, &mark, &explain(why, &format!(" {lacks}")));
-        }
-        let patch = if matches!(mode, ReviewMode::ChecksPassed) {
-            self.workshop.patch_id(id, head)?
-        } else {
-            None
-        };
-        if let Some(patch) = &patch
-            && item.approval_for(head, patch).is_some()
-        {
-            self.record(
-                id,
-                &Event::ApprovalKept {
-                    head: head.to_owned(),
-                    patch: patch.clone(),
-                },
-            )?;
-            return Ok(Next::Again);
         }
         let families = match &item.offered {
             Some(families) => Some(families.clone()),
@@ -1376,7 +1402,6 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 self.record(
                     id,
                     &Event::Approved {
-                        patch,
                         head: head.to_owned(),
                         by: reviewer.name.clone(),
                     },
@@ -1389,7 +1414,23 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             ),
             Verdict::Fail { findings } => {
                 let list = findings.iter().map(|f| format!("{}:{}: {}", f.file, f.line, f.problem));
-                failed(Fault::Draft(Draft::ReviewFindings), list.collect::<Vec<_>>().join("\n"))
+                let detail = list.collect::<Vec<_>>().join("\n");
+                let fault = Fault::Draft(Draft::ReviewFindings);
+                if item.offered.is_some() || item.turned_down.len() + 1 < self.settings.review_rounds {
+                    return failed(fault, detail);
+                }
+                // Remember the words the reviewer saw even if the label changes before the next step.
+                let refusal = Event::Failed {
+                    fault,
+                    detail,
+                    agent: Some(reviewer.name.clone()),
+                };
+                let words = Event::RejectedWords {
+                    digest: digest(&issue.title, &issue.body),
+                    label: item.label.clone(),
+                };
+                self.record_both(id, &refusal, &words)?;
+                Ok(Next::Again)
             }
         }
     }
@@ -1397,6 +1438,16 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
     /// Whether this version has had all its reviews.
     fn is_turned_down(&self, item: &Item) -> bool {
         item.turned_down.len() >= self.settings.review_rounds
+    }
+
+    fn can_review(&self, item: &Item, head: &str) -> bool {
+        let same = item.turned_down.iter().filter(|one| one.head == head).count();
+        if !self.is_turned_down(item) {
+            return same < 2;
+        }
+        same == 1
+            && item.turned_down.len() == self.settings.review_rounds
+            && item.turned_down.last().is_some_and(|one| one.head == head)
     }
 
     /// Whether enough other versions have had all their reviews.
@@ -1426,7 +1477,13 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
     fn instead(&self, id: &ItemId, item: &Item) -> Result<&'static str, Interrupted> {
         let needed = VERSIONS - usize::from(self.is_turned_down(item));
         let exhausted = self.rivals_turned_down(id, needed)?;
-        Ok(if exhausted { RETHINK } else { ANEW })
+        Ok(if exhausted {
+            RETHINK
+        } else if self.can_review(item, item.head.as_deref().unwrap_or_default()) {
+            ANEW
+        } else {
+            "Split the work or try a different design in a new pull request."
+        })
     }
 
     fn changes_workflows(&self, id: &ItemId, head: &str) -> Result<bool, Interrupted> {
@@ -1451,10 +1508,12 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         Ok(pushed)
     }
 
-    /// Records what a session used before looking at how it ended.
+    /// Record the outcome with the cost, even if a base change makes the verdict obsolete.
     fn finish<T>(&self, id: &ItemId, agent: &str, session: Session<T>) -> Result<T, Interrupted> {
         let ran = session.work.is_some();
-        if let Some(work) = session.work {
+        if let Some(mut work) = session.work {
+            work.ended
+                .get_or_insert_with(|| !session.result.as_ref().is_err_and(|failure| failure.fault.cut_short()));
             self.record(id, &Event::Worked(work))?;
         }
         if session.result.is_ok() {
@@ -1585,14 +1644,6 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 };
                 let did = if item.no_change { "Found" } else { "Written" };
                 let writers = writers.join(" and ");
-                if let Some(read) = &item.approval
-                    && item.head.as_ref() != Some(&read.head)
-                {
-                    return format!(
-                        "{did} by {writers}. {reviewer}, from {kin}, reviewed and passed {}. The change is the same.",
-                        read.head
-                    );
-                }
                 format!("{did} by {writers}. Reviewed and passed by {reviewer}, from {kin}.")
             }
             Some(Review::Skipped(Unreviewed::Label)) => "Not reviewed. The issue's label says it needs none.".into(),
@@ -1682,6 +1733,13 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
     ) -> Result<Next, Interrupted> {
         if !self.let_go(id, item)? {
             return Ok(Next::Again);
+        }
+        if why == StopReason::UsedUp {
+            let counts = format!(
+                "{} refused reviews and {} sessions",
+                item.refusals_ever, item.sessions_ever
+            );
+            return self.say_stop(id, item, why, "used-up", &explain(why, &counts));
         }
         let findings = if why == StopReason::ContentRefused {
             item.content_refused
@@ -1793,6 +1851,13 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         Ok(item)
     }
 
+    fn record_both(&self, id: &ItemId, first: &Event, second: &Event) -> Result<(), ledger::Error> {
+        let [one, two] = self.ledger().record_both(id, [first, second])?;
+        log(id, first, &one);
+        log(id, second, &two);
+        Ok(())
+    }
+
     fn ledger(&self) -> MutexGuard<'_, Ledger> {
         lock(&self.ledger)
     }
@@ -1824,9 +1889,13 @@ fn refused(reason: &str) -> &str {
     }
 }
 
+fn digest(title: &str, body: &str) -> [u8; 32] {
+    Sha256::digest(shipru_core::spec::words(title, body)).into()
+}
+
 fn wants_round(item: &Item, label: &str) -> bool {
     // One that was closed, or named another repository for a while, is wanted again as soon as it is listed.
-    !item.stage.unfinished() && (item.stage == Stage::Withdrawn || item.label != label)
+    !item.used_up && !item.stage.unfinished() && (item.stage == Stage::Withdrawn || item.label != label)
 }
 
 fn base_changed(offer: &Offer, item: &Item) -> bool {
@@ -1872,15 +1941,23 @@ const ANEW: &str = "Reviews turned this version down as often as they may, so an
 
 fn explain(why: StopReason, last: &str) -> String {
     let (what, next) = match why {
+        StopReason::UsedUp => {
+            return format!(
+                "Shipru stopped after {last}. Adding the label again won't help. Split the work, take another \
+                 approach in a new issue, or close it."
+            );
+        }
         StopReason::OutOfAttempts => ("every draft failed", "Make the issue clearer or smaller"),
         StopReason::Unwritable => (
             "two writers in a row changed nothing and said why",
             "Answer them in the issue, or take out what can't be done without a person",
         ),
-        StopReason::TurnedDown => (
-            "reviews turned this change down as often as they may",
-            "First find what in the issue led there, and write a simpler design into it or split it",
-        ),
+        StopReason::TurnedDown => {
+            return format!(
+                "Shipru stopped because reviews turned this design down.{last}\n\nSplit the work or change the issue title \
+                 or text before adding the label again."
+            );
+        }
         StopReason::NoAgent => (
             "no agent in the settings may write it and have it reviewed",
             "Change the settings",

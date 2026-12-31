@@ -421,7 +421,6 @@ fn with_checks(
         json!({ "statusCheckRollup": { "contexts": { "nodes": [check], "pageInfo": { "hasNextPage": false } } } })
     });
     node["baseRefOid"] = json!("base");
-    node["baseRefName"] = json!("main");
     let setup = Setup::new(
         SignIn::Token("t".into()),
         Box::new(move |what, body| match what {
@@ -474,8 +473,7 @@ fn lint(pages: Vec<(&'static str, Value)>) -> Option<Blocked> {
         { "type": "required_status_checks", "parameters": { "required_status_checks": checks } },
         { "type": "workflows" },
     ]);
-    let node = json!({ "mergeable": "MERGEABLE", "mergeStateStatus": "BLOCKED" });
-    with_checks(node, pages, ["SUCCESS"; 2], rules).unwrap()
+    with_checks(json!({ "mergeable": "MERGEABLE" }), pages, ["SUCCESS"; 2], rules).unwrap()
 }
 
 #[test]

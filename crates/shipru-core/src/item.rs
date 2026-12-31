@@ -151,14 +151,6 @@ impl Stage {
     }
 }
 
-/// The last approval of this draft, before any number of Shipru's catch-ups.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Approval {
-    pub head: String,
-    pub patch: String,
-    pub by: String,
-}
-
 /// Where an item is, computed only from its events.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
@@ -170,6 +162,12 @@ pub struct Item {
     pub base: Option<String>,
     pub base_change: Option<String>,
     pub off_default: bool,
+    pub refusals_ever: u32,
+    pub sessions_ever: u32,
+    pub used_up: bool,
+    pub rejected_words: Option<[u8; 32]>,
+    /// A failure immediately after Worked tells us whether that session was cut short.
+    old_work: bool,
     /// Drafts of this version that failed since the issue was last labelled.
     pub failed_drafts: u32,
     /// Drafts in a row that changed nothing without claiming the work was done.
@@ -202,7 +200,6 @@ pub struct Item {
     pub content_refused: Option<String>,
     /// Who reviewed `head`, or why nobody did. It passed, unless an offered one has `findings`.
     pub review: Option<Review>,
-    pub approval: Option<Approval>,
     /// The current landing commit needs a person to merge it.
     pub waits_for_person: bool,
     /// Shipru asked GitHub to merge `head`.
@@ -240,13 +237,6 @@ pub struct Illegal {
 }
 
 impl Item {
-    /// Only CaughtUp can change the commit without losing the approval.
-    pub fn approval_for(&self, head: &str, patch: &str) -> Option<&Approval> {
-        self.approval
-            .as_ref()
-            .filter(|read| !patch.is_empty() && read.head != head && read.patch == patch)
-    }
-
     /// The reviews that turned a pull request down and whose findings its author got. One that ended after a push didn't.
     fn heard(&self) -> Vec<TurnedDown> {
         let mut all = self.turned_down.clone();
@@ -271,6 +261,28 @@ impl Item {
 
     /// What an item becomes. `None` is an issue the ledger has never seen.
     pub fn after(before: Option<&Self>, event: &Event, at: u64) -> Result<Self, Illegal> {
+        let mut item = Self::advance(before, event, at)?;
+        item.old_work = matches!(event, Event::Worked(work) if work.ended.is_none());
+        match event {
+            Event::Worked(work) if work.ended != Some(false) => item.sessions_ever += 1,
+            Event::Failed {
+                fault: Fault::Draft(Draft::ReviewFindings),
+                ..
+            } => item.refusals_ever += 1,
+            Event::Failed { fault, detail, .. }
+                if before.is_some_and(|item| item.old_work)
+                    && (fault.cut_short()
+                        || (*fault == Fault::Draft(Draft::CheckFailed)
+                            && detail.starts_with(Fault::DISK_INTERRUPTION))) =>
+            {
+                item.sessions_ever -= 1;
+            }
+            _ => {}
+        }
+        Ok(item)
+    }
+
+    fn advance(before: Option<&Self>, event: &Event, at: u64) -> Result<Self, Illegal> {
         let illegal = || Illegal {
             stage: before.map(|item| item.stage),
             event: match event {
@@ -285,6 +297,11 @@ impl Item {
             base: None,
             base_change: None,
             off_default: false,
+            refusals_ever: before.map_or(0, |item| item.refusals_ever),
+            sessions_ever: before.map_or(0, |item| item.sessions_ever),
+            used_up: before.is_some_and(|item| item.used_up),
+            rejected_words: None,
+            old_work: false,
             failed_drafts: 0,
             empty_drafts: 0,
             refused_drafts: 0,
@@ -300,7 +317,6 @@ impl Item {
             last_review: None,
             content_refused: None,
             review: None,
-            approval: None,
             waits_for_person: false,
             asked: false,
             told: None,
@@ -327,10 +343,7 @@ impl Item {
                     off_default: *off_default,
                     head: Some(head.clone()),
                     pending: before.and_then(|item| item.pending),
-                    turned_down: before
-                        .filter(|item| !item.base_changed(base.as_deref(), base_change.as_deref(), *off_default))
-                        .map(Self::heard)
-                        .unwrap_or_default(),
+                    turned_down: before.map(Self::heard).unwrap_or_default(),
                     ..new(Stage::Reviewing, label)
                 }),
             };
@@ -385,7 +398,6 @@ impl Item {
                 no_verdict: BTreeMap::new(),
                 last_review: None,
                 content_refused: None,
-                approval: None,
                 review: None,
                 asked: false,
                 told: None,
@@ -403,25 +415,12 @@ impl Item {
                 ..to(Stage::Checking)
             }),
             (Stage::Checking, Event::CheckPassed { head }) if same_head(head) => Ok(to(Stage::Reviewing)),
-            (Stage::Reviewing, Event::Approved { head, by, patch }) if same_head(head) => Ok(Self {
-                approval: patch.as_ref().map(|patch| Approval {
-                    head: head.clone(),
-                    patch: patch.clone(),
-                    by: by.clone(),
-                }),
+            (Stage::Reviewing, Event::Approved { head, by }) if same_head(head) => Ok(Self {
                 review: Some(Review::By(by.clone())),
                 turned_down: vec![],
                 ..to(Stage::Landing)
             }),
-            (Stage::Reviewing, Event::ApprovalKept { head, patch }) if same_head(head) => {
-                let approval = item.approval_for(head, patch).ok_or_else(illegal)?;
-                Ok(Self {
-                    review: Some(Review::By(approval.by.clone())),
-                    ..to(Stage::Landing)
-                })
-            }
             (Stage::Reviewing, Event::ReviewSkipped { head, why }) if same_head(head) => Ok(Self {
-                approval: None,
                 review: Some(Review::Skipped(*why)),
                 ..to(Stage::Landing)
             }),
@@ -502,7 +501,6 @@ impl Item {
                         *failure = (at, failure.1 + 1);
                     }
                     Self {
-                        approval: None,
                         no_verdict,
                         last_review: Some(at),
                         content_refused: (*fault == Fault::Ours(Ours::ContentRefused)).then(|| detail.clone()),
@@ -525,7 +523,6 @@ impl Item {
                             _ => 0,
                         },
                         excused: item.excused.iter().copied().chain(excused).collect(),
-                        approval: None,
                         writer: None,
                         head: None,
                         turned_down: match what {
@@ -547,7 +544,23 @@ impl Item {
                 (_, Fault::Ours(_)) => item.clone(),
                 (_, Fault::Issue(_)) => to(Stage::Stopped),
             }),
-            (stage, Event::Stopped { .. }) if stage.unfinished() => Ok(to(Stage::Stopped)),
+            (stage, Event::Stopped { why }) if stage.unfinished() => Ok(Self {
+                used_up: *why == crate::StopReason::UsedUp || item.used_up,
+                ..to(Stage::Stopped)
+            }),
+            (stage, Event::RejectedWords { digest, label })
+                if item.offered.is_none() && !item.turned_down.is_empty() =>
+            {
+                Ok(Self {
+                    rejected_words: Some(*digest),
+                    label: label.clone(),
+                    ..to(if stage == Stage::Withdrawn {
+                        Stage::Stopped
+                    } else {
+                        stage
+                    })
+                })
+            }
             (stage, Event::Withdrawn { .. }) if stage.unfinished() || stage == Stage::Stopped => {
                 Ok(to(Stage::Withdrawn))
             }
@@ -672,7 +685,6 @@ mod tests {
         let approved_another = with(
             until_reviewing(),
             [Event::Approved {
-                patch: None,
                 head: "b".into(),
                 by: "two".into(),
             }],
@@ -683,7 +695,6 @@ mod tests {
             until_reviewing(),
             [
                 Event::Approved {
-                    patch: None,
                     head: "a".into(),
                     by: "two".into(),
                 },
@@ -851,8 +862,7 @@ mod tests {
             3 => head().prop_map(|h| committed(&h)),
             2 => head().prop_map(|head| Event::CaughtUp { head }),
             3 => head().prop_map(|head| Event::CheckPassed { head }),
-            3 => head().prop_map(|head| Event::Approved { head, by: "two".into(), patch: Some("a".into()) }),
-            1 => head().prop_map(|head| Event::ApprovalKept { head, patch: "a".into() }),
+            3 => head().prop_map(|head| Event::Approved { head, by: "two".into() }),
             1 => head().prop_map(|head| Event::ReviewSkipped { head, why: Unreviewed::Label }),
             2 => head().prop_map(|head| Event::Merged { head, commit: "m".into(), by: MergedBy::Shipru }),
             1 => fault.prop_map(failed),
@@ -874,7 +884,7 @@ mod tests {
                 match event {
                     Event::Committed { head, .. } | Event::CaughtUp { head } => (written, checked, passed) = (Some(head.clone()), false, false),
                     Event::CheckPassed { .. } => checked = true,
-                    Event::Approved { .. } | Event::ApprovalKept { .. } | Event::ReviewSkipped { .. } => passed = true,
+                    Event::Approved { .. } | Event::ReviewSkipped { .. } => passed = true,
                     Event::Failed { fault: Fault::Draft(_), .. } | Event::Relabelled { .. } => written = None,
                     Event::Merged { head, .. } => prop_assert!(checked && passed && written.as_ref() == Some(head)),
                     _ => {}

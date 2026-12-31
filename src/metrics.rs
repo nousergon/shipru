@@ -39,6 +39,9 @@ pub struct Round {
     pub stage: Stage,
     pub waits_for_person: bool,
     pub why: Option<StopReason>,
+    pub refusals_ever: u32,
+    pub sessions_ever: u32,
+    pub used_up: bool,
     /// What keeps it from going on, and how often in a row it did. It is our fault, not the item's.
     pub trouble: Option<Ours>,
     pub tries: u32,
@@ -63,7 +66,6 @@ pub struct Round {
     pub sessions: Vec<Work>,
     /// Every review that ended with a verdict, in order.
     pub reviews: Vec<Reviewed>,
-    pub approvals_kept: u32,
     /// The reviewer awaiting a verdict.
     #[serde(skip)]
     judge: Option<String>,
@@ -158,8 +160,6 @@ pub struct Total {
     pub already_done: u32,
     /// Other people's pull requests that got a review. They are in no other number here but the faults of ours and `used`.
     pub reviewed: u32,
-    /// Checked commits that kept the approval of an earlier commit.
-    pub approvals_kept: u32,
     pub stopped: u32,
     pub withdrawn: u32,
     pub unfinished: u32,
@@ -297,7 +297,6 @@ fn land_the_round_of(head: &str, rounds: &mut Vec<Round>) {
         landed.drafts += round.drafts;
         landed.redone |= round.redone;
         landed.sessions.extend(round.sessions);
-        landed.approvals_kept += round.approvals_kept;
         landed.reviews.extend(round.reviews);
         for failed in round.failures {
             landed.faults.add(failed.fault);
@@ -322,6 +321,9 @@ impl Round {
             pull: entry.after.offered.as_ref().map(|_| entry.id.number()),
             stage: entry.after.stage,
             why: None,
+            refusals_ever: 0,
+            sessions_ever: 0,
+            used_up: false,
             trouble: None,
             tries: 0,
             unaided: false,
@@ -337,7 +339,6 @@ impl Round {
             failures: vec![],
             sessions: vec![],
             reviews: vec![],
-            approvals_kept: 0,
             judge: None,
             draft_began: None,
             versions: vec![],
@@ -375,6 +376,9 @@ impl Round {
 
     fn note(&mut self, entry: &Entry, until: u64) {
         self.waits_for_person = entry.after.waits_for_person;
+        self.refusals_ever = entry.after.refusals_ever;
+        self.sessions_ever = entry.after.sessions_ever;
+        self.used_up = entry.after.used_up;
         let stage = entry.after.stage;
         let before = std::mem::replace(&mut self.stage, stage);
         if stage == Stage::Reviewing {
@@ -446,7 +450,6 @@ impl Round {
                 self.sessions.push(work.clone());
             }
             Event::Offered { .. } => self.judge = None,
-            Event::ApprovalKept { .. } => self.approvals_kept += 1,
             Event::Approved { .. } => self.verdict(entry, None),
             Event::Failed { fault, detail, agent } => {
                 if *fault == Fault::Draft(Draft::ReviewFindings) {
@@ -681,7 +684,6 @@ fn total(rounds: &[Round], now: u64) -> Total {
     let mut waits = vec![];
     for round in rounds {
         round.sessions.iter().for_each(|work| total.used.add(work));
-        total.approvals_kept += round.approvals_kept;
         total.faults.ours += round.faults.ours;
         if round.offered {
             total.reviewed += u32::from(round.stage == Stage::Reviewed);
@@ -767,6 +769,7 @@ mod tests {
 
     fn work(role: Role, model: &str, cost: Option<u64>) -> Event {
         Event::Worked(Work {
+            ended: None,
             role,
             agent: Agent {
                 name: "a".into(),
@@ -1007,7 +1010,6 @@ mod tests {
                 committed(second),
                 Event::CheckPassed { head: second.into() },
                 Event::Approved {
-                    patch: None,
                     head: second.into(),
                     by: "x".into(),
                 },
@@ -1023,7 +1025,6 @@ mod tests {
             anew: true,
         };
         let approved = Event::Approved {
-            patch: None,
             head: "b".into(),
             by: "x".into(),
         };
@@ -1042,7 +1043,6 @@ mod tests {
         let json = |events: &[Event]| serde_json::to_value(Metrics::of(&entries("o/r#1", events), 0, 9000)).unwrap();
         assert_eq!(json(&events)["rounds"][0].get("began"), Some(&serde_json::Value::Null));
         let approved = |head: &str| Event::Approved {
-            patch: None,
             head: head.into(),
             by: "x".into(),
         };
@@ -1100,7 +1100,6 @@ mod tests {
             Event::CheckPassed { head: "b".into() },
             work(Role::Reviewer, "strict", None),
             Event::Approved {
-                patch: None,
                 head: "b".into(),
                 by: "x".into(),
             },
@@ -1160,7 +1159,6 @@ mod tests {
             files: vec![],
         };
         let approved = Event::Approved {
-            patch: None,
             head: "a".into(),
             by: "a".into(),
         };
@@ -1210,14 +1208,12 @@ mod tests {
                 Event::CheckPassed { head: "b".into() },
                 work(Role::Reviewer, "cheap", Some(1)),
                 Event::Approved {
-                    patch: None,
                     head: "b".into(),
                     by: "x".into(),
                 },
                 Event::CaughtUp { head: "b+".into() },
                 Event::CheckPassed { head: "b+".into() },
                 Event::Approved {
-                    patch: None,
                     head: "b+".into(),
                     by: "x".into(),
                 },

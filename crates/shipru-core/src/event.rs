@@ -10,6 +10,8 @@ pub enum Event {
     Admitted { label: String, labels: Vec<String> },
     /// The label was put on again, whatever happened before.
     Relabelled { label: String, labels: Vec<String> },
+    /// The title and body turned down by reviews, or a new label asking for the same work.
+    RejectedWords { digest: [u8; 32], label: String },
     /// Somebody asks for a review of a pull request that Shipru didn't open. It comes again if its commit changes first.
     Offered {
         label: String,
@@ -55,18 +57,11 @@ pub enum Event {
     /// The project's check passed on this commit.
     CheckPassed { head: String },
     /// A reviewer passed this commit.
-    Approved {
-        head: String,
-        by: String,
-        /// Older approvals and reviews without a reusable patch have none.
-        #[serde(default)]
-        patch: Option<String>,
-    },
-    /// Only Shipru's catch-ups separate this checked commit from the one the reviewer read.
-    ApprovalKept { head: String, patch: String },
+    Approved { head: String, by: String },
     /// The user's settings ask for no review of this commit.
     ReviewSkipped { head: String, why: Unreviewed },
-    /// The newest code was merged in by Shipru. The new commit must pass the checks again.
+    /// The newest code was merged into a reviewed change, because GitHub takes only changes that have it.
+    /// It is a new commit, so it is checked and reviewed again.
     CaughtUp { head: String },
     /// Whether this commit needs a person to merge it changed.
     MergeWait { head: String, waits_for_person: bool },
@@ -150,6 +145,8 @@ pub enum StopReason {
     Unwritable,
     /// Too many reviews in a row turned it down, and for Shipru's own work also the version that replaced it.
     TurnedDown,
+    /// A lifetime limit on refusals or sessions was reached.
+    UsedUp,
     /// No configured agent may take it.
     NoAgent,
     /// Every reviewer was asked and none gave a verdict.
@@ -197,6 +194,9 @@ pub struct Agent {
 /// One agent session. `None` means the agent did not say, which is never zero.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Work {
+    /// Whether the session ended by itself. Older ledgers only have the following failure to tell us.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<bool>,
     pub role: Role,
     pub agent: Agent,
     /// A hash of the instructions it was given.

@@ -538,10 +538,6 @@ impl<S: Source> Workshop for Shop<S> {
         }))
     }
 
-    fn patch_id(&self, id: &ItemId, head: &str) -> Result<Option<String>, Trouble> {
-        self.repo(id)?.patch_id(head)
-    }
-
     fn changes_workflows(&self, id: &ItemId, head: &str) -> Result<bool, Failure> {
         let (repo, default) = self.update(id)?;
         Ok(!repo.workflows(&default, head)?.is_empty())
@@ -1069,6 +1065,7 @@ impl<S: Source> Shop<S> {
             ..
         } = heard;
         let work = Work {
+            ended: Some(heard.ended),
             role,
             agent: shipru_core::Agent {
                 name: name.to_owned(),

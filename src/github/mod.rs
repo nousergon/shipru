@@ -150,7 +150,7 @@ const CHECKS: &str = "
 query($pull: ID!, $after: String) {
   viewer { login }
   node(id: $pull) { ... on PullRequest {
-    mergeable mergeStateStatus baseRefOid baseRefName
+    mergeable mergeStateStatus baseRefOid
     latestOpinionatedReviews(first: 50, writersOnly: true) { nodes {
       state body commit { oid } author { login } comments(first: 50) { nodes { path line body } }
     } }
@@ -1004,11 +1004,11 @@ impl Hub for &Github {
             if pull["mergeable"] != "MERGEABLE" {
                 return Ok(Some(Blocked::Pending));
             }
-            let (default, rules) = self.rules(id.repo())?;
+            let (_, rules) = self.rules(id.repo())?;
             if !rules.passed(&checks) {
                 return Ok(Some(Blocked::Pending));
             }
-            return after_checks(pull, &default);
+            return Ok((pull["mergeStateStatus"] == "BEHIND").then_some(Blocked::Behind));
         }
         let (owner, name) = id.repo().split_once('/').unwrap_or_default();
         let asked = json!({ "owner": owner, "name": name, "base": pull["baseRefOid"] });
@@ -1435,21 +1435,6 @@ impl Check {
     }
 }
 
-/// The patch and the rules are both for the default branch. Someone else may have changed the target.
-fn after_checks(pull: &Value, default: &str) -> Result<Option<Blocked>, Trouble> {
-    let base = pull["baseRefName"].as_str().ok_or_else(incomplete_checks)?;
-    if base != default {
-        return Ok(Some(Blocked::TakenOver));
-    }
-    match pull["mergeStateStatus"].as_str() {
-        Some("BEHIND") => Ok(Some(Blocked::Behind)),
-        Some("UNKNOWN" | "DIRTY") => Ok(Some(Blocked::Pending)),
-        // The verdict itself may be the last required check.
-        Some("BLOCKED" | "CLEAN" | "HAS_HOOKS" | "UNSTABLE" | "DRAFT") => Ok(None),
-        _ => Err(incomplete_checks()),
-    }
-}
-
 fn incomplete_checks() -> Trouble {
     trouble(Ours::Unreachable, "GitHub returned incomplete checks".into())
 }
@@ -1483,24 +1468,6 @@ mod tests {
             assert_eq!(error.what, Ours::Unreachable);
         }
         assert_eq!(pull_number(Some(9)).unwrap(), 9);
-    }
-
-    #[test]
-    fn a_retargeted_pull_request_keeps_the_default_branch_approval() {
-        let pull = json!({ "baseRefName": "release", "mergeStateStatus": "CLEAN" });
-        assert_eq!(after_checks(&pull, "main").unwrap(), Some(Blocked::TakenOver));
-        assert_eq!(after_checks(&pull, "release").unwrap(), None);
-        assert!(after_checks(&json!({}), "main").is_err());
-    }
-
-    #[test]
-    fn an_unknown_merge_state_counts_as_caught_up() {
-        let mut pull = json!({ "baseRefName": "main" });
-        assert!(after_checks(&pull, "main").is_err());
-        pull["mergeStateStatus"] = json!("UNKNOWN");
-        assert_eq!(after_checks(&pull, "main").unwrap(), Some(Blocked::Pending));
-        pull["mergeStateStatus"] = json!("BEHIND");
-        assert_eq!(after_checks(&pull, "main").unwrap(), Some(Blocked::Behind));
     }
 
     #[test]

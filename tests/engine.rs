@@ -83,7 +83,6 @@ struct State {
     before: Option<String>,
     /// How often a draft finds newer code to take in.
     moved: u32,
-    changed_context: bool,
     /// What each session was allowed to cost, and how many must have begun before the first one ends.
     budgets: Vec<Option<u64>>,
     together: usize,
@@ -368,10 +367,6 @@ impl Workshop for &World {
         self.call(|s| s.wrote.clear());
         Ok(true)
     }
-    fn patch_id(&self, _: &ItemId, head: &str) -> Result<Option<String>, Trouble> {
-        let changed = self.state().changed_context && head.ends_with('+');
-        Ok(Some(if changed { "new context" } else { "same patch" }.into()))
-    }
     fn changes_workflows(&self, _: &ItemId, _: &str) -> Result<bool, Failure> {
         Ok(self.call(|s| s.held.iter().any(|file| file.starts_with(".github/workflows"))))
     }
@@ -450,6 +445,7 @@ impl Workshop for &World {
 
 fn work(name: &str, role: Role) -> Work {
     Work {
+        ended: None,
         role,
         agent: shipru_core::Agent {
             name: name.into(),
@@ -488,6 +484,8 @@ fn settings() -> Settings {
         unreviewed_labels: vec!["small".into()],
         attempts: 2,
         review_rounds: 2,
+        life_refusals: 4,
+        life_sessions: 40,
         finished_a_day: None,
         pause_file: PathBuf::new(),
         land: vec!["acme/app".into()],
@@ -602,6 +600,15 @@ impl Setup {
             }
         }
         panic!("it never settles");
+    }
+
+    fn old_work(&self) {
+        let db = rusqlite::Connection::open(self.dir.path().join("shipru.db")).unwrap();
+        db.execute_batch(
+            "DROP TRIGGER entry_is_never_changed;
+             UPDATE entry SET event = json_remove(event, '$.ended') WHERE kind = 'worked';",
+        )
+        .unwrap();
     }
 
     fn age(&self, id: &ItemId, hours: i64) {
@@ -1007,6 +1014,23 @@ fn a_refused_draft_of_our_own_stops_with_the_reason() {
 }
 
 #[test]
+fn retargeting_a_pull_request_charges_an_interrupted_review_to_the_item() {
+    let setup = Setup::new();
+    {
+        let mut state = setup.world.state();
+        state.issues.clear();
+        state.offer = Some(offer("p1", "1"));
+        let mut changed = offer("p1", "1");
+        changed.base_change = Some("again".into());
+        state.pushed = Some(changed);
+        state.reviews.push(Err(ours(Ours::Interrupted)));
+    }
+    setup.drive();
+    assert_eq!(setup.world.state().asked.len(), 2);
+    assert_eq!(setup.item().sessions_ever, 1);
+}
+
+#[test]
 fn a_corrected_base_branch_gets_its_review() {
     let setup = Setup::new();
     let mut wrong = offer("p1", "1");
@@ -1245,6 +1269,7 @@ fn a_draft_that_reviews_turned_down_twice_is_paid_for_again_before_anyone_though
         assert!(setup.world.state().comments[0].contains("a:3: b\na:3: c"));
 
         // The next version hears of both, builds on nothing of theirs, and so everyone else may review it.
+        setup.world.state().issues.get_mut(&id()).unwrap().title = "A simpler design".into();
         setup.world.state().issues.get_mut(&id()).unwrap().label = Some("2".into());
         setup.drive();
         assert_eq!(setup.item().stage, Stage::Landed);
@@ -1269,6 +1294,7 @@ fn a_new_round_builds_on_the_rejected_draft_because_its_author_was_faster_than_t
         if !crashed || setup.world.state().asked.len() < 4 || setup.item().stage != Stage::Ready {
             return false;
         }
+        setup.world.state().issues.get_mut(&id()).unwrap().title = "A simpler design".into();
         setup.world.state().issues.get_mut(&id()).unwrap().label = Some("2".into());
         setup.drive();
         assert_eq!(setup.item().stage, Stage::Landed);
@@ -1279,8 +1305,102 @@ fn a_new_round_builds_on_the_rejected_draft_because_its_author_was_faster_than_t
 }
 
 #[test]
-fn a_pull_request_that_was_turned_down_twice_is_reviewed_for_ever_or_a_wrong_finding_stands() {
+fn the_same_words_buy_another_round_after_two_refusals() {
+    for before_stop in [true, false] {
+        let setup = Setup::new();
+        setup.world.state().reviews = vec![fail("c"), fail("b")];
+        if before_stop {
+            let engine = setup.engine();
+            engine.admit().unwrap();
+            while setup.world.state().asked.len() < 4 {
+                assert_eq!(engine.step(&id()).unwrap(), Next::Again);
+            }
+        } else {
+            setup.drive();
+        }
+        setup.world.state().issues.get_mut(&id()).unwrap().label = Some("2".into());
+        setup.drive();
+        setup.drive();
+        assert_eq!(setup.item().stage, Stage::Stopped);
+        let state = setup.world.state();
+        assert_eq!(state.asked.len(), 4);
+        assert_eq!(state.comments.len(), if before_stop { 1 } else { 2 });
+        assert!(state.comments.last().unwrap().contains("title or text"));
+    }
+}
+
+#[test]
+fn a_third_design_starts_after_four_refusals() {
     let setup = Setup::new();
+    for label in ["1", "2", "3"] {
+        {
+            let mut state = setup.world.state();
+            let issue = state.issues.get_mut(&id()).unwrap();
+            issue.label = Some(label.into());
+            issue.body.push_str(label);
+            state.reviews = vec![fail("c"), fail("b")];
+        }
+        setup.drive();
+    }
+    assert!(setup.item().used_up);
+    let state = setup.world.state();
+    assert_eq!(state.asked.len(), 8);
+    assert_eq!(state.comments.len(), 2);
+    assert!(state.comments[1].contains("4 refused reviews and 8 sessions"));
+    let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+    let entries = reader.entries().unwrap();
+    let metrics = shipru::metrics::Metrics::of(&entries, 0, entries.last().unwrap().at);
+    let rounds = metrics.rounds;
+    assert_eq!(rounds.len(), 2);
+    assert_eq!(
+        (rounds[0].refusals_ever, rounds[0].sessions_ever, rounds[0].used_up),
+        (2, 4, false)
+    );
+    assert_eq!(
+        (rounds[1].refusals_ever, rounds[1].sessions_ever, rounds[1].used_up),
+        (4, 8, true)
+    );
+    assert_eq!(rounds[1].why, Some(StopReason::UsedUp));
+}
+
+#[test]
+fn five_restarts_use_up_the_session_limit() {
+    let mut setup = Setup::new();
+    setup.settings.life_sessions = 1;
+    for _ in 0..5 {
+        setup.world.state().writes.push(ours(Ours::Interrupted));
+        let engine = setup.engine();
+        engine.admit().unwrap();
+        engine.step(&id()).unwrap();
+    }
+    setup.old_work();
+    let item = setup.item();
+    assert_eq!((item.refusals_ever, item.sessions_ever), (0, 0));
+    setup.drive();
+    assert!(setup.item().used_up);
+    assert_eq!(setup.world.state().asked.len(), 6);
+}
+
+#[test]
+fn a_higher_round_limit_buys_a_third_opinion_on_the_same_commit() {
+    let mut setup = Setup::new();
+    setup.settings.review_rounds = 3;
+    setup.world.state().issues.clear();
+    for label in ["1", "2", "3"] {
+        let mut request = offer("p1", label);
+        request.families = vec!["other".into()];
+        setup.world.state().offer = Some(request);
+        setup.world.state().reviews = vec![fail("wrong")];
+        setup.drive();
+    }
+    assert_eq!(setup.world.state().asked, ["one reviews p1", "two reviews p1"]);
+    assert_eq!(setup.item().stage, Stage::Stopped);
+}
+
+#[test]
+fn a_pull_request_that_was_turned_down_twice_is_reviewed_for_ever_or_a_wrong_finding_stands() {
+    let mut setup = Setup::new();
+    setup.settings.reviewers.push(agent("four", "yellow"));
     setup.world.state().issues.clear();
     let ask = |head: &str, label: &str, reviews: Vec<Result<Verdict, Failure>>| {
         let mut offer = offer(head, label);
@@ -1306,7 +1426,14 @@ fn a_pull_request_that_was_turned_down_twice_is_reviewed_for_ever_or_a_wrong_fin
     let (asked, _) = ask("p2", "3", vec![fail("c")]);
     assert_eq!(asked, "three reviews p2");
     let (asked, told) = ask("p2", "4", vec![]);
-    assert!(asked.is_empty() && told.contains("no further review"), "nobody is left");
+    assert!(
+        asked.is_empty() && told.contains("no further review"),
+        "a third reviewer was available"
+    );
+    setup.world.state().offer.as_mut().unwrap().base_change = Some("retargeted".into());
+    setup.drive();
+    assert_eq!(setup.world.state().asked.len(), 3);
+    assert_eq!(setup.item().refusals_ever, 3);
 
     let setup = Setup::new();
     setup.world.state().issues.clear();
@@ -1323,6 +1450,11 @@ fn a_pull_request_that_was_turned_down_twice_is_reviewed_for_ever_or_a_wrong_fin
         setup.drive();
         assert_eq!(setup.world.state().asked.last().unwrap(), asked);
     }
+    // Replay a ledger from before Worked said how the session ended.
+    setup.old_work();
+    let item = setup.item();
+    assert_eq!(item.turned_down.len(), 1);
+    assert_eq!((item.refusals_ever, item.sessions_ever), (3, 4));
 }
 
 #[test]
@@ -1996,6 +2128,7 @@ fn a_build_that_fills_the_disk_is_paid_for_again_and_again() {
     setup.world.state().writes = vec![ours(Ours::Disk); 9];
     setup.drive();
     assert_eq!((setup.item().stage, setup.item().failed_drafts), (Stage::Stopped, 2));
+    assert_eq!(setup.item().sessions_ever, 0);
     assert!(setup.world.state().asked[1].ends_with("because down. Build less.\")"));
 }
 
@@ -2005,6 +2138,7 @@ fn an_empty_account_costs_the_issue_a_try_or_needs_a_person_after_the_top_up() {
     setup.world.state().writes = vec![ours(Ours::Unpaid), ours(Ours::Unpaid)];
     setup.drive();
     assert_eq!((setup.item().stage, setup.item().failed_drafts), (Stage::Drafting, 0));
+    assert_eq!(setup.item().sessions_ever, 0);
     // The next look comes by itself, after at most an hour.
     setup.drive();
     assert_eq!((setup.item().stage, setup.item().failed_drafts), (Stage::Landed, 0));
@@ -2434,9 +2568,11 @@ fn shutdown_loses_a_finished_draft_or_starts_another() {
     let setup = shutdown_during_draft(Duration::from_secs(60), Duration::from_millis(10));
     assert_eq!(setup.item().head.as_deref(), Some("c1"));
     assert_eq!(setup.item().stage, Stage::Checking);
+    assert_eq!(setup.item().sessions_ever, 1);
 }
 
 fn assert_interrupted(setup: &Setup) {
+    assert_eq!(setup.item().sessions_ever, 0);
     let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
     let entries = reader.entries().unwrap();
     assert!(entries.iter().any(|entry| matches!(entry.event, Event::Worked(_))));
@@ -2714,14 +2850,11 @@ fn unfinished_checks_cost_a_review_or_call_off_a_merge() {
 }
 
 #[test]
-fn an_approval_is_paid_for_again_after_an_unrelated_change() {
+fn a_repository_that_wants_the_newest_code_waits_for_ever_or_gets_code_nobody_reviewed() {
     let setup = Setup::new();
     setup.until_reviewed();
     setup.world.state().blocked = vec![Blocked::Behind];
     setup.world.state().moved = 1;
-    assert_eq!(setup.engine().step(&id()).unwrap(), Next::Again);
-    // Reopen the ledger after keeping the approval, before publishing the verdict.
-    setup.until_reviewed();
     setup.drive();
     let state = setup.world.state();
     assert_eq!(
@@ -2735,97 +2868,9 @@ fn an_approval_is_paid_for_again_after_an_unrelated_change() {
             "merge c1+"
         ]
     );
-    assert_eq!(state.asked[1..], ["two reviews c1"]);
-    assert!(state.verdicts["c1+"].contains("passed c1. The change is the same"));
+    assert_eq!(state.asked.len(), 3, "{:?}", state.asked);
     drop(state);
     assert_eq!(setup.item().stage, Stage::Landed);
-    assert_eq!(approvals_kept(&setup), 1);
-}
-
-fn approvals_kept(setup: &Setup) -> u32 {
-    let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
-    Metrics::of(&reader.entries().unwrap(), 0, u64::MAX)
-        .total
-        .approvals_kept
-}
-
-#[test]
-fn an_approval_is_lost_when_main_moves_again_during_review() {
-    let setup = Setup::new();
-    setup.until_reviewed();
-    setup.world.state().blocked = vec![Blocked::Behind; 2];
-    setup.world.state().moved = 2;
-    setup.drive();
-    assert_eq!(setup.item().stage, Stage::Landed);
-    assert_eq!(setup.world.state().asked[1..], ["two reviews c1"]);
-    assert!(setup.world.state().verdicts["c1++"].contains("passed c1."));
-    assert_eq!(approvals_kept(&setup), 1);
-}
-
-#[test]
-fn an_approval_is_kept_before_github_confirms_the_checks() {
-    for blocked in [
-        Blocked::Pending,
-        Blocked::TakenOver,
-        Blocked::Draft(Draft::CheckFailed, "red".into()),
-    ] {
-        let setup = Setup::new();
-        setup.until_reviewed();
-        setup.world.state().blocked = vec![blocked.clone(), Blocked::Behind];
-        setup.world.state().moved = 1;
-        setup.drive();
-        assert_eq!(approvals_kept(&setup), 0);
-        match blocked {
-            Blocked::Pending => {
-                assert_eq!(setup.item().stage, Stage::Reviewing);
-                assert!(!setup.world.state().verdicts.contains_key("c1+"));
-            }
-            Blocked::TakenOver => assert_eq!(setup.world.state().asked[2], "two reviews c1+"),
-            _ => assert_eq!(setup.world.state().drafts, 2),
-        }
-    }
-}
-
-#[test]
-fn an_approval_survives_a_failed_local_check_and_a_new_draft_of_the_same_patch() {
-    let setup = Setup::new();
-    setup.until_reviewed();
-    setup.world.state().blocked = vec![Blocked::Behind];
-    setup.world.state().moved = 1;
-    setup.world.state().checks.push(Err(Failure {
-        fault: Fault::Draft(Draft::CheckFailed),
-        detail: "red".into(),
-    }));
-    setup.drive();
-    assert_eq!(approvals_kept(&setup), 0);
-    assert_eq!(setup.world.state().asked.last().unwrap(), "two reviews c2");
-    assert!(!setup.world.state().verdicts.contains_key("c1+"));
-}
-
-#[test]
-fn an_approval_is_kept_when_main_changes_the_context_of_the_patch() {
-    let setup = Setup::new();
-    setup.until_reviewed();
-    setup.world.state().blocked = vec![Blocked::Behind];
-    setup.world.state().moved = 1;
-    setup.world.state().changed_context = true;
-    setup.drive();
-    assert_eq!(setup.world.state().asked[2], "two reviews c1+");
-    assert_eq!(approvals_kept(&setup), 0);
-}
-
-#[test]
-fn an_approval_follows_the_same_patch_pushed_by_somebody_else() {
-    let setup = Setup::new();
-    setup.world.state().issues.clear();
-    for head in ["p1", "p2"] {
-        let mut offered = offer(head, "1");
-        offered.follow = true;
-        setup.world.state().offer = Some(offered);
-        setup.drive();
-    }
-    assert_eq!(setup.world.state().asked, ["three reviews p1", "three reviews p2"]);
-    assert_eq!(approvals_kept(&setup), 0);
 }
 
 #[test]
