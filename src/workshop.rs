@@ -184,6 +184,48 @@ pub trait Source: Sync {
     fn remote(&self, repo: &str) -> Result<Remote, Trouble>;
 }
 
+#[derive(Default)]
+pub struct BaseChecks {
+    passed: Option<String>,
+    failed: Option<(String, Instant, Failure)>,
+}
+
+impl BaseChecks {
+    fn trust(&mut self, commit: &str) {
+        self.passed = Some(commit.to_owned());
+        if self.failed.as_ref().is_some_and(|(head, _, _)| head == commit) {
+            self.failed = None;
+        }
+    }
+
+    fn prove(
+        &mut self,
+        commit: &str,
+        now: impl Fn() -> Instant,
+        check: impl FnOnce() -> Result<Result<(), String>, Failure>,
+    ) -> Result<(), Failure> {
+        if self.passed.as_deref() == Some(commit) {
+            return Ok(());
+        }
+        if let Some((head, finished, failure)) = &self.failed
+            && head == commit
+            && now().duration_since(*finished) < Duration::from_secs(60)
+        {
+            return Err(failure.clone());
+        }
+        if let Err(output) = check()? {
+            let failure = Failure {
+                fault: Fault::Ours(Ours::BrokenBase),
+                detail: format!("the check fails on the default branch, without any change:\n\n{output}"),
+            };
+            self.failed = Some((commit.to_owned(), now(), failure.clone()));
+            return Err(failure);
+        }
+        self.trust(commit);
+        Ok(())
+    }
+}
+
 pub struct Shop<S> {
     pub trace_store: Option<trace::Store>,
     pub dir: PathBuf,
@@ -201,8 +243,8 @@ pub struct Shop<S> {
     pub helper: Option<PathBuf>,
     pub limits: Limits,
     pub stop: Arc<Shutdown>,
-    /// One lock for each repository, and the newest commit whose own check passed.
-    pub sound: Mutex<HashMap<String, Arc<Mutex<Option<String>>>>>,
+    /// One lock for each repository's default branch checks.
+    pub sound: Mutex<HashMap<String, Arc<Mutex<BaseChecks>>>>,
     /// Held while a check or an install command runs, if only one may at a time.
     pub one_check: Option<Mutex<()>>,
 }
@@ -372,9 +414,12 @@ impl<S: Source> Workshop for Shop<S> {
     fn check(&self, id: &ItemId, head: &str, body: &str) -> Result<(), Failure> {
         let packages = self.packages(id, body)?;
         // The default branch's own check has run already.
-        let sound = self.sound(id).lock().unwrap_or_else(PoisonError::into_inner).clone();
-        if packages.is_empty() && sound.as_deref() == Some(head) {
-            return Ok(());
+        if packages.is_empty() {
+            let sound = self.sound(id);
+            let sound = sound.lock().unwrap_or_else(PoisonError::into_inner);
+            if sound.passed.as_deref() == Some(head) {
+                return Ok(());
+            }
         }
         let (repo, default) = self.update(id)?;
         let (report, passed) = self.run_check(id, &repo, head, &default, "", &packages)?;
@@ -668,7 +713,8 @@ impl<S: Source> Shop<S> {
 
     /// Takes it as shown that nothing is wrong with this code, so its check isn't run before each draft.
     pub fn trust(&self, id: &ItemId, default: &str) {
-        *self.sound(id).lock().unwrap_or_else(PoisonError::into_inner) = Some(default.to_owned());
+        let sound = self.sound(id);
+        sound.lock().unwrap_or_else(PoisonError::into_inner).trust(default);
     }
 
     /// Keep only handover lines from the first message. Reject a whole message before splitting it.
@@ -743,16 +789,9 @@ impl<S: Source> Shop<S> {
     fn prove_base(&self, id: &ItemId, repo: &Repo, default: &str) -> Result<(), Failure> {
         let sound = self.sound(id);
         let mut sound = sound.lock().unwrap_or_else(PoisonError::into_inner);
-        if sound.as_deref() != Some(default) {
-            self.run_check(id, repo, default, default, "", &[])?
-                .1
-                .map_err(|output| Failure {
-                    fault: Fault::Ours(Ours::BrokenBase),
-                    detail: format!("the check fails on the default branch, without any change:\n\n{output}"),
-                })?;
-            *sound = Some(default.to_owned());
-        }
-        Ok(())
+        sound.prove(default, Instant::now, || {
+            Ok(self.run_check(id, repo, default, default, "", &[])?.1)
+        })
     }
 
     fn agent_job(&self, id: &ItemId, role: Role) -> (String, String) {
@@ -853,7 +892,7 @@ impl<S: Source> Shop<S> {
         values.filter(|value| value.len() >= SECRET).collect()
     }
 
-    fn sound(&self, id: &ItemId) -> Arc<Mutex<Option<String>>> {
+    fn sound(&self, id: &ItemId) -> Arc<Mutex<BaseChecks>> {
         let mut all = self.sound.lock().unwrap_or_else(PoisonError::into_inner);
         Arc::clone(all.entry(id.repo().to_owned()).or_default())
     }
@@ -1803,6 +1842,20 @@ fn claude_loses_the_projects_headers_or_sends_a_stale_parent() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_transient_failure_keeps_a_commit_blocked() {
+        let mut checks = BaseChecks::default();
+        let finished = Instant::now();
+        let expires = finished + Duration::from_secs(60);
+        checks.prove("a", || finished, || Ok(Err("failed".into()))).unwrap_err();
+        checks
+            .prove("a", || expires - Duration::from_nanos(1), || panic!("checked early"))
+            .unwrap_err();
+        checks.prove("a", || expires, || Ok(Ok(()))).unwrap();
+        assert!(checks.failed.is_none());
+        checks.prove("a", || expires, || panic!("checked again")).unwrap();
+    }
 
     #[test]
     fn a_read_only_go_module_stops_the_next_start() {
