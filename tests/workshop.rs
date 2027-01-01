@@ -169,6 +169,7 @@ fn issue() -> Issue {
         wishes: vec![],
         given_up: vec![],
         issue_changed: false,
+        review_asked: false,
         answers: String::new(),
         heard: vec![],
     }

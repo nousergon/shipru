@@ -43,7 +43,7 @@ use self::{
     sign_in::Purpose,
 };
 use crate::{
-    engine::{Blocked, Delivery, Hub, Issue, Offer, Pull, PullState, RELABEL, Told, Trouble, Visibility},
+    engine::{Blocked, Delivery, Hub, Issue, NOT_REVIEWED, Offer, Pull, PullState, RELABEL, Told, Trouble, Visibility},
     git::{self, Remote, Repo},
     workshop::{Source, tail},
 };
@@ -133,6 +133,7 @@ query($owner: String!, $name: String!, $trackerOwner: String!, $tracker: String!
     ref(qualifiedName: $ref) { target { oid } }
     pullRequests(headRefName: $branch, last: 20) { nodes {
       id number state headRefOid closedAt isCrossRepository
+      labels(first: 100) { nodes { name } }
       mergeCommit { oid } mergedBy { login } autoMergeRequest { enabledAt } mergeQueueEntry { id }
     } }
   }
@@ -211,7 +212,7 @@ pub struct Labels {
     pub held: Option<String>,
     /// These go from an issue to its pull request.
     pub copied: Vec<String>,
-    /// On somebody else's pull request, for a review.
+    /// On a pull request, for a review.
     pub review: Option<String>,
     /// What tells whose models wrote such a pull request, and their family.
     pub written_by: BTreeMap<String, String>,
@@ -493,6 +494,7 @@ impl Github {
             offered: false,
             linked: vec![],
             pull: None,
+            review_asked: false,
             wishes: vec![],
             given_up: vec![],
             issue_changed: false,
@@ -700,6 +702,7 @@ impl Github {
                 offered: true,
                 linked,
                 pull: Some(id.number()),
+                review_asked: false,
                 wishes: vec![],
                 given_up: vec![],
                 issue_changed: false,
@@ -890,10 +893,19 @@ impl Hub for &Github {
             },
             _ => PullState::Closed,
         };
+        let review_asked = match (&self.labels.review, &pull.labels) {
+            (Some(label), Some(labels)) => has_label(label, labels),
+            (Some(_), None) if state == PullState::Open => {
+                let detail = "GitHub did not return the labels of the pull request".into();
+                return Err(trouble(Ours::Unreachable, detail));
+            }
+            _ => false,
+        };
         Ok(Some(Pull {
             number: pull_number(Some(pull.number))?,
             head: pull.head_ref_oid.clone(),
             state,
+            review_asked,
         }))
     }
 
@@ -911,7 +923,7 @@ impl Hub for &Github {
         Ok(number)
     }
 
-    fn has_verdict(&self, id: &ItemId, head: &str) -> Result<bool, Trouble> {
+    fn has_verdict(&self, id: &ItemId, head: &str, reviewed: bool) -> Result<bool, Trouble> {
         let token = self.token(id.repo(), Purpose::Read)?;
         let commit = format!("/repos/{}/commits/{head}", id.repo());
         let (path, list) = match &self.sign_in {
@@ -920,12 +932,20 @@ impl Hub for &Github {
         };
         let answer = self.http.get(&token, &format!("{commit}/{path}"))?;
         let empty = vec![];
-        let passed = |entry: &Value| match &self.sign_in {
+        let passed = |entry: &&Value| match &self.sign_in {
             // Another app may use the same name.
             SignIn::App(app) => entry["name"] == VERDICT && entry["conclusion"] == "success" && app.is(&entry["app"]),
             SignIn::Token(_) => entry["context"] == VERDICT && entry["state"] == "success",
         };
-        Ok(answer[list].as_array().unwrap_or(&empty).iter().any(passed))
+        let outdated = |entry: &Value| {
+            let text = match &self.sign_in {
+                SignIn::App(_) => &entry["output"]["summary"],
+                SignIn::Token(_) => &entry["description"],
+            };
+            reviewed && text.as_str().is_some_and(|text| text.starts_with(NOT_REVIEWED))
+        };
+        let mut verdicts = answer[list].as_array().unwrap_or(&empty).iter().filter(passed);
+        Ok(verdicts.any(|entry| !outdated(entry)))
     }
 
     fn tells(&self) -> bool {
@@ -1341,12 +1361,12 @@ struct PageInfo {
     end_cursor: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Nodes<T> {
     nodes: Vec<T>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Name {
     id: Option<String>,
     name: String,
@@ -1376,6 +1396,7 @@ struct PullNode {
     head_ref_oid: String,
     closed_at: Option<String>,
     is_cross_repository: bool,
+    labels: Option<Nodes<Name>>,
     merge_commit: Option<Commit>,
     merged_by: Option<Login>,
     auto_merge_request: Option<Value>,
@@ -1751,7 +1772,7 @@ mod tests {
         assert!(!github.issue(&missing).unwrap().open);
         assert!(github.pull(&missing).unwrap().is_none());
         assert!(github.pushed(&missing).unwrap().is_none());
-        assert!(!github.has_verdict(&missing, &variable("GITHUB_SHA")).unwrap());
+        assert!(!github.has_verdict(&missing, &variable("GITHUB_SHA"), false).unwrap());
         assert!(
             !github
                 .has_comment(&format!("{repo}#1").parse().unwrap(), "none")

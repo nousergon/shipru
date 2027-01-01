@@ -17,6 +17,7 @@ folder = "shipru-data"
 # An issue with one of these labels must have text under the heading named for it.
 # sections = { "hard" = "Why hard" }
 # On a pull request that Shipru didn't open, it asks for one review, which comes as a comment. Put it on again for another.
+# On one of Shipru's own it asks for the review that a label in unreviewed_labels had excused the change from.
 # A model never reviews what its own family wrote, and these words in a branch, a text or a commit tell which that is.
 # review_label = "ready-for-review"
 # written_by = { "Co-Authored-By: Claude" = "anthropic", "codex/" = "openai" }

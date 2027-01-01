@@ -85,6 +85,8 @@ pub struct Issue {
     /// Issue bodies kept apart from the pull request author's description.
     pub linked: Vec<String>,
     pub pull: Option<u64>,
+    /// Somebody put the review label on the pull request that Shipru opened for it.
+    pub review_asked: bool,
     /// What people who may change the repository asked for on its pull request, oldest first.
     pub wishes: Vec<String>,
     /// What reviews found in an earlier version, which was given up.
@@ -124,6 +126,8 @@ pub struct Pull {
     pub number: u64,
     pub head: String,
     pub state: PullState,
+    /// The review label is on it.
+    pub review_asked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,6 +165,9 @@ pub trait Visibility {
         Ok(false)
     }
 }
+
+/// How the verdict on a commit begins that nobody reviewed.
+pub(crate) const NOT_REVIEWED: &str = "Not reviewed.";
 
 pub(crate) const RELABEL: &str = "add the ready label again once it has come off";
 
@@ -206,7 +213,8 @@ pub trait Hub: Sync + Visibility {
     fn tells(&self) -> bool;
     /// Hands it what a review found. It may be told twice if Shipru stops before recording the answer.
     fn tell(&self, id: &ItemId, told: &Told) -> Result<Delivery, Trouble>;
-    fn has_verdict(&self, id: &ItemId, head: &str) -> Result<bool, Trouble>;
+    /// Once the commit is `reviewed`, one that says it wasn't doesn't count.
+    fn has_verdict(&self, id: &ItemId, head: &str, reviewed: bool) -> Result<bool, Trouble>;
     /// Also puts those of the issue's labels on the pull request that the operator wants there.
     fn write_verdict(&self, id: &ItemId, head: &str, text: &str, labels: &[String]) -> Result<(), Trouble>;
 
@@ -1170,6 +1178,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             item
         };
         issue.pull = pull.as_ref().map(|pull| pull.number);
+        issue.review_asked = pull.as_ref().is_some_and(|pull| pull.review_asked);
         let offered = pull.is_some();
         if let Some(Pull {
             head,
@@ -1329,6 +1338,16 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 Ok(next)
             }
             Stage::Landing if item.no_change => self.already_done(id, item, head),
+            Stage::Landing
+                if issue.review_asked
+                    && item.review == Some(Review::Skipped(Unreviewed::Label))
+                    && self.settings.review_by != ReviewBy::Off =>
+            {
+                if self.let_go(id, item)? {
+                    self.record(id, &Event::ReviewAsked { head: head.to_owned() })?;
+                }
+                Ok(Next::Again)
+            }
             Stage::Landing => {
                 let land = self.lands(id);
                 let closed = pull.as_ref().is_some_and(|pull| pull.state == PullState::Closed);
@@ -1412,7 +1431,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 self.once(
                     id,
                     Action::WriteVerdict,
-                    || self.hub.has_verdict(id, head),
+                    || self.hub.has_verdict(id, head, reviewed),
                     || {
                         let text = self.reviewed(item, &self.writers(id, item)?);
                         self.hub.write_verdict(id, head, &text, &issue.labels).map(|()| true)
@@ -1912,6 +1931,9 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         if self.settings.review_by == ReviewBy::Off {
             return Some(Unreviewed::Off);
         }
+        if issue.review_asked {
+            return None;
+        }
         // Somebody else wrote it, so the exception for some of our writers isn't for it.
         if issue.offered && self.settings.unreviewed_writers.is_some() {
             return None;
@@ -2088,9 +2110,11 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 let writers = writers.join(" and ");
                 format!("{did} by {writers}. Reviewed and passed by {reviewer}, from {kin}.")
             }
-            Some(Review::Skipped(Unreviewed::Label)) => "Not reviewed. The issue's label says it needs none.".into(),
-            Some(Review::Skipped(Unreviewed::Off)) => "Not reviewed. The settings turn review off.".into(),
-            None => "Not reviewed.".into(),
+            Some(Review::Skipped(Unreviewed::Label)) => {
+                format!("{NOT_REVIEWED} The issue's label says it needs none.")
+            }
+            Some(Review::Skipped(Unreviewed::Off)) => format!("{NOT_REVIEWED} The settings turn review off."),
+            None => NOT_REVIEWED.into(),
         }
     }
 

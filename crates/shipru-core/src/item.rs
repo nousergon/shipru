@@ -466,6 +466,15 @@ impl Item {
                 review: Some(Review::Skipped(*why)),
                 ..to(Stage::Landing)
             }),
+            (Stage::Landing, Event::ReviewAsked { head })
+                if same_head(head) && item.review == Some(Review::Skipped(Unreviewed::Label)) =>
+            {
+                Ok(Self {
+                    review: None,
+                    asked: false,
+                    ..to(Stage::Reviewing)
+                })
+            }
             (Stage::Landing, Event::AlreadyDone { head }) if same_head(head) && item.no_change => Ok(Self {
                 pending: None,
                 ..to(Stage::AlreadyDone)

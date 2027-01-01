@@ -165,13 +165,14 @@ fn reviewed(number: u64) -> Pull {
         number,
         head: "c9".into(),
         state: PullState::Open,
+        review_asked: false,
     }
 }
 
 fn pull(number: u64, state: &str, ended: Option<&str>, fork: bool) -> Value {
     json!({
         "id": format!("P{number}"), "number": number, "state": state, "headRefOid": format!("c{number}"),
-        "closedAt": ended, "isCrossRepository": fork,
+        "closedAt": ended, "isCrossRepository": fork, "labels": { "nodes": [] },
         "mergeCommit": (state == "MERGED").then(|| json!({ "oid": "m" })),
         "mergedBy": (state == "MERGED").then(|| json!({ "login": "shipru-for-o" })),
         "autoMergeRequest": null, "mergeQueueEntry": null,
@@ -892,8 +893,8 @@ fn a_verdict_that_someone_else_can_write_or_a_token_that_can_do_too_much() {
             }
         }),
     );
-    assert!(!(&setup.github).has_verdict(&id(), "fake").unwrap());
-    assert!((&setup.github).has_verdict(&id(), "real").unwrap());
+    assert!(!(&setup.github).has_verdict(&id(), "fake", false).unwrap());
+    assert!((&setup.github).has_verdict(&id(), "real", true).unwrap());
     (&setup.github).write_verdict(&id(), "real", "Good", &[]).unwrap();
     let written = &setup.requests("POST /repos/o/r/check-runs")[0];
     assert_eq!(
@@ -1451,4 +1452,48 @@ fn an_app_made_by_another_site_or_a_key_that_others_can_read() {
         open().is_err(),
         "a second app would take the place of the first one's key"
     );
+}
+
+#[test]
+fn a_review_label_on_our_own_pull_request_is_ignored_or_its_labels_are_lost() {
+    let asked = |labels: Value| {
+        let mut node = pull(9, "OPEN", None, false);
+        node["labels"] = labels;
+        let setup = Setup::with(issue(user("owner"), json!([]), &[]), json!([node]));
+        (&setup.github).pull(&id()).map(|pull| pull.unwrap().review_asked)
+    };
+    assert!(asked(json!({ "nodes": [{ "name": "Review" }] })).unwrap());
+    assert!(!asked(json!({ "nodes": [{ "name": "easy" }] })).unwrap());
+    assert!(asked(json!(null)).is_err());
+}
+
+#[test]
+fn a_reviewed_commit_still_says_that_nobody_reviewed_it() {
+    for app_signs in [true, false] {
+        let sign_in = if app_signs {
+            SignIn::App(app())
+        } else {
+            SignIn::Token("t".into())
+        };
+        let setup = Setup::new(
+            sign_in,
+            Box::new(|what, _| {
+                let text = if what.contains("/commits/skipped/") {
+                    "Not reviewed. Small."
+                } else {
+                    "Reviewed"
+                };
+                let run = json!({ "name": VERDICT, "conclusion": "success", "app": { "id": 42, "client_id": "y" },
+                    "output": { "summary": text } });
+                let status = json!({ "context": VERDICT, "state": "success", "description": text });
+                (
+                    200,
+                    json!({ "id": 5, "token": "short", "check_runs": [run], "statuses": [status] }),
+                )
+            }),
+        );
+        let has = |head, reviewed| (&setup.github).has_verdict(&id(), head, reviewed).unwrap();
+        assert!(has("skipped", false) && has("passed", true));
+        assert!(!has("skipped", true));
+    }
 }
