@@ -1233,6 +1233,24 @@ fn a_defect_in_code_that_does_not_exist_taken_seriously() {
 }
 
 #[test]
+fn several_issues_rerun_one_failing_default_check() {
+    let mut setup = Setup::new("", "");
+    setup.publish("kept.txt", "");
+    let first = setup.shop.sound_base(&setup.id).unwrap_err();
+    assert_eq!(first.fault, Fault::Ours(Ours::BrokenBase));
+
+    // A second run would pass. Both repositories fetch the very same commit.
+    let project = setup.shop.projects.get_mut("o/r").unwrap();
+    project.check = "true".into();
+    let other = project.clone();
+    setup.shop.projects.insert("o/other".into(), other);
+    setup.shop.sound_base(&"o/other#7".parse().unwrap()).unwrap();
+    let second = setup.shop.sound_base(&"o/r#8".parse().unwrap()).unwrap_err();
+    assert_eq!(second.fault, first.fault);
+    assert_eq!(second.detail, first.detail);
+}
+
+#[test]
 fn a_draft_blamed_for_code_that_was_already_broken() {
     let setup = Setup::new("echo fixed > kept.txt", "Done");
     setup.publish("kept.txt", "");
