@@ -3,12 +3,12 @@
 
 use std::{
     fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::Command,
     sync::{Mutex, PoisonError},
 };
 
-use shipru_core::{ItemId, TurnedDown};
+use shipru_core::ItemId;
 
 use crate::{
     engine::{Blocked, Delivery, Hub, Issue, Offer, Pull, PullState, Told, Trouble, Visibility},
@@ -124,22 +124,10 @@ impl Local {
     }
 
     /// Resolve the revision and find its base before throwing away the previous try.
-    pub fn prepare(
-        &mut self,
-        id: &ItemId,
-        review: Option<&str>,
-        earlier: Option<(&str, &Path)>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    pub fn prepare(&mut self, id: &ItemId, review: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
         let review = review
             .map(|revision| Ok::<_, String>((self.resolve(revision)?, self.default_branch()?)))
             .transpose()?;
-        if let Some((revision, file)) = earlier {
-            self.issue.heard.push(TurnedDown {
-                head: self.resolve(revision).map_err(|_| "--earlier does not name a commit")?,
-                by: None,
-                findings: fs::read_to_string(file).map_err(|_| "could not read --findings")?,
-            });
-        }
         if self.folder.exists() {
             fs::remove_dir_all(&self.folder)?;
         }
@@ -155,7 +143,6 @@ impl Local {
             .args(["fetch", "--quiet", "--no-tags"])
             .arg(&self.code)
             .arg(&head)
-            .args(self.issue.heard.iter().map(|one| &one.head))
             .output()
             .map_err(|_| "could not run git")?;
         if !fetched.status.success() {

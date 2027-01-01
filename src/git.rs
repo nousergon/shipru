@@ -30,7 +30,7 @@ const HISTORY: &str = "50";
 /// The author of drafts made here.
 const AUTHOR: &str = "shipru@localhost";
 /// Who wrote a commit that doesn't say it, such as a person's.
-const UNKNOWN: &str = "?";
+pub(crate) const UNKNOWN: &str = "?";
 /// Git's own name for a folder with nothing in it.
 const EMPTY: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 /// Where GitHub's workflow files are.
@@ -436,32 +436,8 @@ impl Repo {
         self.shown(&format!("{earlier}..{head}"))
     }
 
-    /// Has the default branch changed any file of this change since the earlier draft branched off?
-    pub(crate) fn default_changed(&self, earlier: &str, default: &str, head: &str) -> Result<bool, Trouble> {
-        let files = |base: &str, tip: &str| {
-            let range = format!("{base}...{tip}");
-            self.review_diff(["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", &range])
-        };
-        let upstream = files(earlier, default)?;
-        if upstream.is_empty() {
-            return Ok(false);
-        }
-        let names: HashSet<_> = upstream.split_terminator('\0').collect();
-        Ok(files(default, head)?
-            .split_terminator('\0')
-            .any(|name| names.contains(name)))
-    }
-
     fn shown(&self, range: &str) -> Result<String, Trouble> {
-        self.review_diff(["diff", "--no-ext-diff", "--no-textconv", "--no-color", range])
-    }
-
-    // A successful diff can warn about multiple merge bases. Keep Git's diagnostics out of the review.
-    fn review_diff<const N: usize>(&self, args: [&str; N]) -> Result<String, Trouble> {
-        self.git(args).map_err(|_| Trouble {
-            what: Ours::Git,
-            detail: "git diff failed in Repo::review_diff".to_owned(),
-        })
+        self.git(["diff", "--no-ext-diff", "--no-textconv", "--no-color", range])
     }
 
     /// The size of that same change, for the record.
@@ -1167,18 +1143,6 @@ mod tests {
 
     fn default(repo: &Repo, tip: &str) {
         repo.git(["update-ref", "refs/shipru/default", tip]).unwrap();
-    }
-
-    #[test]
-    fn a_warning_about_multiple_merge_bases_stops_the_review() {
-        let folder = tempfile::tempdir().unwrap();
-        let repo = Repo::open(folder.path(), "code").unwrap();
-        let left = commit(&repo, &[], MERGED, "left");
-        let right = commit(&repo, &[], MERGED, "right");
-        let base = commit(&repo, &[&left, &right], MERGED, "merge right");
-        let head = commit(&repo, &[&right, &left], MERGED, "merge left");
-        assert_eq!(repo.diff(&base, &head).unwrap(), "");
-        assert!(!repo.default_changed(&head, &base, &head).unwrap());
     }
 
     #[test]

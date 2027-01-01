@@ -80,12 +80,6 @@ enum Command {
         /// Review this revision against the default branch instead of writing a change
         #[arg(long, value_name = "BRANCH")]
         review: Option<String>,
-        /// The revision turned down at the last review
-        #[arg(long, value_name = "REVISION", requires_all = ["review", "findings"])]
-        earlier: Option<String>,
-        /// What that review found
-        #[arg(long, value_name = "FILE", requires = "earlier")]
-        findings: Option<PathBuf>,
     },
     /// Say what Shipru is doing. It fails if Shipru is down or stuck, and only warns of an agent that keeps failing
     Status,
@@ -218,19 +212,7 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
     let config = Config::open(&cli.config)?;
     let ledger = config.folder.join("ledger.db");
     match &cli.command {
-        Command::Try {
-            issue,
-            code,
-            review,
-            earlier,
-            findings,
-        } => attempt(
-            &config,
-            issue,
-            code,
-            review.as_deref(),
-            earlier.as_deref().zip(findings.as_deref()),
-        )?,
+        Command::Try { issue, code, review } => attempt(&config, issue, code, review.as_deref())?,
         Command::Doctor => doctor(&config)?,
         Command::Check { repos } => check(&config, repos)?,
         Command::App => app(&config)?,
@@ -629,13 +611,7 @@ fn compare(
     result.map_err(|failure| failure.detail.into())
 }
 
-fn attempt(
-    config: &Config,
-    issue: &Path,
-    code: &Path,
-    review: Option<&str>,
-    earlier: Option<(&str, &Path)>,
-) -> Result<(), Box<dyn Error>> {
+fn attempt(config: &Config, issue: &Path, code: &Path, review: Option<&str>) -> Result<(), Box<dyn Error>> {
     let text = fs::read_to_string(issue).map_err(|error| format!("{} can't be read: {error}", issue.display()))?;
     let folder = config.folder.join("try");
     // The ledger's own lock lives inside the folder that each try replaces.
@@ -644,7 +620,7 @@ fn attempt(
     lock.lock()?;
     let id = config.first(free_number(code).map_err(|trouble| trouble.detail)?)?;
     let mut local = Local::new(code.canonicalize()?, folder.clone(), &text);
-    local.prepare(&id, review, earlier)?;
+    local.prepare(&id, review)?;
     let mut settings = config.settings()?;
     let agents = if review.is_some() {
         settings.review_by = ReviewBy::Any;

@@ -31,11 +31,13 @@ Shipru sets `SHIPRU_JOB` for each agent to its role and item, such as `writer ow
 1. Sign in with GitHub's own `gh auth login`, or put a token in `GITHUB_TOKEN`.
 2. Label an issue `ready`, and start `shipru run`. It opens a reviewed pull request, and you merge it, or ask for changes there. If you may write to the repository, it writes what you ask of its newest commit, as long as the issue has a try left. Every later draft and review gets your words too, and they count before the issue, until you dismiss that review.
 
+If a writer or reviewer stops without finishing and gave neither words nor output tokens, Shipru lets that agent rest across all repositories. Words alone count as an answer even when the agent reports no token counts. The wait starts at one minute and doubles with each failure up to an hour. A successful session resets it. If the agent answered first or ran out of time, it rests only in that repository.
+
 In a shared GitHub tracker or Linear, put `Repo: owner/name` on its own line, since Shipru comments and removes the ready label if the whole value fails to match a repository in the settings.
 
 An issue label in `unreviewed_labels` lets Shipru skip review unless `hold_command` or a file rule leaves the merge to a person. For these labels, Shipru runs the configured hold command after checks pass. If the command holds the change or fails to run, Shipru reviews the change before pushing it. With `review_by = "off"`, it skips review even then.
 
-After a refusal, the reviewer reads the whole change by default, or with `repeat_reviews = "repair"` checks only earlier findings and edits since the last review unless findings or the last commit are missing, the code is unchanged or the default branch changed a file in the patch.
+To limit that exception, set `unreviewed_writers = ["codex"]` under `[roles]`. Each name must be in `write`. Every writer of the current change, including repairs, must be on the list. A person's contribution or an unknown writer rules out the exception. An empty list excuses nobody. Omit the setting to keep the label alone sufficient. Pull requests offered for review are unaffected.
 
 More: [retries, bots, reviews, merging and Linear](docs/github.md).
 
@@ -44,7 +46,7 @@ More: [retries, bots, reviews, merging and Linear](docs/github.md).
 | Command         | What it does                                                                    |
 | --------------- | ------------------------------------------------------------------------------- |
 | `shipru init` | Write the first settings and an example issue for the repository you are in |
-| `shipru try`    | Work from an issue file without GitHub, or use `--review BRANCH` to review an existing revision against the default branch and add `--earlier REVISION --findings FILE` to replay a repeat review |
+| `shipru try`    | Work from an issue file without GitHub, or use `--review BRANCH` to review an existing revision against the default branch |
 | `shipru doctor` | Check that everything is there and safe, and say how to fix what isn't |
 | `shipru check` | Run each repository's own check in the sandbox, on its newest code, before any issue depends on it |
 | `shipru app` | Make the GitHub App that Shipru works as, with one click in your browser |

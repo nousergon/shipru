@@ -22,12 +22,12 @@ use crate::{
     alone,
     compare::Choice,
     engine::{Agent, ReviewBy, Settings, Shutdown},
-    git::WORKFLOWS,
+    git::{UNKNOWN, WORKFLOWS},
     github::{self, App, Github, Labels, Linear, SignIn},
     installed,
     pi::{self, Price},
     sandbox::Host,
-    workshop::{Install, Limits, Program, Project, RepeatReviews, Shop, SignInFile},
+    workshop::{Install, Limits, Program, Project, Shop, SignInFile},
 };
 
 /// Files that decide what may merge, so no agent's change to them merges by itself. The same goes for `.github`.
@@ -237,6 +237,7 @@ struct Roles {
     review_by: ReviewBy,
     #[serde(default)]
     unreviewed_labels: Vec<String>,
+    unreviewed_writers: Option<Vec<String>>,
     /// A file with the project's own rules for a change. Every writer and every reviewer goes by them. In a repository only a
     /// person may merge a change to it.
     rules_file: Option<PathBuf>,
@@ -251,7 +252,6 @@ struct LimitSettings {
     attempts: u32,
     /// This many reviews in a row may turn one version of a change down. Then its author thinks it through first.
     review_rounds: u32,
-    repeat_reviews: RepeatReviews,
     life_refusals: u32,
     life_sessions: u32,
     /// A change that adds more lines gets no review, unless its issue or pull request says why it has to.
@@ -275,7 +275,6 @@ impl Default for LimitSettings {
             one_check: false,
             attempts: 3,
             review_rounds: 2,
-            repeat_reviews: RepeatReviews::default(),
             life_refusals: 4,
             life_sessions: 40,
             review_lines: None,
@@ -402,9 +401,6 @@ impl Config {
     }
 
     fn checked(self) -> Result<Self, Error> {
-        if matches!(self.limits.repeat_reviews, RepeatReviews::Invalid(_)) {
-            return Err(wrong("limits.repeat_reviews must be whole or repair"));
-        }
         if self.trace_store.as_ref().is_some_and(|store| !store.valid()) {
             return Err(wrong("trace_store needs a command and its arguments or an S3 prefix"));
         }
@@ -414,6 +410,11 @@ impl Config {
         }
         if config.roles.write.is_empty() {
             return Err(wrong("roles.write names no agent"));
+        }
+        for name in config.roles.unreviewed_writers.iter().flatten() {
+            if name == UNKNOWN || !config.roles.write.contains(name) {
+                return Err(wrong("roles.unreviewed_writers may name only agents in roles.write"));
+            }
         }
         if config.roles.review.is_empty() && config.roles.review_by != ReviewBy::Off {
             return Err(wrong(
@@ -612,6 +613,7 @@ impl Config {
                 .then(|| Choice::new(self.comparisons(), self.roles.kinds.clone(), self.models())),
             review_by: self.roles.review_by,
             unreviewed_labels: self.roles.unreviewed_labels.clone(),
+            unreviewed_writers: self.roles.unreviewed_writers.clone(),
             attempts: self.limits.attempts,
             review_rounds: self.limits.review_rounds.max(1) as usize,
             life_refusals: self.limits.life_refusals,
@@ -721,7 +723,6 @@ impl Config {
                 check: minutes(self.limits.check_minutes),
                 free: u64::from(self.limits.free_gb) << 30,
                 kept_free: u64::from(self.limits.free_gb) << 29,
-                repeat_reviews: self.limits.repeat_reviews,
                 review_lines: self.limits.review_lines,
                 uncounted: self.limits.uncounted.clone(),
                 rules_answered: self.limits.rules_answered,
