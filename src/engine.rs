@@ -85,8 +85,6 @@ pub struct Issue {
     /// Issue bodies kept apart from the pull request author's description.
     pub linked: Vec<String>,
     pub pull: Option<u64>,
-    /// Somebody put the review label on the pull request that Shipru opened for it.
-    pub review_asked: bool,
     /// What people who may change the repository asked for on its pull request, oldest first.
     pub wishes: Vec<String>,
     /// What reviews found in an earlier version, which was given up.
@@ -126,8 +124,6 @@ pub struct Pull {
     pub number: u64,
     pub head: String,
     pub state: PullState,
-    /// Whether the review label is on it. `None` if its labels can't be read.
-    pub review_asked: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,9 +161,6 @@ pub trait Visibility {
         Ok(false)
     }
 }
-
-/// How the verdict on a commit begins that nobody reviewed.
-pub(crate) const NOT_REVIEWED: &str = "Not reviewed.";
 
 pub(crate) const RELABEL: &str = "add the ready label again once it has come off";
 
@@ -213,15 +206,13 @@ pub trait Hub: Sync + Visibility {
     fn tells(&self) -> bool;
     /// Hands it what a review found. It may be told twice if Shipru stops before recording the answer.
     fn tell(&self, id: &ItemId, told: &Told) -> Result<Delivery, Trouble>;
-    /// Once the commit is `reviewed`, one that says it wasn't doesn't count.
-    fn has_verdict(&self, id: &ItemId, head: &str, reviewed: bool) -> Result<bool, Trouble>;
+    fn has_verdict(&self, id: &ItemId, head: &str) -> Result<bool, Trouble>;
     /// Also puts those of the issue's labels on the pull request that the operator wants there.
     fn write_verdict(&self, id: &ItemId, head: &str, text: &str, labels: &[String]) -> Result<(), Trouble>;
 
     fn merge_requested(&self, id: &ItemId, head: &str) -> Result<bool, Trouble>;
-    /// For this pull request at this commit, and never for one that took its place. `false` if the review label came or
-    /// went since, or can't be read any more.
-    fn request_merge(&self, id: &ItemId, pull: &Pull) -> Result<bool, Trouble>;
+    /// For this pull request at this commit, and never for one that took its place.
+    fn request_merge(&self, id: &ItemId, pull: &Pull) -> Result<(), Trouble>;
 
     /// Takes back our request to merge, if GitHub still has one. Without it, whatever is pushed next could merge.
     fn call_off(&self, id: &ItemId) -> Result<(), Trouble>;
@@ -1111,7 +1102,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         };
         if item.stage.unfinished() {
             let why = StopReason::TurnedDown;
-            self.record_all(id, &[&words, &Event::Stopped { why }])?;
+            self.record_both(id, &words, &Event::Stopped { why })?;
             self.alerts.stopped(&id.to_string(), why);
         } else {
             self.record(id, &words)?;
@@ -1179,7 +1170,6 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             item
         };
         issue.pull = pull.as_ref().map(|pull| pull.number);
-        issue.review_asked = pull.as_ref().is_some_and(|pull| pull.review_asked == Some(true));
         let offered = pull.is_some();
         if let Some(Pull {
             head,
@@ -1230,7 +1220,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             }
             // Keep the item in our work. A person may merge at any moment, closing the issue so no listing brings it back.
             let labels = issue.labels;
-            self.record_all(id, &[&withdrawn, &Event::Relabelled { label, labels }])?;
+            self.record_both(id, &withdrawn, &Event::Relabelled { label, labels })?;
             return Ok(Next::Again);
         }
 
@@ -1339,26 +1329,6 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 Ok(next)
             }
             Stage::Landing if item.no_change => self.already_done(id, item, head),
-            Stage::Landing
-                if self.settings.review_by != ReviewBy::Off
-                    && let Some(pull) = pull.as_ref().filter(|pull| pull.state == PullState::Open)
-                    && (pull.review_asked.is_none()
-                        || issue.review_asked && item.review == Some(Review::Skipped(Unreviewed::Label))) =>
-            {
-                if !self.let_go(id, item)? {
-                    return Ok(Next::Again);
-                }
-                if pull.review_asked.is_none() {
-                    let detail = "GitHub did not return the labels of the pull request.".into();
-                    return Err(Trouble {
-                        what: Ours::Unreachable,
-                        detail,
-                    }
-                    .into());
-                }
-                self.record(id, &Event::ReviewAsked { head: head.to_owned() })?;
-                Ok(Next::Again)
-            }
             Stage::Landing => {
                 let land = self.lands(id);
                 let closed = pull.as_ref().is_some_and(|pull| pull.state == PullState::Closed);
@@ -1442,7 +1412,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 self.once(
                     id,
                     Action::WriteVerdict,
-                    || self.hub.has_verdict(id, head, reviewed),
+                    || self.hub.has_verdict(id, head),
                     || {
                         let text = self.reviewed(item, &self.writers(id, item)?);
                         self.hub.write_verdict(id, head, &text, &issue.labels).map(|()| true)
@@ -1490,7 +1460,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                         id,
                         Action::Merge,
                         || self.hub.merge_requested(id, head),
-                        || self.hub.request_merge(id, &pull),
+                        || self.hub.request_merge(id, &pull).map(|()| true),
                     )?;
                 }
                 Ok(Next::Later)
@@ -1607,7 +1577,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         let session = self
             .workshop
             .write(id, issue, &writer.name, item.findings.as_deref(), allowance.budget);
-        let mut change = self.finish(id, &writer.name, session, |_| vec![]);
+        let mut change = self.finish(id, &writer.name, session);
         drop(allowance);
         // There was room when it began, and there is again now. Asked the same way, it would do the same for the same money.
         if let Err(Interrupted::Failed(failure, Some(_))) = &mut change
@@ -1762,41 +1732,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         let mut issue = issue.clone();
         issue.heard.extend_from_slice(&item.turned_down);
         let session = self.workshop.review(id, &issue, head, &reviewer.name, allowance.budget);
-        let outcome = |verdict: &Verdict| match verdict {
-            Verdict::Pass => {
-                let approved = Event::Approved {
-                    head: head.to_owned(),
-                    by: reviewer.name.clone(),
-                };
-                // A restart between approval and the push must still publish this change.
-                let wait = matches!(before, Some(BeforePush::Held)).then(|| Event::MergeWait {
-                    head: head.to_owned(),
-                    waits_for_person: true,
-                });
-                [approved].into_iter().chain(wait).collect()
-            }
-            Verdict::Fail { findings } if findings.is_empty() => vec![],
-            Verdict::Fail { findings } => {
-                let list = findings.iter().map(|f| format!("{}:{}: {}", f.file, f.line, f.problem));
-                let refusal = Event::Failed {
-                    fault: Fault::Draft(Draft::ReviewFindings),
-                    detail: list.collect::<Vec<_>>().join("\n"),
-                    agent: Some(reviewer.name.clone()),
-                };
-                // Remember the words the reviewer saw even if the label changes before the next step.
-                let last = item.offered.is_none() && item.turned_down.len() + 1 >= self.settings.review_rounds;
-                let words = last.then(|| Event::RejectedWords {
-                    digest: digest(&issue.title, &issue.body),
-                    label: item.label.clone(),
-                });
-                [refusal].into_iter().chain(words).collect()
-            }
-        };
-        // What a review of somebody else's pull request found counts only if its base is still the same.
-        let verdict = self.finish(id, &reviewer.name, session, |verdict| match item.offered {
-            Some(_) => vec![],
-            None => outcome(verdict),
-        });
+        let verdict = self.finish(id, &reviewer.name, session);
         drop(allowance);
         // Check before applying the result: even a failure might stop the old request.
         if item.offered.is_some()
@@ -1807,23 +1743,58 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             self.record(id, &offered(offer))?;
             return Ok(Next::Again);
         }
-        let verdict = verdict?;
-        if matches!(&verdict, Verdict::Fail { findings } if findings.is_empty()) {
-            return Err(Interrupted::Failed(
-                Failure {
-                    fault: Fault::Ours(Ours::NoVerdict),
-                    detail: "The review failed the change without naming a defect.".into(),
-                },
+        let failed = |fault, detail| {
+            Err(Interrupted::Failed(
+                Failure { fault, detail },
                 Some(FailedAgent {
                     name: reviewer.name.clone(),
                     answered: true,
                 }),
-            ));
+            ))
+        };
+        match verdict? {
+            Verdict::Pass => {
+                let approved = Event::Approved {
+                    head: head.to_owned(),
+                    by: reviewer.name.clone(),
+                };
+                if let Some(BeforePush::Held) = before {
+                    // A restart between approval and the push must still publish this change.
+                    let wait = Event::MergeWait {
+                        head: head.to_owned(),
+                        waits_for_person: true,
+                    };
+                    self.record_both(id, &approved, &wait)?;
+                } else {
+                    self.record(id, &approved)?;
+                }
+                Ok(Next::Again)
+            }
+            Verdict::Fail { findings } if findings.is_empty() => failed(
+                Fault::Ours(Ours::NoVerdict),
+                "The review failed the change without naming a defect.".into(),
+            ),
+            Verdict::Fail { findings } => {
+                let list = findings.iter().map(|f| format!("{}:{}: {}", f.file, f.line, f.problem));
+                let detail = list.collect::<Vec<_>>().join("\n");
+                let fault = Fault::Draft(Draft::ReviewFindings);
+                if item.offered.is_some() || item.turned_down.len() + 1 < self.settings.review_rounds {
+                    return failed(fault, detail);
+                }
+                // Remember the words the reviewer saw even if the label changes before the next step.
+                let refusal = Event::Failed {
+                    fault,
+                    detail,
+                    agent: Some(reviewer.name.clone()),
+                };
+                let words = Event::RejectedWords {
+                    digest: digest(&issue.title, &issue.body),
+                    label: item.label.clone(),
+                };
+                self.record_both(id, &refusal, &words)?;
+                Ok(Next::Again)
+            }
         }
-        if item.offered.is_some() {
-            self.record_all(id, &outcome(&verdict).iter().collect::<Vec<_>>())?;
-        }
-        Ok(Next::Again)
     }
 
     /// Whether this version has had all its reviews.
@@ -1905,30 +1876,20 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         Ok(Some(number))
     }
 
-    /// Record the outcome with the cost, even if a base change makes the verdict obsolete. What `follows` from a result is
-    /// recorded together with it, so no crash keeps the cost and loses the verdict.
-    fn finish<T>(
-        &self,
-        id: &ItemId,
-        agent: &str,
-        session: Session<T>,
-        follows: impl FnOnce(&T) -> Vec<Event>,
-    ) -> Result<T, Interrupted> {
+    /// Record the outcome with the cost, even if a base change makes the verdict obsolete.
+    fn finish<T>(&self, id: &ItemId, agent: &str, session: Session<T>) -> Result<T, Interrupted> {
         let failed_agent = session.work.as_ref().map(|work| FailedAgent {
             name: agent.to_owned(),
             answered: session.wrote || work.tokens.is_some_and(|tokens| tokens.output > 0),
         });
-        let mut events = session.result.as_ref().map(follows).unwrap_or_default();
-        let mut failed = false;
         if let Some(mut work) = session.work {
             work.ended
                 .get_or_insert_with(|| !session.result.as_ref().is_err_and(|failure| failure.fault.cut_short()));
-            failed = work.trace.as_ref().is_some_and(|trace| !trace.saved);
-            events.insert(0, Event::Worked(work));
-        }
-        self.record_all(id, &events.iter().collect::<Vec<_>>())?;
-        if failed {
-            self.alerts.trace_failed();
+            let failed = work.trace.as_ref().is_some_and(|trace| !trace.saved);
+            self.record(id, &Event::Worked(work))?;
+            if failed {
+                self.alerts.trace_failed();
+            }
         }
         if session.result.is_ok() {
             lock(&self.resting).succeeded(id.repo(), agent);
@@ -1970,12 +1931,11 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             .is_none_or(|allowed| wrote.iter().chain(next).all(|name| allowed.contains(name)))
     }
 
-    /// A rewritten issue of ours may count as smaller, but reviews have found faults in this work. So no label excuses it,
-    /// and none does once somebody asked for a review.
+    /// A rewritten issue of ours may count as smaller, but reviews have found faults in this work. So no label excuses it.
     fn goes_unreviewed(&self, item: &Item, issue: &Issue) -> Option<Unreviewed> {
-        let wanted = issue.review_asked || item.refusals_ever > 0 && !issue.offered;
+        let refused = item.refusals_ever > 0 && !issue.offered;
         self.skips_review(issue)
-            .filter(|why| *why == Unreviewed::Off || !wanted)
+            .filter(|why| *why == Unreviewed::Off || !refused)
     }
 
     /// Who works at this moment, and whether a person chose who writes. A choice that is wrong counts as none.
@@ -2128,11 +2088,9 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 let writers = writers.join(" and ");
                 format!("{did} by {writers}. Reviewed and passed by {reviewer}, from {kin}.")
             }
-            Some(Review::Skipped(Unreviewed::Label)) => {
-                format!("{NOT_REVIEWED} The issue's label says it needs none.")
-            }
-            Some(Review::Skipped(Unreviewed::Off)) => format!("{NOT_REVIEWED} The settings turn review off."),
-            None => NOT_REVIEWED.into(),
+            Some(Review::Skipped(Unreviewed::Label)) => "Not reviewed. The issue's label says it needs none.".into(),
+            Some(Review::Skipped(Unreviewed::Off)) => "Not reviewed. The settings turn review off.".into(),
+            None => "Not reviewed.".into(),
         }
     }
 
@@ -2334,11 +2292,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         Ok(item)
     }
 
-    fn record_all(&self, id: &ItemId, events: &[&Event]) -> Result<(), ledger::Error> {
-        let items = self.ledger().record_all(id, events)?;
-        for (event, item) in events.iter().zip(&items) {
-            log(id, event, item);
-        }
+    fn record_both(&self, id: &ItemId, first: &Event, second: &Event) -> Result<(), ledger::Error> {
+        let [one, two] = self.ledger().record_both(id, [first, second])?;
+        log(id, first, &one);
+        log(id, second, &two);
         Ok(())
     }
 

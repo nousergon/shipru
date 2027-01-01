@@ -43,7 +43,7 @@ use self::{
     sign_in::Purpose,
 };
 use crate::{
-    engine::{Blocked, Delivery, Hub, Issue, NOT_REVIEWED, Offer, Pull, PullState, RELABEL, Told, Trouble, Visibility},
+    engine::{Blocked, Delivery, Hub, Issue, Offer, Pull, PullState, RELABEL, Told, Trouble, Visibility},
     git::{self, Remote, Repo},
     workshop::{Source, tail},
 };
@@ -133,7 +133,6 @@ query($owner: String!, $name: String!, $trackerOwner: String!, $tracker: String!
     ref(qualifiedName: $ref) { target { oid } }
     pullRequests(headRefName: $branch, last: 20) { nodes {
       id number state headRefOid closedAt isCrossRepository
-      labels(first: 100) { nodes { name } }
       mergeCommit { oid } mergedBy { login } autoMergeRequest { enabledAt } mergeQueueEntry { id }
     } }
   }
@@ -212,7 +211,7 @@ pub struct Labels {
     pub held: Option<String>,
     /// These go from an issue to its pull request.
     pub copied: Vec<String>,
-    /// On a pull request, for a review.
+    /// On somebody else's pull request, for a review.
     pub review: Option<String>,
     /// What tells whose models wrote such a pull request, and their family.
     pub written_by: BTreeMap<String, String>,
@@ -371,15 +370,6 @@ impl Github {
         })
     }
 
-    /// `None` if GitHub did not return its labels, or none that make sense.
-    fn review_asked(&self, pull: &PullNode) -> Option<bool> {
-        let Some(label) = &self.labels.review else {
-            return Some(false);
-        };
-        let labels = Nodes::deserialize(&pull.labels).ok()?;
-        Some(has_label(label, &labels))
-    }
-
     fn open(&self, id: &ItemId) -> Result<(Repository, PullNode), Trouble> {
         let at = self.look(id)?;
         let pull = self.current(&at).cloned();
@@ -503,7 +493,6 @@ impl Github {
             offered: false,
             linked: vec![],
             pull: None,
-            review_asked: false,
             wishes: vec![],
             given_up: vec![],
             issue_changed: false,
@@ -711,7 +700,6 @@ impl Github {
                 offered: true,
                 linked,
                 pull: Some(id.number()),
-                review_asked: false,
                 wishes: vec![],
                 given_up: vec![],
                 issue_changed: false,
@@ -906,7 +894,6 @@ impl Hub for &Github {
             number: pull_number(Some(pull.number))?,
             head: pull.head_ref_oid.clone(),
             state,
-            review_asked: self.review_asked(pull),
         }))
     }
 
@@ -924,7 +911,7 @@ impl Hub for &Github {
         Ok(number)
     }
 
-    fn has_verdict(&self, id: &ItemId, head: &str, reviewed: bool) -> Result<bool, Trouble> {
+    fn has_verdict(&self, id: &ItemId, head: &str) -> Result<bool, Trouble> {
         let token = self.token(id.repo(), Purpose::Read)?;
         let commit = format!("/repos/{}/commits/{head}", id.repo());
         let (path, list) = match &self.sign_in {
@@ -933,20 +920,12 @@ impl Hub for &Github {
         };
         let answer = self.http.get(&token, &format!("{commit}/{path}"))?;
         let empty = vec![];
-        let passed = |entry: &&Value| match &self.sign_in {
+        let passed = |entry: &Value| match &self.sign_in {
             // Another app may use the same name.
             SignIn::App(app) => entry["name"] == VERDICT && entry["conclusion"] == "success" && app.is(&entry["app"]),
             SignIn::Token(_) => entry["context"] == VERDICT && entry["state"] == "success",
         };
-        let outdated = |entry: &Value| {
-            let text = match &self.sign_in {
-                SignIn::App(_) => &entry["output"]["summary"],
-                SignIn::Token(_) => &entry["description"],
-            };
-            reviewed && text.as_str().is_some_and(|text| text.starts_with(NOT_REVIEWED))
-        };
-        let mut verdicts = answer[list].as_array().unwrap_or(&empty).iter().filter(passed);
-        Ok(verdicts.any(|entry| !outdated(entry)))
+        Ok(answer[list].as_array().unwrap_or(&empty).iter().any(passed))
     }
 
     fn tells(&self) -> bool {
@@ -1033,22 +1012,18 @@ impl Hub for &Github {
 
     /// GitHub merges once everything it requires has passed. If nothing is
     /// left to wait for it refuses to wait, so then it is asked to merge now.
-    fn request_merge(&self, id: &ItemId, wanted: &Pull) -> Result<bool, Trouble> {
+    fn request_merge(&self, id: &ItemId, wanted: &Pull) -> Result<(), Trouble> {
         let (at, pull) = self.open(id)?;
         if pull.number != wanted.number {
             let detail = format!("pull request {} took the place of {}", pull.number, wanted.number);
             return Err(trouble(Ours::Refused, detail));
-        }
-        // A label copied with the verdict, or a person, may have asked for a review since the engine looked.
-        if self.review_asked(&pull) != wanted.review_asked {
-            return Ok(false);
         }
         let head = &wanted.head;
         let token = self.token(id.repo(), Purpose::Merge)?;
         let mut wanted = json!({ "pull": pull.id, "head": head });
         // A merge queue has a method of its own, and there is no way past it.
         if self.rules(id.repo())?.1.queue {
-            return self.http.graphql(&token, MERGE, &wanted).map(|_| true);
+            return self.http.graphql(&token, MERGE, &wanted).map(drop);
         }
         let method = match at {
             Repository {
@@ -1063,12 +1038,12 @@ impl Hub for &Github {
         };
         wanted["method"] = method.to_uppercase().into();
         if self.http.graphql(&token, MERGE, &wanted).is_ok() {
-            return Ok(true);
+            return Ok(());
         }
         let path = format!("/repos/{}/pulls/{}/merge", id.repo(), pull.number);
         self.http
             .put(&token, &path, &json!({ "sha": head, "merge_method": method }))
-            .map(|_| true)
+            .map(drop)
     }
 
     fn call_off(&self, id: &ItemId) -> Result<(), Trouble> {
@@ -1401,9 +1376,6 @@ struct PullNode {
     head_ref_oid: String,
     closed_at: Option<String>,
     is_cross_repository: bool,
-    /// Read apart, so that bad ones don't keep us from taking back a request to merge.
-    #[serde(default)]
-    labels: Value,
     merge_commit: Option<Commit>,
     merged_by: Option<Login>,
     auto_merge_request: Option<Value>,
@@ -1779,7 +1751,7 @@ mod tests {
         assert!(!github.issue(&missing).unwrap().open);
         assert!(github.pull(&missing).unwrap().is_none());
         assert!(github.pushed(&missing).unwrap().is_none());
-        assert!(!github.has_verdict(&missing, &variable("GITHUB_SHA"), false).unwrap());
+        assert!(!github.has_verdict(&missing, &variable("GITHUB_SHA")).unwrap());
         assert!(
             !github
                 .has_comment(&format!("{repo}#1").parse().unwrap(), "none")
