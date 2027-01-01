@@ -1439,6 +1439,51 @@ fn a_bad_package_request_starts_an_install_or_a_writer() {
 }
 
 #[test]
+fn a_broken_download_stops_every_later_draft() {
+    let mut setup = Setup::new("echo changed > kept.txt", "Done");
+    let kept = setup.shop.installed.join(setup.id.repo());
+    fs::create_dir_all(&kept).unwrap();
+    fs::write(kept.join("broken"), "").unwrap();
+    setup.shop.projects.get_mut(setup.id.repo()).unwrap().install = Some(Install {
+        command: "test ! -e ~/broken && touch ~/ready".into(),
+        add: None,
+        lists: vec![],
+        hosts: vec![],
+    });
+    setup.written();
+    assert!(kept.join("ready").exists());
+    assert!(!kept.join("broken").exists());
+    // Another session may still have the old folder open.
+    assert!(
+        fs::read_dir(setup.shop.dir.join("rooms"))
+            .unwrap()
+            .any(|entry| entry.unwrap().path().join("broken").exists())
+    );
+}
+
+#[test]
+fn a_broken_download_hides_why_the_install_failed_again() {
+    let mut setup = Setup::new("", "");
+    let project = setup.shop.projects.get_mut(setup.id.repo()).unwrap();
+    project.env.push(("TOKEN".into(), "only-for-this-test".into()));
+    project.install = Some(Install {
+        command: r#"echo tried >> runs; cat runs; touch ~/partial; echo "failed $TOKEN"; echo; exit 42"#.into(),
+        add: None,
+        lists: vec![],
+        hosts: vec![],
+    });
+    // The first draft starts empty. Only the next one has old downloads to try without.
+    for attempts in [1, 2] {
+        let (why, detail) = fault(setup.write());
+        assert_eq!(why, Fault::Ours(Ours::BrokenBase));
+        assert_eq!(detail.lines().filter(|line| *line == "tried").count(), attempts);
+        let first = detail.lines().next().unwrap();
+        assert!(first.contains("42") && first.ends_with("failed ***"), "{first}");
+        assert!(!detail.contains("only-for-this-test"));
+    }
+}
+
+#[test]
 fn a_requested_package_is_missing_offline_or_installed_from_the_draft() {
     let mut setup = Setup::new(r#"cp "$KEPT/lib" draft"#, "Done");
     let project = setup.shop.projects.get_mut("o/r").unwrap();
