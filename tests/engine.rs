@@ -2173,16 +2173,24 @@ fn the_only_reviewer_is_asked_for_ever_when_it_runs_out_of_time() {
 }
 
 #[test]
-fn a_refused_review_is_repeated_forever_or_its_reason_is_not_safe_to_tell() {
+fn one_reviewers_own_refusal_ends_the_review() {
     let setup = Setup::new();
+    setup.world.state().reviews = vec![Ok(Verdict::Pass), Err(ours(Ours::ContentRefused))];
+    setup.drive();
+    assert_eq!(setup.world.state().asked[1..], ["two reviews c1", "three reviews c1"]);
+    assert_eq!(setup.item().stage, Stage::Landed);
+}
+
+#[test]
+fn a_refused_text_is_offered_to_every_reviewer() {
+    let mut setup = Setup::new();
+    setup.settings.reviewers.push(agent("four", "yellow"));
     let mut failure = ours(Ours::ContentRefused);
     failure.detail = "private refusal text".into();
     setup.world.state().leaks = true;
-    setup.world.state().reviews = vec![Err(failure); 4];
+    setup.world.state().reviews = vec![Err(failure); 2];
     setup.drive();
     assert_eq!(setup.world.state().asked[1..], ["two reviews c1", "three reviews c1"]);
-    setup.age(&id(), 4);
-    setup.drive();
     assert_eq!(setup.item().stage, Stage::Stopped);
     setup.drive();
     let state = setup.world.state();

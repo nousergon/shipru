@@ -1528,6 +1528,9 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             self.record(id, &Event::IssueChanged)?;
             return Ok(Next::Again);
         }
+        if item.refused_by.len() >= 2 {
+            return self.stop(id, item, StopReason::ContentRefused);
+        }
         let skips = self.skips_review(issue).filter(|_| before.is_none());
         let unready = match skips {
             Some(Unreviewed::Label) if issue.offered => {
