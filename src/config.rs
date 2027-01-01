@@ -621,6 +621,11 @@ impl Config {
         self.agents.iter().map(model).collect()
     }
 
+    fn families(&self) -> BTreeMap<String, String> {
+        let family = |(name, agent): (&String, &AgentSettings)| (name.clone(), agent.family.clone());
+        self.agents.iter().map(family).collect()
+    }
+
     /// These agents, or all that write if none is named.
     pub fn writers(&self, names: &[String]) -> Result<Vec<Agent>, Error> {
         self.with_limits(if names.is_empty() { &self.roles.write } else { names })
@@ -691,6 +696,7 @@ impl Config {
         Ok(Settings {
             priority_labels: self.priority_labels.clone(),
             repos: self.works_on().map(str::to_lowercase).collect(),
+            families: self.families(),
             writers: self.writers(&[])?,
             reviewers: self.with_limits(&self.roles.review)?,
             choice: self

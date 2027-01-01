@@ -325,6 +325,8 @@ pub struct Settings {
     pub repos: Vec<String>,
     /// The most urgent first.
     pub priority_labels: Vec<String>,
+    /// Of every agent, also of one that has no role any more, because changes that it wrote may still be open.
+    pub families: BTreeMap<String, String>,
     /// Tried in order.
     pub writers: Vec<Agent>,
     /// Puts them in another order for each issue.
@@ -2008,15 +2010,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
     }
 
     fn family(&self, name: &str) -> Option<&String> {
-        let others = self.settings.switches.iter().map(|switches| &switches.allowed);
-        let others = others.flat_map(|all| all.write.iter().chain(&all.review));
-        let mut agents = self
-            .settings
-            .writers
-            .iter()
-            .chain(&self.settings.reviewers)
-            .chain(others);
-        agents.find(|agent| agent.name == name).map(|agent| &agent.family)
+        self.settings.families.get(name)
     }
 
     /// Hands the verdict to the operator's own program, unless its answer is already in the ledger.

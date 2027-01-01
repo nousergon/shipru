@@ -134,6 +134,8 @@ daily_usd = 5.0
 # not_for = ["hard"]
 
 # Those that write are tried in this order. A review comes from another family of models, unless review_by is "any" or "off".
+# To retire an agent, take its name out here first. Delete its section once nothing that it wrote is open: without it, nobody
+# can say who may review that, and Shipru stops it.
 [roles]
 write = ["deepseek", "codex"]
 review = ["codex", "deepseek"]
