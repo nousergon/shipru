@@ -258,7 +258,8 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
         Command::Metrics { days, json, prometheus } => {
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             let since = days.map_or(0, |days| now.saturating_sub(days.saturating_mul(86_400)));
-            let metrics = Metrics::of(&Reader::open(&ledger)?.entries()?, since * 1000, now * 1000);
+            let mut metrics = Metrics::of(&Reader::open(&ledger)?.entries()?, since * 1000, now * 1000);
+            metrics.switches = config.who_works()?;
             if *json {
                 println!("{}", serde_json::to_string(&metrics)?);
             } else if *prometheus {
@@ -646,11 +647,14 @@ fn attempt(
     let mut local = Local::new(code.canonicalize()?, folder.clone(), &text);
     local.prepare(&id, review, earlier)?;
     let mut settings = config.settings()?;
-    let agents = if review.is_some() {
+    // They are for the service. This tries what the settings say.
+    settings.switches = None;
+    let agents: Vec<_> = if review.is_some() {
         settings.review_by = ReviewBy::Any;
         settings.reviewers.iter().map(|agent| agent.name.clone()).collect()
     } else {
-        config.with_a_role()
+        let agents = settings.writers.iter().chain(&settings.reviewers);
+        agents.map(|agent| agent.name.clone()).collect()
     };
     let local = &local;
     let mut shop = config.shop(&agents, local, Arc::default(), variable)?;

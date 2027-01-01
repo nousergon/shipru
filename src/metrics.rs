@@ -9,7 +9,7 @@ use std::{
 use serde::Serialize;
 use shipru_core::{Action, Draft, Event, Fault, MergedBy, Ours, Role, Stage, StopReason, Tokens, Work};
 
-use crate::ledger::Entry;
+use crate::{ledger::Entry, switches};
 
 /// Raised when a field goes or changes its meaning. A new field doesn't raise it.
 const FORMAT: u32 = 2;
@@ -22,6 +22,9 @@ pub struct Metrics {
     /// What each model did, as a writer and as a reviewer.
     pub models: Vec<Model>,
     pub rounds: Vec<Round>,
+    /// Who works now. From the settings and the switches, not from the ledger.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub switches: Option<switches::Report>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -315,6 +318,7 @@ impl Metrics {
         }
         rounds.retain(|round| round.taken >= since);
         Self {
+            switches: None,
             format: FORMAT,
             traces,
             total: total(&rounds, now),

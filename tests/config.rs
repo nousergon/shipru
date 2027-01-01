@@ -57,6 +57,45 @@ fn a_label_excuses_every_writer_or_an_agent_that_only_reviews() {
 }
 
 #[test]
+fn a_switch_reaches_further_than_the_settings_say() {
+    let with = |lines: &str| WHOLE.replace("# [limits]", &format!("[switches]\n{lines}\n# [limits]"));
+    let file = "file = \"/var/lib/console/shipru.json\"";
+    let config = Config::read(&with(file)).unwrap();
+    let report = config.who_works().unwrap().unwrap();
+    assert_eq!(report.allowed.write, ["deepseek", "codex"]);
+    assert_eq!((report.allowed.parallel, report.chosen), (2, false));
+    for (lines, why) in [
+        ("file = \"shipru.json\"".to_owned(), "whole path"),
+        (format!("{file}\nwrite = [\"codex\"]"), "everyone in roles.write"),
+        (
+            format!("{file}\nreview = [\"codex\", \"deepseek\", \"nobody\"]"),
+            "nobody",
+        ),
+        (format!("{file}\nparallel = 1"), "less than"),
+    ] {
+        let refused = refusal(&with(&lines));
+        assert!(refused.contains(why), "{refused}");
+    }
+}
+
+#[test]
+fn a_console_cant_tell_who_orders_the_writers() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("shipru.json");
+    let text = WHOLE.replace("# [limits]", &format!("[switches]\nfile = {file:?}\n# [limits]"));
+    let config = Config::read(&text).unwrap();
+    let orders = |choice: &str| {
+        std::fs::write(&file, choice).unwrap();
+        let report = config.who_works().unwrap().unwrap();
+        assert!(report.chosen);
+        (report.now.write, report.best_first)
+    };
+    let writers = vec!["deepseek".to_owned(), "codex".to_owned()];
+    assert_eq!(orders(r#"{"parallel": 1}"#), (writers.clone(), true));
+    assert_eq!(orders(r#"{"write": ["deepseek", "codex"]}"#), (writers, false));
+}
+
+#[test]
 fn public_only_is_lost_when_an_agent_gets_a_role() {
     let text = WHOLE.replace("[agents.codex]", "[agents.codex]\npublic_only = true");
     let config = Config::read(&text).unwrap();

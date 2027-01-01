@@ -68,6 +68,14 @@ fn attempt(agent: &str, review: Option<&str>, say: &str, default: Option<&str>) 
         review_by = "{review_by}"
         [sandbox]
         tools = [{:?}]
+        # The service can let her in. A try goes without her, so nobody has to give it her key.
+        [agents.absent]
+        family = "y"
+        command = ["absent"]
+        env = ["KEY_OF_ABSENT"]
+        [switches]
+        file = "/nowhere/shipru.json"
+        write = ["fake", "absent"]
         "#,
         dir.path().join("data"),
         tools.join(agent),

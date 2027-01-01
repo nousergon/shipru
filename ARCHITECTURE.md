@@ -20,6 +20,7 @@ One row per module. A new module adds its row.
 | `src/agent.rs`                    | One session with any agent, over the Agent Client Protocol |
 | `src/pi.rs` | What only Pi needs: its settings files and its token count |
 | `src/config.rs` | The settings file, and what each known agent needs |
+| `src/switches.rs` | What another program may change while Shipru runs: who works and on how many issues at once, among what the settings allow |
 | `src/dashboard.rs`, `.html`, `.js` | A page that shows the metrics, and computes none of its own |
 | `src/web.rs` | Answering a browser on this machine |
 | `src/init.rs` | The first settings, guessed from a repository and this machine |

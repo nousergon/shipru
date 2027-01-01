@@ -27,6 +27,7 @@ use crate::{
     git::WEEK,
     ledger::{self, Ledger, Rival, Waiting},
     log,
+    switches::{Roster, Switches},
 };
 
 /// How often one change is brought up to date and reviewed again. Few ever need three.
@@ -345,6 +346,8 @@ pub struct Settings {
     pub land: Vec<String>,
     /// Items worked on at the same time.
     pub parallel: usize,
+    /// What may be changed while it runs.
+    pub switches: Option<Switches>,
     /// Places beside those that only review what others offer: whoever waits for that shouldn't wait for a draft to end.
     pub reviews: usize,
 }
@@ -491,6 +494,8 @@ pub struct Engine<H, W> {
     /// The labels of all that waits, by place, each from the last look that worked: a new priority counts at once.
     labels: Mutex<Labels>,
     counted: Mutex<Counted>,
+    /// What the switches said last, so that only a change is told.
+    switched: Mutex<String>,
 }
 
 #[derive(Default)]
@@ -537,6 +542,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             holds: Mutex::default(),
             labels: Mutex::default(),
             counted: Mutex::default(),
+            switched: Mutex::default(),
         }
     }
 
@@ -549,7 +555,12 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         }
         let queue = Queue::default();
         std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..self.settings.reviews + self.settings.parallel.max(1))
+            let most = self
+                .settings
+                .switches
+                .as_ref()
+                .map_or(0, |switches| switches.allowed.parallel);
+            let workers: Vec<_> = (0..self.settings.reviews + self.settings.parallel.max(most).max(1))
                 .map(|place| {
                     let queue = &queue;
                     log::spawn(scope, move || {
@@ -595,7 +606,9 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
     fn work(&self, queue: &Queue, only_offers: bool, stop: &Shutdown) -> Result<(), ledger::Error> {
         while !stop.stopping() {
             let unfinished = self.ledger().unfinished()?;
-            let Some((id, missing)) = queue.take(self.in_order(unfinished, only_offers), Instant::now()) else {
+            let waiting = self.in_order(unfinished, only_offers);
+            let places = (!only_offers).then(|| self.roster().0.parallel.max(1));
+            let Some((id, missing)) = queue.take(waiting, places, Instant::now()) else {
                 queue.wait(stop, Duration::from_secs(1));
                 continue;
             };
@@ -1489,21 +1502,30 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         let wrote = self.workshop.writers(id)?;
         let before = self.barred(&wrote);
         let skips = self.skips_review(issue);
-        let usable = |writer: &&Agent| {
+        let (roster, names_writers) = self.roster();
+        let usable = |roster: &Roster, writer: &Agent| {
             (labels_known || writer.not_for.is_empty())
                 && !writer.not_for.iter().any(|label| issue.labels.contains(label))
                 && (skips == Some(Unreviewed::Off)
                     || skips == Some(Unreviewed::Label) && self.excused(&wrote, Some(&writer.name))
                     || before.as_ref().is_some_and(|before| {
                         let all = [&before[..], std::slice::from_ref(&writer.family)].concat();
-                        self.reviewers(&all).next().is_some()
+                        self.reviewers(roster, &all).next().is_some()
                     }))
         };
-        let mut writers: Vec<_> = self.settings.writers.iter().filter(usable).collect();
+        let mut writers: Vec<_> = roster.write.iter().filter(|writer| usable(&roster, writer)).collect();
         if writers.is_empty() {
+            // Whoever is not switched on now may be later.
+            if self
+                .allowed()
+                .is_some_and(|all| all.write.iter().any(|writer| usable(all, writer)))
+            {
+                return Ok(Next::Later);
+            }
             return self.stop(id, item, StopReason::NoAgent);
         }
-        if let Some(choice) = &self.settings.choice
+        // An order that a person chose stays.
+        if let Some(choice) = self.settings.choice.as_ref().filter(|_| !names_writers)
             && let Err(error) = choice.sort(&mut writers, &issue.labels)
         {
             warn!(%error, "the results of shipru compare can't be read");
@@ -1635,7 +1657,8 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         let mut waiting = false;
         let mut ruled_out = false;
         let mut needs_public = false;
-        let mut left = self.reviewers(&families).filter(|agent| !judged(agent));
+        let (roster, _) = self.roster();
+        let mut left = self.reviewers(&roster, &families).filter(|agent| !judged(agent));
         let Some((reviewer, allowance)) = left.find_map(|agent| {
             let failure = item.no_verdict.get(&agent.name);
             if failure.is_some_and(|&(_, count)| count >= 2) {
@@ -1657,6 +1680,17 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         }) else {
             // Limits alone never stop a review. Once a reviewer is ruled out, give the others a day to begin.
             if waiting && (needs_public || !ruled_out || item.last_review.is_none_or(|at| since(at) < DAY)) {
+                return Ok(Next::Later);
+            }
+            // Whoever is not switched on now may be later.
+            let fit = |agent: &Agent| {
+                let on = roster.review.iter().any(|other| other.name == agent.name);
+                !on && !judged(agent) && item.no_verdict.get(&agent.name).is_none_or(|&(_, count)| count < 2)
+            };
+            if self
+                .allowed()
+                .is_some_and(|all| self.reviewers(all, &families).any(fit))
+            {
                 return Ok(Next::Later);
             }
             let why = if item.content_refused.is_some() {
@@ -1870,11 +1904,50 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             .is_none_or(|allowed| wrote.iter().chain(next).all(|name| allowed.contains(name)))
     }
 
+    /// Who works at this moment, and whether a person chose who writes. A choice that is wrong counts as none.
+    fn roster(&self) -> (Roster, bool) {
+        let settings = Roster {
+            write: self.settings.writers.clone(),
+            review: self.settings.reviewers.clone(),
+            parallel: self.settings.parallel,
+        };
+        let Some(switches) = &self.settings.switches else {
+            return (settings, false);
+        };
+        let choice = switches.choose(&settings, SystemTime::now());
+        let said = match &choice {
+            Ok(Some(chosen)) => format!("{:?}", chosen.roster.names()),
+            Ok(None) => String::new(),
+            Err(why) => (*why).to_owned(),
+        };
+        let mut told = lock(&self.switched);
+        if *told != said {
+            match &choice {
+                Ok(Some(chosen)) => info!(roster = ?chosen.roster.names(), "the switches changed who works"),
+                Ok(None) => info!("no switch is set, so the settings decide who works"),
+                Err(why) => warn!(
+                    why,
+                    "the file with the switches is wrong, so the settings decide who works"
+                ),
+            }
+            *told = said;
+        }
+        match choice {
+            Ok(Some(chosen)) => (chosen.roster, chosen.names_writers),
+            _ => (settings, false),
+        }
+    }
+
+    /// Everyone who could be switched on.
+    fn allowed(&self) -> Option<&Roster> {
+        self.settings.switches.as_ref().map(|switches| &switches.allowed)
+    }
+
     /// Who may review what models of these families wrote.
-    fn reviewers<'a>(&'a self, families: &'a [String]) -> impl Iterator<Item = &'a Agent> {
+    fn reviewers<'a>(&'a self, roster: &'a Roster, families: &'a [String]) -> impl Iterator<Item = &'a Agent> {
         let any = self.settings.review_by == ReviewBy::Any;
-        self.settings
-            .reviewers
+        roster
+            .review
             .iter()
             .filter(move |agent| any || !families.contains(&agent.family))
     }
@@ -1903,7 +1976,14 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
     }
 
     fn family(&self, name: &str) -> Option<&String> {
-        let mut agents = self.settings.writers.iter().chain(&self.settings.reviewers);
+        let others = self.settings.switches.iter().map(|switches| &switches.allowed);
+        let others = others.flat_map(|all| all.write.iter().chain(&all.review));
+        let mut agents = self
+            .settings
+            .writers
+            .iter()
+            .chain(&self.settings.reviewers)
+            .chain(others);
         agents.find(|agent| agent.name == name).map(|agent| &agent.family)
     }
 
@@ -2015,7 +2095,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 if left == 0 || left < used.dearest {
                     return Err(Skip::Unavailable);
                 }
-                let others = self.settings.parallel.saturating_sub(*sessions).max(1);
+                let others = self.roster().0.parallel.saturating_sub(*sessions).max(1);
                 let budget = (left / others as u64).max(used.dearest).max(1);
                 *sessions += 1;
                 *sum += budget;
@@ -2369,20 +2449,24 @@ impl Resting {
     }
 }
 
-/// Which items a worker holds, and which wait for something outside.
+/// Which items a worker holds, each with whether it takes one of the `parallel` places, and which wait for something outside.
 #[derive(Default)]
 struct Queue {
-    state: Mutex<(HashSet<ItemId>, Resting)>,
+    state: Mutex<(HashMap<ItemId, bool>, Resting)>,
     changed: Condvar,
 }
 
 impl Queue {
-    fn take(&self, unfinished: Vec<(ItemId, bool)>, now: Instant) -> Option<(ItemId, bool)> {
+    /// With `places`, nothing while so many are taken. The number can change while workers run, and what runs counts.
+    fn take(&self, unfinished: Vec<(ItemId, bool)>, places: Option<usize>, now: Instant) -> Option<(ItemId, bool)> {
         let (held, later) = &mut *lock(&self.state);
+        if places.is_some_and(|places| held.values().filter(|takes| **takes).count() >= places) {
+            return None;
+        }
         let (id, missing) = unfinished
             .into_iter()
-            .find(|(id, missing)| !held.contains(id) && (*missing || !later.has(&id.to_string(), now)))?;
-        held.insert(id.clone());
+            .find(|(id, missing)| !held.contains_key(id) && (*missing || !later.has(&id.to_string(), now)))?;
+        held.insert(id.clone(), places.is_some());
         Some((id, missing))
     }
 
@@ -2442,13 +2526,25 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_that_found_no_place_makes_room_for_another() {
+        let (queue, now) = (Queue::default(), Instant::now());
+        let [one, two, offer] = ["o/r#1", "o/r#2", "o/r#3"].map(|id| id.parse::<ItemId>().unwrap());
+        let take = |id: &ItemId, places| queue.take(vec![(id.clone(), false)], places, now).is_some();
+        assert!(take(&one, Some(1)));
+        assert!(!take(&two, Some(1)) && !take(&two, Some(1)));
+        assert!(take(&offer, None), "a place kept for reviews doesn't count");
+        queue.give_back(&one, false, now);
+        assert!(take(&two, Some(1)));
+    }
+
+    #[test]
     fn many_waiting_items_use_up_what_github_answers_in_an_hour() {
         let (queue, start) = (Queue::default(), Instant::now());
         let id: ItemId = "o/r#7".parse().unwrap();
         let looks = |from: Instant| {
             let minutes = (0..60).map(|minute| from + REST * minute);
             let took = minutes.filter(|&now| {
-                let took = queue.take(vec![(id.clone(), false)], now);
+                let took = queue.take(vec![(id.clone(), false)], None, now);
                 took.inspect(|(id, _)| queue.give_back(id, true, now)).is_some()
             });
             took.count()
@@ -2465,7 +2561,7 @@ mod tests {
         let (queue, now) = (Queue::default(), Instant::now());
         let id: ItemId = "o/r#7".parse().unwrap();
         queue.give_back(&id, true, now);
-        assert!(queue.take(vec![(id.clone(), false)], now).is_none());
-        assert!(queue.take(vec![(id.clone(), true)], now).is_some());
+        assert!(queue.take(vec![(id.clone(), false)], None, now).is_none());
+        assert!(queue.take(vec![(id.clone(), true)], None, now).is_some());
     }
 }

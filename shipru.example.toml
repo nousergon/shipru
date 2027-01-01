@@ -155,6 +155,18 @@ kinds = ["easy", "hard"]
 # In a repository, only a person may merge a change to a file with this name.
 # rules_file = "/etc/shipru/rules.md"
 
+# What another program, such as a console with its own sign-in, may change while Shipru runs, with no restart.
+# It writes a file like {"write": ["codex"], "review": ["deepseek"], "parallel": 1, "until": "2027-01-31T08:00:00Z"}.
+# Each part may be missing, and with no file, a wrong one or one whose time is over, the settings decide. Nothing is stopped
+# for lack of an agent that is switched off: it waits. Only that program may be able to write there, never Shipru.
+# `shipru metrics --json` says under `switches` what may be chosen and what holds now.
+# [switches]
+# file = "/var/lib/console/shipru.json"
+# Everyone it may choose, also who has no role yet. Without these three: who works already, and no more at once.
+# write = ["deepseek", "codex"]
+# review = ["codex", "deepseek"]
+# parallel = 4
+
 # [limits]
 # On SIGTERM, `work` and `compare` start no more sessions and wait this many minutes for running ones to finish.
 # Zero cuts them off immediately. A second SIGTERM ends Shipru at once.
