@@ -38,6 +38,9 @@ struct State {
     /// Drafts begun, and how many of them may end, if not all.
     drafting: usize,
     drafts_held: Option<usize>,
+    /// Where the ledger is, for the cleaning to see whether Shipru has looked around yet.
+    ledger: Option<PathBuf>,
+    looked_before_cleaning: Option<bool>,
     history: Option<PathBuf>,
     issues: BTreeMap<ItemId, Issue>,
     public: BTreeMap<String, bool>,
@@ -378,6 +381,13 @@ impl Hub for &World {
 }
 
 impl Workshop for &World {
+    fn clean(&self) {
+        let mut state = self.state();
+        if let Some(ledger) = &state.ledger {
+            let looked = Reader::seen(ledger).unwrap().unwrap().as_secs() < 5;
+            state.looked_before_cleaning = Some(looked && state.drafting == 0);
+        }
+    }
     fn ready(&self, agent: &str) -> bool {
         !self.state().resting.iter().any(|name| name == agent)
     }
@@ -3090,6 +3100,36 @@ fn a_shipru_that_cannot_see_its_issues_looks_healthy() {
     setup.world.state().dark = false;
     engine.admit().unwrap();
     assert!(seen() < 5);
+}
+
+#[test]
+fn a_shipru_that_cleans_its_disk_first_looks_dead_to_whoever_started_it() {
+    let setup = Setup::new();
+    setup.world.state().ledger = Some(setup.dir.path().join("shipru.db"));
+    let engine = setup.engine();
+    let stop = &setup.world.stop;
+    let cleaned = || setup.world.state().looked_before_cleaning;
+    std::thread::scope(|scope| {
+        scope.spawn(|| engine.run(stop).unwrap());
+        while cleaned().is_none() {
+            std::thread::yield_now();
+        }
+        stop.request();
+    });
+    assert_eq!(cleaned(), Some(true));
+}
+
+#[test]
+fn a_shipru_that_is_told_to_stop_at_its_start_still_looks_around_and_cleans() {
+    let setup = Setup::new();
+    let ledger = setup.dir.path().join("shipru.db");
+    setup.world.state().ledger = Some(ledger.clone());
+    let engine = setup.engine();
+    setup.world.stop.request();
+    engine.run(&setup.world.stop).unwrap();
+    assert!(Reader::seen(&ledger).unwrap().unwrap().as_secs() > 1000);
+    assert!(Reader::open(&ledger).unwrap().unfinished().unwrap().is_empty());
+    assert_eq!(setup.world.state().looked_before_cleaning, None);
 }
 
 #[test]

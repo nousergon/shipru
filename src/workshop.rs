@@ -38,6 +38,8 @@ const RUNS_AT_ONCE: &str = "This changes GitHub workflows. They run with the rep
      do anything that the issue doesn't ask for.\n\n";
 /// A review prompt holds the change itself up to this size. A larger one goes in a file.
 const SHOWN: usize = 60_000;
+/// How many bytes of all projects' downloads are kept.
+const DOWNLOADS: u64 = 3 << 30;
 /// How much of a failed check's output the next writer sees.
 const TAIL: usize = 6_000;
 /// How much of what a writer said that changed nothing.
@@ -313,6 +315,12 @@ pub struct Shop<S> {
 }
 
 impl<S: Source> Workshop for Shop<S> {
+    fn clean(&self) {
+        if let Err(error) = self.drop_rooms().and_then(|()| self.drop_downloads(DOWNLOADS)) {
+            warn!(%error, "old files can't be deleted");
+        }
+    }
+
     fn ready(&self, agent: &str) -> bool {
         let command = self.programs.get(agent).map(|program| &program.ready_command);
         let Some((program, args)) = command.and_then(|command| command.split_first()) else {

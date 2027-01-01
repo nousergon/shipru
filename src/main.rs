@@ -32,9 +32,6 @@ use signal_hook::consts::{SIGINT, SIGTERM};
 use tracing::{error, info, info_span, warn};
 use uuid::Uuid;
 
-/// How many bytes of all projects' downloads are kept.
-const DOWNLOADS: u64 = 3 << 30;
-
 /// Runs any coding agent on your GitHub issues.
 #[derive(Parser)]
 #[command(version)]
@@ -587,9 +584,6 @@ fn work(config: &Config, ledger: &Path) -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(&config.folder)?;
     // Opening it shows that no other Shipru works here.
     let ledger = Ledger::open(ledger)?;
-    if let Err(error) = shop.drop_rooms().and_then(|()| shop.drop_downloads(DOWNLOADS)) {
-        warn!(%error, "old files can't be deleted");
-    }
     let engine = Engine::new(ledger, github, shop, config.settings()?, config.alerts(variable)?);
     info!("working");
     engine.run(&stop)?;
