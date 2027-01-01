@@ -251,6 +251,8 @@ pub struct Change {
 pub trait Workshop: Sync {
     /// Whether an agent may begin something now.
     fn ready(&self, agent: &str) -> bool;
+    /// Frees the disk of what earlier runs left. Only for before the work begins.
+    fn clean(&self) {}
     /// `budget` is what the session may cost, in millionths of a US dollar.
     fn write(
         &self,
@@ -553,6 +555,12 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             let newer: Vec<_> = newer.iter().map(ToString::to_string).collect();
             error!(items = ?newer, "a newer release wrote about them what this one can't read, so they are left alone");
         }
+        // First, because whoever starts Shipru waits for this look, and the cleaning can take half a minute.
+        let mut result = self.admit();
+        let mut looked = Some(Instant::now());
+        if result.is_ok() && !stop.stopping() {
+            self.workshop.clean();
+        }
         let queue = Queue::default();
         std::thread::scope(|scope| {
             let most = self
@@ -569,8 +577,6 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                     })
                 })
                 .collect();
-            let mut result = Ok(());
-            let mut looked: Option<Instant> = None;
             let mut looked_back: Option<Instant> = None;
             while !stop.stopping() {
                 if looked.is_none_or(|at| at.elapsed() >= REST) {
