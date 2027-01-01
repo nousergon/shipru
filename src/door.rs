@@ -190,6 +190,16 @@ impl Desk {
                     warn!(unreachable = kind, "the router gave no answer");
                     StatusCode::BAD_GATEWAY
                 })
+            })
+            .and_then(|answer| {
+                let sized = [header::CONTENT_LENGTH, header::TRANSFER_ENCODING];
+                let empty = [StatusCode::NO_CONTENT, StatusCode::NOT_MODIFIED].contains(&answer.status());
+                if empty || sized.iter().any(|name| answer.headers().contains_key(name)) {
+                    return Ok(answer);
+                }
+                // Such an answer ends when its connection does, so nobody could tell half of it from all of it.
+                warn!("the router's answer says neither its length nor that it comes in chunks");
+                Err(StatusCode::BAD_GATEWAY)
             });
         // Nobody is left to hear of an answer that can't be given.
         match answer {
@@ -302,14 +312,11 @@ impl Desk {
 /// Each part goes on as soon as it comes. An answer that breaks off gets no end, so the agent knows.
 fn pass_on(stream: &mut TcpStream, answer: Response<Body>) -> io::Result<()> {
     let (head, body) = answer.into_parts();
-    let mut text = format!("HTTP/1.1 {}\r\nconnection: close\r\n", head.status).into_bytes();
-    // An answer of the router that has no length ends when its connection does, whole or not. So it looks the same here.
-    let sized = [header::CONTENT_LENGTH, header::TRANSFER_ENCODING]
-        .iter()
-        .any(|name| head.headers.contains_key(name));
-    if sized {
-        text.extend_from_slice(b"transfer-encoding: chunked\r\n");
-    }
+    let mut text = format!(
+        "HTTP/1.1 {}\r\nconnection: close\r\ntransfer-encoding: chunked\r\n",
+        head.status
+    )
+    .into_bytes();
     for (name, value) in head.headers.iter().filter(|(name, _)| !OWN.contains(name)) {
         text.extend_from_slice(name.as_str().as_bytes());
         text.extend_from_slice(b": ");
@@ -322,14 +329,9 @@ fn pass_on(stream: &mut TcpStream, answer: Response<Body>) -> io::Result<()> {
     let mut part = [0; 16 * 1024];
     loop {
         let read = body.read(&mut part)?;
-        let mut chunk = vec![];
-        if sized {
-            chunk.extend_from_slice(format!("{read:x}\r\n").as_bytes());
-        }
+        let mut chunk = format!("{read:x}\r\n").into_bytes();
         chunk.extend_from_slice(&part[..read]);
-        if sized {
-            chunk.extend_from_slice(b"\r\n");
-        }
+        chunk.extend_from_slice(b"\r\n");
         stream.write_all(&chunk)?;
         if read == 0 {
             return Ok(());
@@ -521,8 +523,7 @@ mod tests {
         });
         let mut text = String::new();
         ask(&door, &door.made_up).read_to_string(&mut text).unwrap();
-        assert!(text.ends_with("\r\n\r\none\n"), "{text}");
-        assert!(!text.contains("transfer-encoding"), "{text}");
+        assert!(text.starts_with("HTTP/1.1 502") && !text.contains("one"), "{text}");
     }
 
     #[test]
