@@ -91,7 +91,16 @@ pub struct Reader(Connection, BTreeSet<ItemId>);
 /// The only ledger that can be written. It holds the lock until it is dropped or its process dies.
 pub struct Ledger {
     reader: Reader,
-    lock: File,
+    lock: Lock,
+}
+
+struct Lock(File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // Closing alone leaves the lock held by a child between fork and exec.
+        let _ = self.0.unlock();
+    }
 }
 
 // Both offers and issues compare distinct paths against the new request's list.
@@ -142,7 +151,10 @@ impl Reader {
             return Ok(None);
         };
         match lock.try_lock_shared() {
-            Ok(()) => Ok(None),
+            Ok(()) => {
+                lock.unlock().map_err(Error::Lock)?;
+                Ok(None)
+            }
             Err(TryLockError::WouldBlock) => Ok(Some(lock.metadata()?.modified()?.elapsed().unwrap_or_default())),
             Err(TryLockError::Error(error)) => Err(Error::Lock(error)),
         }
@@ -472,8 +484,9 @@ impl Ledger {
             TryLockError::WouldBlock => Error::InUse(path.to_owned()),
             TryLockError::Error(error) => Error::Lock(error),
         })?;
+        let lock = Lock(lock);
         // It has not looked around yet, whatever the one before it did.
-        lock.set_modified(UNIX_EPOCH).map_err(Error::Lock)?;
+        lock.0.set_modified(UNIX_EPOCH).map_err(Error::Lock)?;
 
         let mut db = Connection::open(path)?;
         // Readers and backups can work while Shipru writes, and a written entry survives a power cut.
@@ -501,7 +514,7 @@ impl Ledger {
 
     /// Leaves a sign that the loop still turns and sees its issues, for `Reader::seen`.
     pub fn alive(&self) -> Result<(), Error> {
-        self.lock.set_modified(SystemTime::now()).map_err(Error::Lock)
+        self.lock.0.set_modified(SystemTime::now()).map_err(Error::Lock)
     }
 
     /// Adds one event and returns what the item became. A refused event changes nothing.
@@ -648,4 +661,16 @@ fn is_newer(event: &str) -> bool {
     event["release"]
         .as_str()
         .is_some_and(|by| numbers(by) > numbers(RELEASE))
+}
+
+#[cfg(test)]
+#[test]
+fn a_child_starting_git_keeps_a_closed_ledger_locked() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shipru.db");
+    let ledger = Ledger::open(&path).unwrap();
+    // Between fork and exec the child shares the same open file description.
+    let _inherited = ledger.lock.0.try_clone().unwrap();
+    drop(ledger);
+    Ledger::open(&path).unwrap();
 }
