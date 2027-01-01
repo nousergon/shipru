@@ -288,13 +288,17 @@ fn candidates() -> Vec<Value> {
 }
 
 fn compare_sample(input: &[u8]) -> Output {
+    compare_file("compare-sample", input)
+}
+
+fn compare_file(command: &str, input: &[u8]) -> Output {
     let files = TempDir::new().unwrap();
     let path = files.path().join("candidates.json");
     fs::write(&path, input).unwrap();
     let empty = TempDir::new().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_shipru"))
         .current_dir(empty.path())
-        .arg("compare-sample")
+        .arg(command)
         .arg(path)
         .output()
         .unwrap();
@@ -384,4 +388,69 @@ fn compare_sample_rejects_incomplete_or_malformed_answers() {
         assert!(!output.status.success());
         assert!(output.stdout.is_empty());
     }
+}
+
+#[test]
+fn compare_manifest_hides_answers_and_group_order_without_settings() {
+    let mut rows = candidates();
+    // Keep the first group's z/code revision and put a clean commit before the public one.
+    rows[22]["commit"] = json!(format!("{:040x}", 1));
+    rows.remove(1);
+    let sample = compare_sample(&serde_json::to_vec(&rows).unwrap());
+    assert!(sample.status.success());
+    let first = compare_file("compare-manifest", &sample.stdout);
+    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+    assert!(first.stdout.ends_with(b"]\n"));
+
+    let mut selected: Vec<Value> = serde_json::from_slice(&sample.stdout).unwrap();
+    let mut expected: Vec<_> = selected
+        .iter()
+        .map(|row| {
+            let repo = if row["issue"] == "a/issues#1:z/code" {
+                "z/code"
+            } else {
+                "nousergon/shipru"
+            };
+            (repo, row["commit"].as_str().unwrap(), &row["writer_family"])
+        })
+        .collect();
+    expected.sort_by_key(|&(repo, commit, _)| (repo, commit));
+    let expected: Vec<_> = expected
+        .into_iter()
+        .map(|(repo, commit, family)| json!({"repo": repo, "commit": commit, "writer_family": family}))
+        .collect();
+    assert_eq!(serde_json::from_slice::<Vec<Value>>(&first.stdout).unwrap(), expected);
+
+    selected.reverse();
+    let second = compare_file("compare-manifest", &serde_json::to_vec(&selected).unwrap());
+    assert!(second.status.success());
+    assert_eq!(second.stdout, first.stdout);
+}
+
+#[test]
+fn compare_manifest_rejects_duplicates_wrong_counts_and_missing_evidence_before_writing() {
+    let rows = candidates();
+    let mut sample: Vec<_> = rows.chunks(11).flat_map(|group| &group[..10]).cloned().collect();
+    let reject = |rows: &[Value], reason: &str| {
+        let output = compare_file("compare-manifest", &serde_json::to_vec(rows).unwrap());
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains(reason), "{error}");
+        assert!(!error.contains(REVISION));
+    };
+    reject(&sample[..29], "clean has 9");
+    let mut extra = sample.clone();
+    extra.push(rows[10].clone());
+    reject(&extra, "found_in_review has 11");
+    extra.remove(19);
+    reject(&extra, "found_in_review has 11");
+
+    let mut invalid = sample.clone();
+    invalid[29]["evidence"] = Value::Null;
+    reject(&invalid, "invalid candidate at row 30");
+
+    sample[29]["issue"] = json!("a/issues#2:Nousergon/SHIPRU");
+    sample[29]["commit"] = json!(REVISION.to_uppercase());
+    reject(&sample, "duplicate revision at row 30");
 }
