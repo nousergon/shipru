@@ -116,6 +116,8 @@ struct State {
     reject_comment: bool,
     /// GitHub refuses to report checks or verdicts.
     mute: bool,
+    /// Somebody turns the pull request into a draft after this many looks at it.
+    drafted_after: Option<u32>,
     /// Crash at this call to the outside, before it or after it.
     fuse: Option<(u32, bool)>,
 }
@@ -265,6 +267,15 @@ impl Hub for &World {
     fn pull(&self, id: &ItemId) -> Result<Option<Pull>, Trouble> {
         Ok(self.call(|s| {
             let mut pull = s.pulls.get(id).cloned();
+            if pull.is_some()
+                && let Some(left) = s.drafted_after
+            {
+                s.drafted_after = left.checked_sub(1);
+                if left == 0 {
+                    s.pulls.get_mut(id).unwrap().draft = Some("1".into());
+                    pull.clone_from(&s.pulls.get(id).cloned());
+                }
+            }
             if let (Some(pull), Some(before), 1..) = (&mut pull, &s.before, s.late) {
                 pull.head.clone_from(before);
                 s.late -= 1;
@@ -4505,4 +4516,46 @@ fn a_persons_commit_on_a_draft_no_longer_ends_its_landing() {
     drop(state);
     setup.drive();
     assert_eq!(setup.item().stage, Stage::Stopped);
+}
+
+#[test]
+fn a_draft_made_during_a_step_is_reviewed_pushed_or_merged() {
+    for before in ["review", "push", "merge"] {
+        let setup = Setup::new();
+        match before {
+            "merge" => setup.until_reviewed(),
+            "push" => {
+                setup.world.state().blocked = vec![Blocked::Draft(Draft::CheckFailed, "lint failed".into())];
+                setup.until_drafted();
+                // The check on GitHub fails, and the repair passes its own.
+                for _ in 0..3 {
+                    setup.engine().step(&id()).unwrap();
+                }
+                assert_eq!(setup.item().stage, Stage::Reviewing);
+            }
+            _ => {
+                setup.world.state().blocked = vec![Blocked::Pending];
+                setup.drive();
+            }
+        }
+        let reviews = setup.world.state().reviewed_pulls.len();
+        // The first look of the step finds no draft yet.
+        setup.world.state().drafted_after = Some(1);
+        assert_eq!(setup.engine().step(&id()).unwrap(), Next::Again, "{before}");
+        setup.drive();
+        assert!(setup.item().waits_for_person, "{before}");
+        let state = setup.world.state();
+        assert_eq!(state.reviewed_pulls.len(), reviews, "{before}");
+        assert!(
+            !state
+                .changes
+                .iter()
+                .any(|change| change == "push c2" || change.starts_with("merge"))
+        );
+        drop(state);
+
+        setup.world.state().pulls.get_mut(&id()).unwrap().draft = None;
+        setup.drive();
+        assert_eq!(setup.item().stage, Stage::Landed, "{before}");
+    }
 }

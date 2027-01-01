@@ -382,6 +382,8 @@ struct FailedAgent {
 enum Interrupted {
     Failed(Failure, Option<FailedAgent>),
     Ledger(ledger::Error),
+    /// Somebody turned the pull request into a draft during the step. The next one says so and waits.
+    Drafted,
 }
 
 impl From<ledger::Error> for Interrupted {
@@ -714,7 +716,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 Some(item) if wants_round(&item, &label) => {
                     if self.same_words(&item, &issue.title, &issue.body) && !self.used_up(&item) {
                         match self.decline_label(&id, &item, label, &issue.title, &issue.body) {
-                            Ok(()) => {}
+                            Ok(()) | Err(Interrupted::Drafted) => {}
                             Err(Interrupted::Ledger(error)) => return Err(error),
                             Err(Interrupted::Failed(failure, _)) => {
                                 if let Fault::Ours(what) = failure.fault {
@@ -872,6 +874,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 Ok(next)
             }
             Err(Interrupted::Ledger(error)) => Err(error),
+            Err(Interrupted::Drafted) => Ok(Next::Again),
             Err(Interrupted::Failed(failure, agent)) => {
                 // No other agent has more room.
                 let agent = agent.filter(|_| failure.fault != Fault::Ours(Ours::Disk));
@@ -1456,7 +1459,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                         id,
                         Action::Merge,
                         || self.hub.merge_requested(id, head),
-                        || self.hub.request_merge(id, &pull).map(|()| true),
+                        || {
+                            self.still_ready(id)?;
+                            Ok::<_, Interrupted>(self.hub.request_merge(id, &pull).map(|()| true)?)
+                        },
                     )?;
                 }
                 Ok(Next::Later)
@@ -1492,6 +1498,14 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                     ready for review.";
         self.comment_once(id, &format!("draft-{time}"), text)?;
         Ok(Next::Later)
+    }
+
+    /// Asks again just before a review, a push or a merge, since a step can take long.
+    fn still_ready(&self, id: &ItemId) -> Result<(), Interrupted> {
+        match self.hub.pull(id)? {
+            Some(pull) if pull.state == PullState::Open && pull.draft.is_some() => Err(Interrupted::Drafted),
+            _ => Ok(()),
+        }
     }
 
     fn record_wait(&self, id: &ItemId, head: &str, waits_for_person: bool) -> Result<(), ledger::Error> {
@@ -1744,6 +1758,9 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             return self.stop(id, item, why);
         };
 
+        if item.offered.is_none() {
+            self.still_ready(id)?;
+        }
         info!(item = %id, agent = reviewer.name, "a review begins");
         let mut issue = issue.clone();
         issue.heard.extend_from_slice(&item.turned_down);
@@ -1875,7 +1892,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             id,
             Action::Push,
             || Ok(self.hub.pushed(id)?.as_deref() == Some(head)),
-            || self.hub.push(id, head, workflows),
+            || {
+                self.still_ready(id)?;
+                Ok::<_, Interrupted>(self.hub.push(id, head, workflows)?)
+            },
         )?;
         if !pushed {
             return Ok(None);
@@ -2271,12 +2291,12 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
 
     /// Changes GitHub at most once. It asks first, and writes down what it is
     /// about to do before doing it. Returns whether it is done now.
-    fn once(
+    fn once<E: Into<Interrupted>>(
         &self,
         id: &ItemId,
         action: Action,
         done: impl Fn() -> Result<bool, Trouble>,
-        act: impl Fn() -> Result<bool, Trouble>,
+        act: impl Fn() -> Result<bool, E>,
     ) -> Result<bool, Interrupted> {
         let already = done()?;
         if let Some(pending) = self.item(id)?.and_then(|item| item.pending) {
@@ -2286,7 +2306,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             return Ok(true);
         }
         self.record(id, &Event::Intended { action })?;
-        let done = act()?;
+        let done = act().map_err(Into::into)?;
         self.settle(id, action, done, None)?;
         Ok(done)
     }

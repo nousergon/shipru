@@ -521,15 +521,6 @@ fn with_checks(
                 let info = json!({ "hasNextPage": page + 1 < pages.len(), "endCursor": "next" });
                 let rollup = json!({ "contexts": { "nodes": checks, "pageInfo": info } });
                 let mut node = node.clone();
-                // GitHub shows the last event of the kinds that the question names.
-                if let Some(events) = node["timelineItems"]["nodes"].as_array_mut() {
-                    let asked = body["query"].as_str().unwrap().replace('_', "").to_lowercase();
-                    events.retain(|event| {
-                        let kind = event["__typename"].as_str().unwrap_or_default();
-                        asked.contains(&kind.to_lowercase())
-                    });
-                    events.drain(..events.len().saturating_sub(1));
-                }
                 node["commits"] = json!({ "nodes": [{ "commit": { "oid": oid, "statusCheckRollup": rollup } }] });
                 (
                     200,
@@ -728,7 +719,7 @@ fn a_person_who_stops_a_merge_is_overruled_or_a_merge_queue_that_refuses_is_aske
 }
 
 #[test]
-fn a_draft_that_is_ready_again_looks_taken_over_or_like_one_that_waits() {
+fn a_pull_request_looks_like_a_draft_when_it_is_none_or_the_other_way_round() {
     let found = |draft: Value, drafted: Value| {
         let mut open = pull(9, "OPEN", None, false);
         open["isDraft"] = draft;
@@ -741,13 +732,29 @@ fn a_draft_that_is_ready_again_looks_taken_over_or_like_one_that_waits() {
     assert_eq!(found(json!(true), json!({ "nodes": [] })).as_deref(), Some("P9"));
     assert_eq!(found(json!(false), drafted.clone()), None);
     assert_eq!(found(Value::Null, drafted), None);
+}
 
-    // The merge stopped in the name of whoever turned the pull request into a draft.
-    let stopped = json!({ "__typename": "AutoMergeDisabledEvent", "actor": { "login": "owner" } });
-    let ready = json!({ "__typename": "ReadyForReviewEvent" });
-    let node = json!({ "mergeable": "MERGEABLE", "timelineItems": { "nodes": [stopped, ready] } });
-    let blocked = with_checks(node, vec![("c9", json!([]))], ["SUCCESS"; 2], json!([]));
-    assert_eq!(blocked.unwrap(), None);
+#[test]
+fn a_merge_that_a_draft_stopped_ends_the_work_or_a_draft_hides_who_stopped_it_before() {
+    let after = |event: &str, by: &str, at: &str| {
+        let stop = json!({ "__typename": event, "createdAt": at, "actor": { "login": by } });
+        let drafted = json!([{ "createdAt": "2026-01-01T10:00:00Z" }, { "createdAt": "2026-01-01T12:00:00Z" }]);
+        let node = json!({
+            "mergeable": "MERGEABLE", "timelineItems": { "nodes": [stop] }, "drafted": { "nodes": drafted },
+        });
+        with_checks(node, vec![("c9", json!([]))], ["SUCCESS"; 2], json!([])).unwrap()
+    };
+    let queue = "github-merge-queue";
+    for at in ["2026-01-01T09:59:59Z", "2026-01-01T12:00:02Z"] {
+        assert_eq!(after("AutoMergeDisabledEvent", "owner", at), None);
+        assert_eq!(after("RemovedFromMergeQueueEvent", queue, at), None);
+    }
+    let before = "2026-01-01T11:59:30Z";
+    for event in ["AutoMergeDisabledEvent", "RemovedFromMergeQueueEvent"] {
+        assert_eq!(after(event, "owner", before), Some(Blocked::TakenOver));
+    }
+    let refused = after("RemovedFromMergeQueueEvent", queue, before);
+    assert!(matches!(refused, Some(Blocked::Draft(Draft::CheckFailed, _))));
 }
 
 #[test]
