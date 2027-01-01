@@ -1501,7 +1501,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         // A draft that nobody may review can't land, so it isn't written. It builds on what others wrote before it.
         let wrote = self.workshop.writers(id)?;
         let before = self.barred(&wrote);
-        let skips = self.skips_review(issue);
+        let skips = self.goes_unreviewed(item, issue);
         let (roster, names_writers) = self.roster();
         let usable = |roster: &Roster, writer: &Agent| {
             (labels_known || writer.not_for.is_empty())
@@ -1603,7 +1603,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         if item.refused_by.len() >= 2 {
             return self.stop(id, item, StopReason::ContentRefused);
         }
-        let mut skips = self.skips_review(issue).filter(|_| before.is_none());
+        let mut skips = self.goes_unreviewed(item, issue).filter(|_| before.is_none());
         let mut writers = None;
         if skips == Some(Unreviewed::Label) && !issue.offered && self.settings.unreviewed_writers.is_some() {
             let wrote = self.workshop.writers(id)?;
@@ -1902,6 +1902,12 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             .unreviewed_writers
             .as_ref()
             .is_none_or(|allowed| wrote.iter().chain(next).all(|name| allowed.contains(name)))
+    }
+
+    /// A rewritten issue may count as smaller, but reviews have found faults in this work. So a label no longer excuses it.
+    fn goes_unreviewed(&self, item: &Item, issue: &Issue) -> Option<Unreviewed> {
+        self.skips_review(issue)
+            .filter(|why| *why == Unreviewed::Off || item.refusals_ever == 0)
     }
 
     /// Who works at this moment, and whether a person chose who writes. A choice that is wrong counts as none.
