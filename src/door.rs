@@ -16,6 +16,7 @@ use std::{
 use tracing::warn;
 use ureq::{
     Agent, Body, SendBody,
+    config::Config,
     http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, header},
 };
 use uuid::Uuid;
@@ -56,10 +57,10 @@ struct Desk {
     /// What the agent sends, and what the router gets instead.
     made_up: HeaderValue,
     real: HeaderValue,
-    agent: Agent,
+    config: Config,
     closed: AtomicBool,
-    /// The agent's side of each request that runs, by number.
-    running: Mutex<HashMap<u64, TcpStream>>,
+    /// Both sides of each request that runs, by number.
+    running: Mutex<HashMap<u64, (TcpStream, Agent)>>,
 }
 
 impl Door {
@@ -81,7 +82,7 @@ impl Door {
             made_up: bearer(&made_up)?,
             real: bearer(key)?,
             router: router.clone(),
-            agent: config.into(),
+            config,
             closed: AtomicBool::new(false),
             running: Mutex::default(),
         });
@@ -91,12 +92,12 @@ impl Door {
                 if inside.closed() {
                     return;
                 }
-                let Some(stream) = stream.ok().and_then(|stream| inside.admit(number, stream)) else {
+                let Some((stream, agent)) = stream.ok().and_then(|stream| inside.admit(number, stream)) else {
                     continue;
                 };
                 let desk = inside.clone();
                 let begun = thread::Builder::new().spawn(move || {
-                    desk.serve(stream);
+                    desk.serve(number, stream, &agent);
                     desk.running().remove(&number);
                 });
                 // Without a thread for it, this one request fails, and the agent asks again.
@@ -139,18 +140,18 @@ impl Desk {
     /// Ends each request that runs, on both sides, so that none outlives the session with the key.
     fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        for (_, stream) in self.running().drain() {
+        for (_, (stream, agent)) in self.running().drain() {
             let _ = stream.shutdown(Shutdown::Both);
+            agent.shutdown();
         }
-        self.agent.clone().shutdown();
     }
 
-    fn running(&self) -> MutexGuard<'_, HashMap<u64, TcpStream>> {
+    fn running(&self) -> MutexGuard<'_, HashMap<u64, (TcpStream, Agent)>> {
         self.running.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Nothing if the session is over or too many run, whoever they are from.
-    fn admit(&self, number: u64, mut stream: TcpStream) -> Option<TcpStream> {
+    fn admit(&self, number: u64, mut stream: TcpStream) -> Option<(TcpStream, Agent)> {
         let other = stream.try_clone().ok()?;
         let mut running = self.running();
         // Whoever closes comes before this or finds it here.
@@ -162,12 +163,14 @@ impl Desk {
             refuse(&mut stream, StatusCode::SERVICE_UNAVAILABLE);
             return None;
         }
-        running.insert(number, other);
-        Some(stream)
+        // One of its own, so that one request can end alone.
+        let agent = Agent::from(self.config.clone());
+        running.insert(number, (other, agent.clone()));
+        Some((stream, agent))
     }
 
     /// One request and its answer. Then the connection ends.
-    fn serve(&self, mut stream: TcpStream) {
+    fn serve(self: &Arc<Self>, number: u64, mut stream: TcpStream, agent: &Agent) {
         let answer = stream
             .try_clone()
             .map_err(|_| StatusCode::BAD_REQUEST)
@@ -178,7 +181,11 @@ impl Desk {
                 })
             })
             .and_then(|request| {
-                self.agent.run(request).map_err(|error| {
+                let (desk, pi, router) = (self.clone(), stream.try_clone(), agent.clone());
+                let pi = pi.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                let watch = thread::Builder::new().spawn(move || desk.end_with(number, &pi, router));
+                watch.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                agent.run(request).map_err(|error| {
                     // Without the address, which may hold a secret.
                     let kind = matches!(error, ureq::Error::Timeout(_) | ureq::Error::Io(_));
                     warn!(unreachable = kind, "the router gave no answer");
@@ -190,7 +197,20 @@ impl Desk {
             Ok(answer) => drop(pass_on(&mut stream, answer)),
             Err(status) => refuse(&mut stream, status),
         }
-        let _ = stream.shutdown(Shutdown::Write);
+        // This also wakes the thread that watches for its end.
+        let _ = stream.shutdown(Shutdown::Both);
+    }
+
+    /// Ends a request at the router when Pi is gone, as web servers do. Else an answer that nobody reads is still paid for.
+    fn end_with(&self, number: u64, pi: &TcpStream, router: Agent) {
+        while self.running().contains_key(&number) {
+            match pi.peek(&mut [0]) {
+                // More of the request, which another thread reads.
+                Ok(1..) => thread::sleep(Duration::from_secs(1)),
+                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+                Ok(0) | Err(_) => return router.shutdown(),
+            }
+        }
     }
 
     fn read(&self, mut sent: Sent) -> Result<Request<SendBody<'static>>, StatusCode> {
@@ -269,11 +289,14 @@ impl Desk {
 /// Each part goes on as soon as it comes. An answer that breaks off gets no end, so the agent knows.
 fn pass_on(stream: &mut TcpStream, answer: Response<Body>) -> io::Result<()> {
     let (head, body) = answer.into_parts();
-    let mut text = format!(
-        "HTTP/1.1 {}\r\nconnection: close\r\ntransfer-encoding: chunked\r\n",
-        head.status
-    )
-    .into_bytes();
+    let mut text = format!("HTTP/1.1 {}\r\nconnection: close\r\n", head.status).into_bytes();
+    // An answer of the router that has no length ends when its connection does, whole or not. So it looks the same here.
+    let sized = [header::CONTENT_LENGTH, header::TRANSFER_ENCODING]
+        .iter()
+        .any(|name| head.headers.contains_key(name));
+    if sized {
+        text.extend_from_slice(b"transfer-encoding: chunked\r\n");
+    }
     for (name, value) in head.headers.iter().filter(|(name, _)| !OWN.contains(name)) {
         text.extend_from_slice(name.as_str().as_bytes());
         text.extend_from_slice(b": ");
@@ -286,9 +309,14 @@ fn pass_on(stream: &mut TcpStream, answer: Response<Body>) -> io::Result<()> {
     let mut part = [0; 16 * 1024];
     loop {
         let read = body.read(&mut part)?;
-        let mut chunk = format!("{read:x}\r\n").into_bytes();
+        let mut chunk = vec![];
+        if sized {
+            chunk.extend_from_slice(format!("{read:x}\r\n").as_bytes());
+        }
         chunk.extend_from_slice(&part[..read]);
-        chunk.extend_from_slice(b"\r\n");
+        if sized {
+            chunk.extend_from_slice(b"\r\n");
+        }
         stream.write_all(&chunk)?;
         if read == 0 {
             return Ok(());
@@ -466,6 +494,31 @@ mod tests {
             let _ = stream.read_to_end(&mut rest);
             assert!(!rest.starts_with(b"HTTP/1.1 200"));
         }
+        assert!(began.elapsed() < SLOW / 2);
+    }
+
+    #[test]
+    fn an_answer_without_a_length_looks_whole() {
+        let (door, _heard) = router(|stream| {
+            write!(stream, "HTTP/1.1 200 OK\r\n\r\none\n").unwrap();
+        });
+        let mut text = String::new();
+        ask(&door, &door.made_up).read_to_string(&mut text).unwrap();
+        assert!(text.ends_with("\r\n\r\none\n"), "{text}");
+        assert!(!text.contains("transfer-encoding"), "{text}");
+    }
+
+    #[test]
+    fn a_request_is_paid_for_after_pi_gave_it_up() {
+        let (send, ended) = mpsc::channel();
+        let (door, heard) = router(move |stream| {
+            stream.set_read_timeout(Some(SLOW)).unwrap();
+            send.send(more(stream, &mut vec![])).unwrap();
+        });
+        let (waits, began) = (ask(&door, &door.made_up), Instant::now());
+        heard.recv().unwrap();
+        drop(waits);
+        assert_eq!(ended.recv().unwrap().unwrap(), 0);
         assert!(began.elapsed() < SLOW / 2);
     }
 
