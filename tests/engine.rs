@@ -4255,6 +4255,29 @@ fn a_change_of_two_writers_is_excused_by_the_last_one_alone() {
 }
 
 #[test]
+fn a_change_that_reviews_refused_lands_unreviewed_once_its_issue_counts_as_small() {
+    let setup = small_issue(&["one", "two"]);
+    let relabel = |size: &str, label: &str| {
+        let mut state = setup.world.state();
+        let issue = state.issues.get_mut(&id()).unwrap();
+        issue.labels = vec![size.into()];
+        issue.label = Some(label.into());
+        issue.body.push_str(label);
+    };
+    relabel("large", "1");
+    setup.world.state().reviews = vec![fail("c"), fail("b")];
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Stopped);
+    assert_eq!(setup.item().refusals_ever, 2);
+
+    relabel("small", "2");
+    let before = setup.world.state().reviewed_pulls.len();
+    setup.drive();
+    assert_eq!(setup.world.state().reviewed_pulls.len(), before + 1);
+    assert_eq!(setup.item().stage, Stage::Landed);
+}
+
+#[test]
 fn an_agent_writes_what_nobody_may_review() {
     let mut setup = small_issue(&["two"]);
     setup.settings.reviewers.truncate(1);
