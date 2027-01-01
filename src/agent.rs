@@ -411,10 +411,11 @@ impl Usage {
 /// provider's words. Only their letters count: one writes `usageLimitExceeded`, another `usage_limit_exceeded`
 /// or "usage limit exceeded".
 fn unpaid(message: &str, names: &[String]) -> bool {
-    const SIGNS: [&str; 9] = [
+    const SIGNS: [&str; 10] = [
         "insufficientbalance",
         "insufficientcredit",
         "insufficientquota",
+        "exceededyourcurrentquota",
         "creditbalance",
         "availablecredits",
         "outofcredit",
@@ -519,6 +520,11 @@ mod tests {
             ),
             (
                 r#"Internal error: router API error (429): {"message":"You exceeded your current quota, please check your plan and billing details.","type":"insufficient_quota","param":null,"code":"insufficient_quota"}"#,
+                true,
+            ),
+            // OpenAI says it inside an answer with status 200, and Pi passes on the sentence alone.
+            (
+                "Internal error: You exceeded your current quota, please check your plan and billing details.",
                 true,
             ),
             ("Internal error: 402: Insufficient Balance", true),
