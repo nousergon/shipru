@@ -881,9 +881,8 @@ impl<S: Source> Shop<S> {
         let kept = self.downloads(id);
         fs::create_dir_all(&kept).map_err(no_room)?;
         // Shows `drop_downloads` that it is in use.
-        fs::File::open(&kept)
-            .and_then(|kept| kept.set_modified(SystemTime::now()))
-            .map_err(no_room)?;
+        let folder = fs::File::open(&kept).map_err(no_room)?;
+        folder.set_modified(SystemTime::now()).map_err(no_room)?;
         let sandbox = Sandbox {
             code: &room.code,
             may_write: true,
@@ -892,11 +891,32 @@ impl<S: Source> Shop<S> {
             net: Net::Hosts(&install.hosts),
             env: &self.env(id),
         };
-        self.confine(id, shell(&install.command), &sandbox)?
-            .map_err(|output| Failure {
+        // A failed install can itself leave files behind. Only retry if there was something here before.
+        let had_downloads = fs::read_dir(&kept)
+            .and_then(|mut entries| entries.next().transpose())
+            .map_err(no_room)?
+            .is_some();
+        let run = || self.run_command(shell(&install.command), &sandbox);
+        let mut output = run()?;
+        if had_downloads && !output.status.success() && !output.timed_out {
+            self.replace_downloads(&kept, folder).map_err(no_room)?;
+            let again = run();
+            let passed = again.as_ref().is_ok_and(succeeded);
+            warn!(item = %id, repo = id.repo(), passed, "the install ran a second time");
+            output = again?;
+        }
+        if let Err(detail) = self.judge(id, &output) {
+            let shown = self.hide(id, &output.text);
+            let last = shown.trim_end().lines().next_back().unwrap_or("it printed nothing");
+            let last = &last[..last.floor_char_boundary(300)];
+            return Err(Failure {
                 fault: Fault::Ours(Ours::BrokenBase),
-                detail: format!("what the project depends on can't be installed:\n\n{output}"),
-            })?;
+                detail: format!(
+                    "what the project depends on can't be installed ({}): {last}\n\n{detail}",
+                    output.status
+                ),
+            });
+        }
         if let Some(add) = &install.add
             && !packages.is_empty()
         {
@@ -912,6 +932,15 @@ impl<S: Source> Shop<S> {
         // A link into what is kept would let an agent change it for everyone.
         unlink(&room.code).map_err(no_room)?;
         Ok(repo.turn(&room.code, default, commit)?)
+    }
+
+    /// Leave the old folder for drop_rooms. Two failed installs must not move each other's replacement.
+    fn replace_downloads(&self, kept: &Path, folder: fs::File) -> io::Result<()> {
+        folder.lock()?;
+        if kept.try_exists()? && fs::metadata(kept)?.ino() == folder.metadata()?.ino() {
+            fs::rename(kept, self.dir.join("rooms").join(Uuid::new_v4().to_string()))?;
+        }
+        fs::create_dir_all(kept)
     }
 
     /// Deletes what a step left behind when it was ended before it could tidy up. Only for before the work begins.
@@ -1071,10 +1100,12 @@ impl<S: Source> Shop<S> {
 
     /// Runs a command in a sandbox. The inner error is what it printed last before it failed.
     fn confine(&self, id: &ItemId, command: Command, sandbox: &Sandbox) -> Result<Result<(), String>, Trouble> {
-        let turn = self.turn();
-        let output = sandbox.run(command, self.limits.check)?;
-        drop(turn);
-        Ok(self.judge(id, &output))
+        Ok(self.judge(id, &self.run_command(command, sandbox)?))
+    }
+
+    fn run_command(&self, command: Command, sandbox: &Sandbox) -> Result<Output, Trouble> {
+        let _turn = self.turn();
+        sandbox.run(command, self.limits.check)
     }
 
     fn turn(&self) -> Option<MutexGuard<'_, ()>> {
@@ -1083,7 +1114,7 @@ impl<S: Source> Shop<S> {
     }
 
     fn judge(&self, id: &ItemId, output: &Output) -> Result<(), String> {
-        if output.status.success() && !output.timed_out {
+        if succeeded(output) {
             return Ok(());
         }
         // The next draft gets this, and it may be shown on GitHub.
@@ -1218,6 +1249,10 @@ impl<S: Source> Shop<S> {
         };
         (Some(work), result)
     }
+}
+
+fn succeeded(output: &Output) -> bool {
+    output.status.success() && !output.timed_out
 }
 
 fn shell(line: &str) -> Command {
