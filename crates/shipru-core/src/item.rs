@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, fmt, str::FromStr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    str::FromStr,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -196,6 +200,8 @@ pub struct Item {
     /// For each reviewer without a usable verdict on `head`, the last failure in milliseconds and the count.
     /// The first failure delays a retry. The second rules the reviewer out for this version.
     pub no_verdict: BTreeMap<String, (u64, u32)>,
+    /// Reviewers who refused the text on this version.
+    pub refused_by: BTreeSet<String>,
     /// When a reviewer last ran on this version, including sessions that failed for other reasons.
     pub last_review: Option<u64>,
     /// Drafts refused since the issue was last labelled.
@@ -326,6 +332,7 @@ impl Item {
             turned_down: vec![],
             given_up: vec![],
             no_verdict: BTreeMap::new(),
+            refused_by: BTreeSet::new(),
             last_review: None,
             content_refused: None,
             review: None,
@@ -415,6 +422,7 @@ impl Item {
                 head: Some(head.clone()),
                 no_change: *files == 0,
                 no_verdict: BTreeMap::new(),
+                refused_by: BTreeSet::new(),
                 last_review: None,
                 content_refused: None,
                 review: None,
@@ -425,6 +433,7 @@ impl Item {
             (Stage::Checking | Stage::Reviewing | Stage::Landing, Event::CaughtUp { head }) => Ok(Self {
                 head: Some(head.clone()),
                 no_verdict: BTreeMap::new(),
+                refused_by: BTreeSet::new(),
                 last_review: None,
                 content_refused: None,
                 review: None,
@@ -529,17 +538,17 @@ impl Item {
             (stage, Event::Failed { fault, detail, agent }) if stage.unfinished() => Ok(match (stage, fault) {
                 (_, Fault::Ours(Ours::NoVerdict))
                 | (Stage::Reviewing, Fault::Ours(Ours::OutOfTime | Ours::ContentRefused)) => {
-                    let mut no_verdict = item.no_verdict.clone();
+                    let mut next = item.clone();
+                    next.last_review = Some(at);
+                    next.content_refused = (*fault == Fault::Ours(Ours::ContentRefused)).then(|| detail.clone());
                     if let Some(name) = agent {
-                        let failure = no_verdict.entry(name.clone()).or_default();
+                        let failure = next.no_verdict.entry(name.clone()).or_default();
                         *failure = (at, failure.1 + 1);
+                        if next.content_refused.is_some() && !name.trim().is_empty() {
+                            next.refused_by.insert(name.clone());
+                        }
                     }
-                    Self {
-                        no_verdict,
-                        last_review: Some(at),
-                        content_refused: (*fault == Fault::Ours(Ours::ContentRefused)).then(|| detail.clone()),
-                        ..item.clone()
-                    }
+                    next
                 }
                 (Stage::Ready, Fault::Draft(_)) => return Err(illegal()),
                 (Stage::Drafting, Fault::Ours(Ours::ContentRefused)) | (_, Fault::Draft(_)) => {
@@ -813,6 +822,27 @@ mod tests {
             (item.stage, item.failed_drafts, item.no_verdict.get("two")),
             (Stage::Reviewing, 0, Some(&(0, 1)))
         );
+    }
+
+    #[test]
+    fn an_unnamed_refusal_or_one_on_an_older_version_counts_as_another_reviewer() {
+        let refused = Fault::Ours(Ours::ContentRefused);
+        let events = with(
+            until_reviewing(),
+            [
+                failed(refused),
+                Event::Failed {
+                    fault: refused,
+                    detail: String::new(),
+                    agent: None,
+                },
+                failed(Fault::Ours(Ours::NoVerdict)),
+            ],
+        );
+        let item = after(&events).unwrap();
+        assert_eq!(item.refused_by, BTreeSet::from(["two".into()]));
+        let newer = after(&with(events, [Event::CaughtUp { head: "b".into() }])).unwrap();
+        assert!(newer.refused_by.is_empty());
     }
 
     #[test]

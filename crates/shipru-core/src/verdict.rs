@@ -25,7 +25,8 @@ pub enum Verdict {
 
 impl Verdict {
     /// The form a reviewer is told to answer in.
-    pub const FORM: &str = r#"End your answer with exactly one line of JSON, not in a code block, and nothing after it. If the change is good:
+    pub const FORM: &str = r#"Describe the form of an example secret. Never write one out in full.
+End your answer with exactly one line of JSON, not in a code block, and nothing after it. If the change is good:
 {"verdict":"pass","notes":[]}
 If it has a defect, name every one with its file and the line in the new code:
 {"verdict":"fail","findings":[{"file":"src/a.py","line":12,"problem":"What goes wrong, and when"}],"notes":[]}
