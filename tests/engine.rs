@@ -3399,18 +3399,40 @@ fn a_closed_or_unlabelled_issue_waits_for_a_writer_to_be_free() {
 
 #[test]
 fn a_failed_list_sends_the_queue_to_github_one_issue_at_a_time() {
-    let setup = while_a_draft_runs(
-        |state| {
-            state.dark = true;
-            state.issues.get_mut(&id()).unwrap().open = false;
-            // A review runs after any missing issues would have been checked.
-            state.offer_id = Some("acme/app#3".parse().unwrap());
-            state.offer = Some(offer("p1", "1"));
-        },
-        |state, _| state.reads_at_first_comment.is_some(),
-    );
+    let mut setup = Setup::new();
+    (setup.settings.parallel, setup.settings.reviews) = (1, 0);
+    let (engine, stop) = (setup.engine(), &setup.world.stop);
+    engine.admit().unwrap();
+    {
+        let mut state = setup.world.state();
+        state.dark = true;
+        state.issues.get_mut(&id()).unwrap().open = false;
+        state.offer_id = Some("acme/app#3".parse().unwrap());
+        state.offer = Some(offer("p1", "1"));
+    }
+    engine.admit().unwrap();
+    let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+    let withdrawn = std::thread::scope(|scope| {
+        let run = scope.spawn(|| engine.run(stop));
+        let finished =
+            (0..500).any(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                let commented = setup.world.state().reads_at_first_comment.is_some();
+                commented
+                    && reader.entries().unwrap().iter().any(|entry| {
+                        entry.id == id() && matches!(entry.event, Event::Withdrawn { why: Cancelled::Closed })
+                    })
+            });
+        stop.request();
+        run.join().unwrap().unwrap();
+        finished
+    });
     let state = setup.world.state();
-    assert!(!state.reads[..state.reads_at_first_comment.unwrap()].contains(&id()));
+    let reads = state.reads_at_first_comment.expect("missing review comment");
+    let (before, after) = state.reads.split_at(reads);
+    assert!(!before.contains(&id()));
+    assert!(withdrawn, "missing withdrawal of the closed issue");
+    assert!(after.contains(&id()), "missing individual read of the closed issue");
 }
 
 #[test]
@@ -3497,7 +3519,8 @@ fn a_newly_missing_issue_is_not_held_back_by_a_draft_retry_delay() {
                 std::thread::sleep(Duration::from_millis(10));
                 engine.admit().unwrap();
             }
-            withdrawn = (0..200).any(|_| {
+            // An idle worker can sleep for a full second between queue checks.
+            withdrawn = (0..1000).any(|_| {
                 std::thread::sleep(Duration::from_millis(5));
                 reader
                     .entries()
