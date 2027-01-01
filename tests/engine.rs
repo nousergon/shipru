@@ -4280,6 +4280,21 @@ fn a_change_that_reviews_refused_lands_unreviewed_once_its_issue_counts_as_small
 }
 
 #[test]
+fn a_refused_offer_that_became_small_costs_another_review() {
+    let setup = Setup::new();
+    setup.world.state().issues.clear();
+    setup.world.state().reviews = vec![fail("c")];
+    setup.world.state().offer = Some(offer("p1", "1"));
+    setup.drive();
+    assert_eq!(setup.item().refusals_ever, 1);
+    let mut small = offer("p2", "2");
+    small.issue.labels = vec!["small".into()];
+    setup.world.state().offer = Some(small);
+    setup.drive();
+    assert_eq!(setup.world.state().asked.len(), 1);
+}
+
+#[test]
 fn an_agent_writes_what_nobody_may_review() {
     let mut setup = small_issue(&["two"]);
     setup.settings.reviewers.truncate(1);

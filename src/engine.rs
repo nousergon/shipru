@@ -1904,10 +1904,11 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             .is_none_or(|allowed| wrote.iter().chain(next).all(|name| allowed.contains(name)))
     }
 
-    /// A rewritten issue may count as smaller, but reviews have found faults in this work. So a label no longer excuses it.
+    /// A rewritten issue of ours may count as smaller, but reviews have found faults in this work. So no label excuses it.
     fn goes_unreviewed(&self, item: &Item, issue: &Issue) -> Option<Unreviewed> {
+        let refused = item.refusals_ever > 0 && !issue.offered;
         self.skips_review(issue)
-            .filter(|why| *why == Unreviewed::Off || item.refusals_ever == 0)
+            .filter(|why| *why == Unreviewed::Off || !refused)
     }
 
     /// Who works at this moment, and whether a person chose who writes. A choice that is wrong counts as none.
