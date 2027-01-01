@@ -193,6 +193,7 @@ fn a_model_that_can_reach_more_than_its_router() {
         hosts,
         env,
         pi,
+        router: behind,
         knows_cost,
         ..
     } = &shop.programs["deepseek"];
@@ -200,8 +201,9 @@ fn a_model_that_can_reach_more_than_its_router() {
         name: "localhost".into(),
         port: 4000,
     };
-    assert_eq!(*hosts, [router]);
-    assert_eq!(*env, [("ROUTER_KEY".into(), "the ROUTER_KEY".into())]);
+    assert_eq!(*hosts, [], "{router:?} is reached without Shipru");
+    assert_eq!(*env, [("ROUTER_KEY".into(), "{router_key}".into())]);
+    assert_eq!(behind.as_ref().unwrap().key, "the ROUTER_KEY");
     let (router, price) = pi.as_ref().unwrap();
     let files = shipru::pi::files(router, "deepseek", "m", *price, None);
     assert!(files.iter().all(|(_, text)| !text.contains("the ROUTER_KEY")));
@@ -230,6 +232,26 @@ fn an_agent_that_uses_the_router_too_can_not_reach_it_or_every_agent_can() {
         let said = refusal(&router(wrong));
         assert!(said.contains("url of [router]") && !said.contains("secret"), "{said}");
     }
+}
+
+#[test]
+fn an_agent_that_goes_through_shipru_reaches_the_router_itself() {
+    // Each variable here has the value "the " and its name.
+    let named = WHOLE.replace(
+        "[agents.codex]",
+        "[agents.codex]\nhosts = [\"router\"]\nenv = [\"{router_key}\"]",
+    );
+    let shop = shop(&named.replace("# key_headers", "key_headers")).unwrap();
+    let codex = &shop.programs["codex"];
+    assert!(!codex.hosts.iter().any(|host| host.port == 4000));
+    assert!(codex.env.iter().all(|(_, value)| value != "the ROUTER_KEY"));
+    let router = codex.router.as_ref().unwrap();
+    assert_eq!(router.key, "the ROUTER_KEY");
+    assert_eq!(router.fields, ["authorization", "x-api-key"]);
+    let keyless = named.replace("key_env = \"ROUTER_KEY\"", "");
+    assert!(refusal(&keyless).contains("needs a key_env"));
+    let wrong = named.replace("# key_headers = [\"x-api-key\"]", "key_headers = [\"x y\"]");
+    assert!(refusal(&wrong).contains("name of a header"));
 }
 
 #[test]

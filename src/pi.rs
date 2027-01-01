@@ -30,6 +30,9 @@ const RESERVE: u32 = 16384;
 pub struct Router {
     pub url: String,
     pub key_env: Option<String>,
+    /// Further fields of a request that carry the key, for agents that send it in another than `Authorization`.
+    #[serde(default)]
+    pub key_headers: Vec<String>,
     #[serde(default)]
     headers: BTreeMap<String, String>,
 }
@@ -40,12 +43,6 @@ impl Router {
         headers.retain(|name, _| !name.eq_ignore_ascii_case(TRACEPARENT));
         headers.insert(TRACEPARENT.into(), format!("${}", TRACEPARENT_ENV));
         headers
-    }
-
-    /// The name of the variable with its key, and the key.
-    pub fn key(&self, env: &[(String, String)]) -> Option<(String, String)> {
-        let found = |name: &String| env.iter().rev().find(|(variable, _)| variable == name).cloned();
-        self.key_env.as_ref().and_then(found)
     }
 
     fn request(&self, env: &[(String, String)]) -> Option<ureq::RequestBuilder<ureq::typestate::WithoutBody>> {
@@ -60,8 +57,8 @@ impl Router {
             .config()
             .max_redirects(0)
             .build();
-        if self.key_env.is_some() {
-            request = request.header("Authorization", format!("Bearer {}", self.key(env)?.1));
+        if let Some(name) = &self.key_env {
+            request = request.header("Authorization", format!("Bearer {}", variable(name)?));
         }
         for (name, value) in &self.headers() {
             let value = match value.strip_prefix('$') {
@@ -186,6 +183,7 @@ mod tests {
         Router {
             url: "http://router/v1".into(),
             key_env: Some("KEY".into()),
+            key_headers: vec![],
             headers: BTreeMap::new(),
         }
     }

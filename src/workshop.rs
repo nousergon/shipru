@@ -25,7 +25,7 @@ use uuid::Uuid;
 use crate::{
     agent::{self, Ask, Further, Heard},
     alone,
-    door::Door,
+    door::{Door, Router},
     engine::{Change, Failure, Issue, Session, Shutdown, Trouble, Workshop},
     git::{Extra, Remote, Repo, WORKFLOWS},
     pi, report,
@@ -120,6 +120,10 @@ fn job(role: &str, item: &str) -> (String, String) {
     ("SHIPRU_JOB".into(), format!("{role} {item}"))
 }
 
+/// What stands in an agent's variables for the router's address, without a path, and for its key.
+pub const ROUTER: &str = "{router}";
+pub const ROUTER_KEY: &str = "{router_key}";
+
 /// One way to run an agent.
 #[derive(Debug, Clone)]
 pub struct Program {
@@ -136,6 +140,9 @@ pub struct Program {
     pub env: Vec<(String, String)>,
     pub hosts: Vec<Host>,
     pub pi: Option<(pi::Router, Option<pi::Price>)>,
+    /// The router, if its key stays outside the sandbox. In the values of `env`, `{router}` and `{router_key}` are then what
+    /// the agent gets in place of its address and key.
+    pub router: Option<Router>,
     pub sign_in: Option<SignInFile>,
     /// Whether the cost it reports is real. An agent that doesn't know its model's price says zero.
     pub knows_cost: bool,
@@ -1291,25 +1298,22 @@ impl<S: Source> Shop<S> {
         program.add_env(&mut env, self.agent_job(id, role), room.context.parent());
         let mut hosts = program.hosts.clone();
         // Open until the session ends.
-        let mut door = None;
-        if let Some((router, price)) = &program.pi {
-            let models = router.models(&env);
-            let mut router = router.clone();
-            if let Some((name, key)) = router.key(&env) {
-                let open = match Door::open(&router.url, &key) {
-                    Ok(open) => open,
-                    Err(error) => return Session::failed(refused(error).into()),
-                };
-                for (_, value) in env.iter_mut().filter(|(variable, _)| *variable == name) {
-                    value.clone_from(&open.made_up);
-                }
-                // The router is the first of Pi's.
-                let direct = program.hosts.first();
-                hosts.retain(|host| Some(host) != direct);
-                hosts.push(open.host());
-                router.url.clone_from(&open.url);
-                door = Some(open);
+        let door = match program.router.as_ref().map(Door::open).transpose() {
+            Ok(door) => door,
+            Err(error) => return Session::failed(refused(error).into()),
+        };
+        if let Some(door) = &door {
+            hosts.push(door.host());
+            for (_, value) in &mut env {
+                *value = value.replace(ROUTER, &door.address).replace(ROUTER_KEY, &door.made_up);
             }
+        }
+        if let Some((router, price)) = &program.pi {
+            let mut router = router.clone();
+            if let (Some(door), Some(behind)) = (&door, &program.router) {
+                router.url = format!("{}{}", door.address, behind.address.path());
+            }
+            let models = router.models(&env);
             for (path, text) in pi::files(&router, &program.family, &program.model, *price, models) {
                 if let Err(error) = room.put(Path::new(path), &text) {
                     return Session::failed(error.into());

@@ -4,7 +4,7 @@ pub mod alone;
 pub mod compare;
 pub mod config;
 pub mod dashboard;
-mod door;
+pub mod door;
 pub mod engine;
 pub mod git;
 pub mod github;

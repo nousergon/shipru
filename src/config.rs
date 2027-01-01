@@ -15,12 +15,14 @@ use std::{
 use serde::Deserialize;
 use shipru_core::{ItemId, spec};
 use thiserror::Error;
+use ureq::http::header::AUTHORIZATION;
 use url::Url;
 
 use crate::{
     alert::Alerts,
     alone,
     compare::Choice,
+    door,
     engine::{Agent, ReviewBy, Settings, Shutdown},
     git::{UNKNOWN, WORKFLOWS},
     github::{self, App, Github, Labels, Linear, SignIn},
@@ -28,7 +30,7 @@ use crate::{
     pi::{self, Price},
     sandbox::Host,
     switches::{self, Roster, Switches},
-    workshop::{Install, Limits, Program, Project, RepeatReviews, Shop, SignInFile},
+    workshop::{Install, Limits, Program, Project, ROUTER, ROUTER_KEY, RepeatReviews, Shop, SignInFile},
 };
 
 /// Files that decide what may merge, so no agent's change to them merges by itself. The same goes for `.github`.
@@ -857,6 +859,7 @@ impl Config {
             env: vec![],
             hosts: vec![],
             pi: None,
+            router: None,
             sign_in: None,
             knows_cost: true,
             is_claude: false,
@@ -912,7 +915,9 @@ impl Config {
                 program.hosts = vec![self.router_host()?];
                 program.knows_cost = agent.price.is_some();
                 program.pi = Some((router.clone(), agent.price));
-                variables.extend(router.key_env.clone());
+                // Its settings name this variable, and the key itself stays outside the sandbox.
+                let key = router.key_env.iter().map(|name| (name.clone(), ROUTER_KEY.into()));
+                program.env.extend(key);
             }
             _ if agent.command.is_some() => {}
             _ => {
@@ -955,7 +960,40 @@ impl Config {
             }
             program.env.push((wanted, value));
         }
+        let asks = |(_, value): &(String, String)| value.contains(ROUTER) || value.contains(ROUTER_KEY);
+        if program.env.iter().any(asks) {
+            program.router = Some(self.behind(name, variable)?);
+            let direct = self.router_host()?;
+            program.hosts.retain(|host| *host != direct);
+        }
         Ok(program)
+    }
+
+    /// The router and its key, for an agent that reaches it without holding the key.
+    fn behind(&self, name: &str, variable: &impl Fn(&str) -> Option<String>) -> Result<door::Router, Error> {
+        let named = self
+            .router
+            .as_ref()
+            .and_then(|router| Some((router, router.key_env.as_ref()?)));
+        let (router, key) = named.ok_or_else(|| {
+            wrong(format!(
+                "{name} goes to the router without its key, so [router] needs a key_env"
+            ))
+        })?;
+        let further = router.key_headers.iter().map(|field| {
+            field
+                .parse()
+                .map_err(|_| wrong(format!("{field:?} in key_headers can't be the name of a header")))
+        });
+        Ok(door::Router {
+            // Told without the address, because it may hold a secret.
+            address: router
+                .url
+                .parse()
+                .map_err(|_| wrong("the url of [router] can't be read"))?,
+            key: variable(key).ok_or_else(|| wrong(format!("{name} needs the variable {key}")))?,
+            fields: once(Ok(AUTHORIZATION)).chain(further).collect::<Result<_, _>>()?,
+        })
     }
 }
 

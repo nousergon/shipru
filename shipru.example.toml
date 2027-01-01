@@ -101,6 +101,10 @@ tools = ["/home/me/.cargo", "/home/me/.rustup"]
 [router]
 url = "http://localhost:4000/v1"
 key_env = "ROUTER_KEY"
+# Pi never holds this key. For any other agent, write its variables without it, such as ANTHROPIC_BASE_URL={router}/anthropic
+# and ANTHROPIC_CUSTOM_HEADERS="x-api-key: {router_key}". Each session gets an address of Shipru's own there and a made-up key,
+# and Shipru puts the real one in on the way: in the field Authorization, and in those that you name here.
+# key_headers = ["x-api-key"]
 # To tell the router which job made each call, Pi can send headers whose values may name an agent environment variable.
 # headers = { "krepis-call-site" = "$SHIPRU_JOB" }
 

@@ -1,4 +1,4 @@
-//! The way from one session of Pi to the router, with the router's key outside the sandbox. Pi gets an address on this
+//! The way from one session to the router, with the router's key outside the sandbox. The agent gets an address on this
 //! machine and a made-up key. Here the real one takes its place, so nothing that runs in the sandbox can find it.
 
 use std::{
@@ -40,10 +40,18 @@ const OWN: [HeaderName; 9] = [
     header::PROXY_AUTHORIZATION,
 ];
 
+/// A router, its key, and the fields of a request that carry it.
+#[derive(Debug, Clone)]
+pub struct Router {
+    pub address: Uri,
+    pub key: String,
+    pub fields: Vec<HeaderName>,
+}
+
 /// Open until it is dropped.
 pub struct Door {
-    /// The router's address as the agent gets it.
-    pub url: String,
+    /// What the agent gets as the router's address, without a path.
+    pub address: String,
     /// What the agent gets as its key.
     pub made_up: String,
     desk: Arc<Desk>,
@@ -51,11 +59,8 @@ pub struct Door {
 }
 
 struct Desk {
-    /// The router's address. Its path is the agent's to choose.
-    router: Uri,
-    /// What the agent sends, and what the router gets instead.
-    made_up: HeaderValue,
-    real: HeaderValue,
+    router: Router,
+    made_up: String,
     agent: Agent,
     closed: AtomicBool,
     /// The agent's side of each request that runs, by number.
@@ -63,11 +68,7 @@ struct Desk {
 }
 
 impl Door {
-    /// For this router and its key.
-    pub fn open(router: &str, key: &str) -> io::Result<Self> {
-        let invalid = |_| io::Error::new(io::ErrorKind::InvalidInput, "the router's address or key can't be used");
-        let router: Uri = router.parse().map_err(|_| invalid(()))?;
-        let bearer = |key: &str| HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| invalid(()));
+    pub fn open(router: &Router) -> io::Result<Self> {
         let made_up = format!("made-up-{}", Uuid::new_v4().simple());
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
@@ -78,9 +79,8 @@ impl Door {
             .max_redirects(0)
             .build();
         let desk = Arc::new(Desk {
-            made_up: bearer(&made_up)?,
-            real: bearer(key)?,
             router: router.clone(),
+            made_up: made_up.clone(),
             agent: config.into(),
             closed: AtomicBool::new(false),
             running: Mutex::default(),
@@ -105,9 +105,8 @@ impl Door {
                 }
             }
         })?;
-        let address = format!("http://{}:{port}{}", Ipv4Addr::LOCALHOST, router.path());
         Ok(Self {
-            url: address,
+            address: format!("http://{}:{port}", Ipv4Addr::LOCALHOST),
             made_up,
             desk,
             port,
@@ -220,10 +219,9 @@ impl Desk {
             text.extend_from_slice(&part[..read]);
         };
         // Any program on this machine can knock here.
-        if headers.get(header::AUTHORIZATION) != Some(&self.made_up) {
+        if !self.show_the_key(&mut headers) {
             return Err(StatusCode::FORBIDDEN);
         }
-        headers.insert(header::AUTHORIZATION, self.real.clone());
         if headers.contains_key(header::TRANSFER_ENCODING) {
             return Err(StatusCode::LENGTH_REQUIRED);
         }
@@ -243,7 +241,7 @@ impl Desk {
             .path_and_query()
             .filter(|path| path.as_str().starts_with('/'))
             .ok_or(bad)?;
-        let mut target = self.router.clone().into_parts();
+        let mut target = self.router.address.clone().into_parts();
         target.path_and_query = Some(path.clone());
         let target = Uri::from_parts(target).map_err(|_| bad)?;
         let has_body = method != Method::GET && method != Method::HEAD;
@@ -263,6 +261,21 @@ impl Desk {
         }
         *request.headers_mut() = headers;
         Ok(request)
+    }
+
+    /// Puts the real key where the made-up one is. False if none of the fields has it.
+    fn show_the_key(&self, headers: &mut HeaderMap) -> bool {
+        let mut shown = false;
+        for field in &self.router.fields {
+            let sent = headers.get(field).and_then(|value| value.to_str().ok());
+            let sent = sent.filter(|text| text.contains(&self.made_up));
+            let real = sent.and_then(|text| text.replace(&self.made_up, &self.router.key).parse().ok());
+            if let Some(real) = real {
+                headers.insert(field, real);
+                shown = true;
+            }
+        }
+        shown
     }
 }
 
@@ -357,7 +370,11 @@ mod tests {
             send.send(String::from_utf8(text).unwrap()).unwrap();
             say(&mut stream);
         });
-        let door = Door::open(&format!("http://localhost:{port}/v1"), KEY);
+        let door = Door::open(&Router {
+            address: format!("http://localhost:{port}/v1").parse().unwrap(),
+            key: KEY.into(),
+            fields: vec![header::AUTHORIZATION, HeaderName::from_static("x-key")],
+        });
         (door.unwrap(), heard)
     }
 
@@ -366,8 +383,8 @@ mod tests {
         stream.set_read_timeout(Some(SLOW)).unwrap();
         write!(
             stream,
-            "POST {}/chat?a=b HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {key}\r\nX-Job: writer\r\nContent-Length: 5\r\n\r\nhello",
-            door.url
+            "POST {}/v1/chat?a=b HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {key}\r\nX-Job: writer\r\nContent-Length: 5\r\n\r\nhello",
+            door.address
         )
         .unwrap();
         BufReader::new(stream)
