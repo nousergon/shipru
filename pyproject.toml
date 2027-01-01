@@ -16,7 +16,10 @@ urls = { Source = "https://github.com/nousergon/shipru" }
 
 [tool.maturin]
 # A server installs exactly the agents that this release was tested with.
-include = [{ path = "agents/*.json", format = "wheel" }]
+include = [
+    { path = "agents/*.json", format = "wheel" },
+    { path = "tools/install-rust.sh", format = "wheel" },
+]
 bindings = "bin"
 strip = true
 locked = true

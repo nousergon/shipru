@@ -57,3 +57,15 @@ More: [retries, bots, reviews, merging and Linear](docs/github.md).
 | `shipru verify` | Prove that no item was lost, and count the items in each stage                  |
 
 To work on Shipru itself, `make check` runs what CI runs and `make fix` repairs format and simple findings.
+
+## Prepare a Rust check without a system C compiler
+
+On Linux x86_64, run this from the directory with `Cargo.toml`, `Cargo.lock` and `rust-toolchain.toml`. Use the Python environment where you installed the Shipru wheel. You need Python 3.12 with venv and pip, curl, GNU coreutils, a writable `HOME` and network access for the downloads. Run one preparation at a time per home.
+
+```sh
+sh "$(python3.12 -c 'import sysconfig; print(sysconfig.get_path("platlib"))')/tools/install-rust.sh"
+export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$HOME/cc"
+```
+
+The script installs the crate's Rust toolchain, puts Zig in `$HOME/zig`, writes the linker at `$HOME/cc` and fetches the locked Linux dependencies. It respects `CARGO_HOME` and `RUSTUP_HOME`.
