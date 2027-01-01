@@ -22,7 +22,7 @@ use crate::{
     alone,
     compare::Choice,
     engine::{Agent, ReviewBy, Settings, Shutdown},
-    git::WORKFLOWS,
+    git::{UNKNOWN, WORKFLOWS},
     github::{self, App, Github, Labels, Linear, SignIn},
     installed,
     pi::{self, Price},
@@ -237,6 +237,7 @@ struct Roles {
     review_by: ReviewBy,
     #[serde(default)]
     unreviewed_labels: Vec<String>,
+    unreviewed_writers: Option<Vec<String>>,
     /// A file with the project's own rules for a change. Every writer and every reviewer goes by them. In a repository only a
     /// person may merge a change to it.
     rules_file: Option<PathBuf>,
@@ -409,6 +410,11 @@ impl Config {
         }
         if config.roles.write.is_empty() {
             return Err(wrong("roles.write names no agent"));
+        }
+        for name in config.roles.unreviewed_writers.iter().flatten() {
+            if name == UNKNOWN || !config.roles.write.contains(name) {
+                return Err(wrong("roles.unreviewed_writers may name only agents in roles.write"));
+            }
         }
         if config.roles.review.is_empty() && config.roles.review_by != ReviewBy::Off {
             return Err(wrong(
@@ -607,6 +613,7 @@ impl Config {
                 .then(|| Choice::new(self.comparisons(), self.roles.kinds.clone(), self.models())),
             review_by: self.roles.review_by,
             unreviewed_labels: self.roles.unreviewed_labels.clone(),
+            unreviewed_writers: self.roles.unreviewed_writers.clone(),
             attempts: self.limits.attempts,
             review_rounds: self.limits.review_rounds.max(1) as usize,
             life_refusals: self.limits.life_refusals,

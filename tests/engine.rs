@@ -557,6 +557,7 @@ fn settings() -> Settings {
         reviewers: agents,
         review_by: ReviewBy::OtherFamily,
         unreviewed_labels: vec!["small".into()],
+        unreviewed_writers: None,
         attempts: 2,
         review_rounds: 2,
         life_refusals: 4,
@@ -3970,6 +3971,83 @@ fn an_issue_pays_for_what_someone_else_wanted_or_changed() {
         setup.drive();
         assert_eq!(setup.item().stage, Stage::Stopped, "{what:?}: it is written for ever");
     }
+}
+
+fn small_issue(excused: &[&str]) -> Setup {
+    let mut setup = Setup::new();
+    setup.world.state().issues.get_mut(&id()).unwrap().labels = vec!["small".into()];
+    setup.settings.unreviewed_writers = Some(excused.iter().map(ToString::to_string).collect());
+    setup
+}
+
+#[test]
+fn a_change_lands_unreviewed_though_its_writer_isnt_excused() {
+    for setup in [small_issue(&["two"]), small_issue(&[])] {
+        setup.world.state().resting = vec!["two".into(), "three".into()];
+        setup.drive();
+        assert_eq!(setup.world.state().wrote, ["one"]);
+        assert_eq!(setup.item().stage, Stage::Reviewing);
+        setup.world.state().resting.clear();
+        setup.drive();
+        assert_eq!(setup.world.state().asked[1], "two reviews c1");
+    }
+}
+
+#[test]
+fn a_change_of_two_writers_is_excused_by_the_last_one_alone() {
+    let mut setup = small_issue(&["two"]);
+    setup.world.state().reviews = vec![fail("wrong")];
+    setup.settings.writers[0].daily_cost = Some(2);
+    setup.drive();
+    let state = setup.world.state();
+    assert_eq!(state.wrote, ["one", "two"]);
+    assert_eq!(state.asked[3], "three reviews c2");
+}
+
+#[test]
+fn an_agent_writes_what_nobody_may_review() {
+    let mut setup = small_issue(&["two"]);
+    setup.settings.reviewers.truncate(1);
+    setup.drive();
+    assert_eq!(setup.world.state().wrote, ["two"]);
+    assert!(setup.world.state().reviewed_pulls.is_empty());
+    assert_eq!(setup.item().stage, Stage::Landed);
+}
+
+#[test]
+fn a_repair_keeps_the_first_versions_exemption() {
+    let setup = small_issue(&["one"]);
+    setup.until_reviewed();
+    assert!(setup.world.state().reviewed_pulls.is_empty());
+    setup.world.state().resting = vec!["one".into()];
+    setup.world.state().blocked = vec![Blocked::Draft(Draft::CheckFailed, "lint failed".into())];
+    setup.drive();
+    let state = setup.world.state();
+    assert_eq!(state.wrote, ["one", "two"]);
+    assert_eq!(state.asked[2], "three reviews c2");
+}
+
+#[test]
+fn the_agent_confirming_a_draft_counts_as_its_only_writer() {
+    for (history, reviews) in [(vec![], 1), (vec!["two".into()], 0)] {
+        let setup = small_issue(&["one", "two"]);
+        setup.world.state().blocked = vec![Blocked::Pending];
+        setup.drive();
+        assert_eq!(setup.item().stage, Stage::Reviewing);
+        setup.world.state().wrote = history;
+        setup.drive();
+        assert_eq!(setup.world.state().reviewed_pulls.len(), reviews);
+        assert_eq!(setup.item().stage, Stage::Landed);
+    }
+}
+
+#[test]
+fn a_persons_part_is_excused_with_the_agents() {
+    let mut setup = small_issue(&["one"]);
+    setup.settings.review_by = ReviewBy::Any;
+    setup.world.state().wrote = vec!["?".into()];
+    setup.drive();
+    assert_eq!(setup.world.state().reviewed_pulls.len(), 1);
 }
 
 #[test]

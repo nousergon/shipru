@@ -35,6 +35,16 @@ fn refusal(text: &str) -> String {
 }
 
 #[test]
+fn a_label_excuses_every_writer_or_an_agent_that_only_reviews() {
+    let writers = |text: &str| Config::read(text).unwrap().settings().unwrap().unreviewed_writers;
+    assert_eq!(writers(WHOLE), None);
+    let text = WHOLE.replace("# unreviewed_writers", "unreviewed_writers");
+    assert_eq!(writers(&text), Some(vec!["codex".into()]));
+    let only_reviews = text.replace(r#"write = ["deepseek", "codex"]"#, r#"write = ["deepseek"]"#);
+    assert!(refusal(&only_reviews).contains("unreviewed_writers"));
+}
+
+#[test]
 fn public_only_is_lost_when_an_agent_gets_a_role() {
     let text = WHOLE.replace("[agents.codex]", "[agents.codex]\npublic_only = true");
     let config = Config::read(&text).unwrap();

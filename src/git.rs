@@ -30,7 +30,7 @@ const HISTORY: &str = "50";
 /// The author of drafts made here.
 const AUTHOR: &str = "shipru@localhost";
 /// Who wrote a commit that doesn't say it, such as a person's.
-const UNKNOWN: &str = "?";
+pub(crate) const UNKNOWN: &str = "?";
 /// Git's own name for a folder with nothing in it.
 const EMPTY: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 /// Where GitHub's workflow files are.
