@@ -21,13 +21,14 @@ use crate::{
     alert::Alerts,
     alone,
     compare::Choice,
+    door,
     engine::{Agent, ReviewBy, Settings, Shutdown},
     git::{UNKNOWN, WORKFLOWS},
     github::{self, App, Github, Labels, Linear, SignIn},
     installed,
     pi::{self, Price},
     sandbox::Host,
-    workshop::{Install, Limits, Program, Project, RepeatReviews, Shop, SignInFile},
+    workshop::{Install, Limits, Program, Project, RepeatReviews, SECRET, Shop, SignInFile},
 };
 
 /// Files that decide what may merge, so no agent's change to them merges by itself. The same goes for `.github`.
@@ -776,6 +777,41 @@ impl Config {
         })
     }
 
+    /// The router and its key, for an agent that holds it. Its key stays outside the sandbox, so its address has to be one
+    /// that can be replaced. A key too short to be secret could be a part of any word.
+    fn behind(
+        &self,
+        name: &str,
+        program: &Program,
+        variable: &impl Fn(&str) -> Option<String>,
+    ) -> Result<Option<door::Router>, Error> {
+        let Some(router) = &self.router else {
+            return Ok(None);
+        };
+        let key = router.key_env.as_deref().and_then(variable);
+        let holds = |text: &str| program.env.iter().any(|(_, value)| value.contains(text));
+        let Some(key) = key.filter(|key| key.chars().count() >= SECRET && holds(key)) else {
+            return Ok(None);
+        };
+        let start = router.url.find("://").map_or(0, |at| at + 3);
+        let end = router.url[start..].find('/').map_or(router.url.len(), |at| start + at);
+        let origin = router.url[..end].to_owned();
+        // The same start with another port or a longer name is another address.
+        let goes_on = |rest: &str| rest.starts_with(|c: char| c.is_ascii_alphanumeric() || ":.-_".contains(c));
+        let replaceable = program.env.iter().any(|(_, value)| {
+            let mut found = value.split(&origin).skip(1).peekable();
+            found.peek().is_some() && !found.any(goes_on)
+        });
+        let host = self.router_host()?;
+        if !program.hosts.contains(&host) || (program.pi.is_none() && !replaceable) {
+            return Err(wrong(format!(
+                "{name} gets the router's key, so it needs \"router\" in hosts and the router's address, written as in \
+                 [router], in one of its variables"
+            )));
+        }
+        Ok(Some(door::Router { origin, host, key }))
+    }
+
     fn program(&self, name: &str, variable: &impl Fn(&str) -> Option<String>) -> Result<Program, Error> {
         let agent = self.agent(name)?;
         let runs = agent.runs(name);
@@ -790,6 +826,7 @@ impl Config {
             env: vec![],
             hosts: vec![],
             pi: None,
+            router: None,
             sign_in: None,
             knows_cost: true,
             is_claude: false,
@@ -888,6 +925,7 @@ impl Config {
             }
             program.env.push((wanted, value));
         }
+        program.router = self.behind(name, &program, variable)?;
         Ok(program)
     }
 }
