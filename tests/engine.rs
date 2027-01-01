@@ -557,6 +557,7 @@ fn settings() -> Settings {
         reviewers: agents,
         review_by: ReviewBy::OtherFamily,
         unreviewed_labels: vec!["small".into()],
+        label_command: None,
         unreviewed_writers: None,
         attempts: 2,
         review_rounds: 2,
@@ -1393,7 +1394,8 @@ fn a_small_offer_is_refused_without_any_unreviewed_labels() {
 
 #[test]
 fn an_offer_needing_no_review_costs_one_or_cannot_be_asked_again() {
-    let setup = Setup::new();
+    let mut setup = Setup::new();
+    setup.settings.label_command = Some(vec!["false".into()]);
     setup.world.state().issues.clear();
     let mut small = offer("p1", "1");
     small.issue.labels = vec!["small".into()];
@@ -3971,6 +3973,107 @@ fn an_issue_pays_for_what_someone_else_wanted_or_changed() {
         setup.drive();
         assert_eq!(setup.item().stage, Stage::Stopped, "{what:?}: it is written for ever");
     }
+}
+
+fn label_command(picked: &[&str], script: &str) -> Setup {
+    let mut setup = Setup::new();
+    setup.settings.label_command = Some(vec!["sh".into(), "-c".into(), script.into()]);
+    setup.settings.unreviewed_labels = vec!["size:small".into()];
+    let mut state = setup.world.state();
+    let issue = state.issues.get_mut(&id()).unwrap();
+    issue.labels.extend(picked.iter().map(ToString::to_string));
+    drop(state);
+    setup
+}
+
+#[test]
+fn a_label_picked_too_low_skips_the_review() {
+    let picked = ["size:small", "size:medium", "risk:low"];
+    let mut setup = label_command(&picked, "printf 'size:large\\nrisk:high\\n'");
+    setup.settings.writers[0].not_for = vec!["size:large".into()];
+    setup.drive();
+    let state = setup.world.state();
+    assert_eq!(state.reviewed_pulls, [Some(9)]);
+    assert_eq!(state.wrote, ["two"]);
+    assert_eq!(state.opening_labels, ["ready", "size:large", "risk:high"]);
+    assert!(state.issues[&id()].labels.contains(&"size:small".into()));
+}
+
+#[test]
+fn a_label_picked_too_high_costs_a_review() {
+    let mut setup = label_command(&["size:large"], "echo size:small");
+    setup.settings.writers[0].not_for = vec!["size:large".into()];
+    setup.drive();
+    let state = setup.world.state();
+    assert_eq!(state.wrote, ["one"]);
+    assert!(state.reviewed_pulls.is_empty());
+    assert_eq!(state.opening_labels, ["ready", "size:small"]);
+}
+
+#[test]
+fn a_broken_command_lets_a_change_through() {
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    for script in [
+        "echo private-value >&2; echo size:small; exit 1",
+        "exit 0",
+        "echo size:small; echo bad",
+        "echo :small",
+        "echo size:",
+        "echo size:a:b",
+        "echo size:small; exec sleep 30",
+    ] {
+        let mut setup = label_command(&["size:small"], script);
+        setup.settings.writers[0].not_for = vec!["size:large".into()];
+        let log = setup.dir.path().join("log");
+        let subscriber = shipru::log::json(std::fs::File::create(&log).unwrap());
+        tracing::subscriber::with_default(subscriber, || setup.drive());
+        let lines = std::fs::read_to_string(log).unwrap();
+        assert_eq!(lines.matches("label_command_failed").count(), 1);
+        assert!(!lines.contains("private-value"));
+        let state = setup.world.state();
+        assert_eq!(state.wrote, ["two"]);
+        assert_eq!(state.reviewed_pulls, [Some(9)]);
+        assert_eq!(state.opening_labels, ["ready"]);
+    }
+}
+
+#[test]
+fn a_failed_alert_silences_a_broken_label_command() {
+    let mut setup = label_command(&["size:small"], "exit 1");
+    setup.alerts = Some("invalid address".into());
+    let log = setup.dir.path().join("log");
+    let subscriber = shipru::log::json(std::fs::File::create(&log).unwrap());
+    tracing::subscriber::with_default(subscriber, || {
+        let engine = setup.engine();
+        engine.admit().unwrap();
+        for _ in 0..2 {
+            assert_eq!(engine.step(&id()).unwrap(), Next::Again);
+        }
+    });
+    let lines = std::fs::read_to_string(log).unwrap();
+    assert_eq!(lines.matches("label_command failed").count(), 1);
+    assert_eq!(lines.matches("an alert could not be sent").count(), 2);
+    assert!(!lines.contains("invalid address"));
+}
+
+#[test]
+fn the_command_runs_at_every_look() {
+    let mut setup = label_command(&["size:small"], r#"cat >> "$0"; echo size:large"#);
+    let path = setup.dir.path().join("asked");
+    let command = setup.settings.label_command.as_mut().unwrap();
+    command.push(path.display().to_string());
+    let engine = setup.engine();
+    engine.admit().unwrap();
+    let step = || assert_eq!(engine.step(&id()).unwrap(), Next::Again);
+    step();
+    step();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "Fix it\n\n\n");
+    setup.world.state().issues.get_mut(&id()).unwrap().body = "Changed".into();
+    step();
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        "Fix it\n\n\nFix it\n\nChanged\n"
+    );
 }
 
 fn small_issue(excused: &[&str]) -> Setup {

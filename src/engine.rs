@@ -22,7 +22,7 @@ use shipru_core::{
 use tracing::{error, field::debug, info, warn};
 
 use crate::{
-    alert::Alerts,
+    alert::{Alerts, LABEL_FAILED},
     compare::Choice,
     git::WEEK,
     ledger::{self, Ledger, Rival, Waiting},
@@ -329,6 +329,7 @@ pub struct Settings {
     pub reviewers: Vec<Agent>,
     pub review_by: ReviewBy,
     pub unreviewed_labels: Vec<String>,
+    pub label_command: Option<Vec<String>>,
     pub unreviewed_writers: Option<Vec<String>>,
     /// Failed drafts before the item stops.
     pub attempts: u32,
@@ -473,6 +474,8 @@ impl Hold {
     }
 }
 
+type Counted = HashMap<(ItemId, [u8; 32]), Arc<OnceLock<Option<Vec<String>>>>>;
+
 pub struct Engine<H, W> {
     ledger: Mutex<Ledger>,
     hub: H,
@@ -487,6 +490,7 @@ pub struct Engine<H, W> {
     holds: Mutex<HashMap<ItemId, Hold>>,
     /// The labels of all that waits, by place, each from the last look that worked: a new priority counts at once.
     labels: Mutex<Labels>,
+    counted: Mutex<Counted>,
 }
 
 #[derive(Default)]
@@ -532,6 +536,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             held: Mutex::default(),
             holds: Mutex::default(),
             labels: Mutex::default(),
+            counted: Mutex::default(),
         }
     }
 
@@ -1081,6 +1086,38 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         Ok(())
     }
 
+    /// Keep the answer, including a failure, but always apply it to the latest labels.
+    fn count_labels(&self, id: &ItemId, issue: &mut Issue) -> bool {
+        let Some(command) = &self.settings.label_command else {
+            return true;
+        };
+        let words = digest(&issue.title, &issue.body);
+        let answer = lock(&self.counted).entry((id.clone(), words)).or_default().clone();
+        let counted = answer.get_or_init(|| {
+            let labels = crate::workshop::count_labels(command, issue);
+            if labels.is_none() {
+                warn!(item = %id, kind = LABEL_FAILED, "label_command failed");
+            }
+            labels
+        });
+        let Some(labels) = counted else {
+            self.alerts.label_failed(&id.to_string(), &words);
+            issue
+                .labels
+                .retain(|label| !self.settings.unreviewed_labels.contains(label));
+            return false;
+        };
+        let names: HashSet<_> = labels
+            .iter()
+            .filter_map(|label| label.split_once(':').map(|(name, _)| name))
+            .collect();
+        issue
+            .labels
+            .retain(|old| old.split_once(':').is_none_or(|(name, _)| !names.contains(name)));
+        issue.labels.extend_from_slice(labels);
+        true
+    }
+
     fn advance(&self, id: &ItemId, item: &Item, missing: bool) -> Result<Next, Interrupted> {
         if missing && (item.stage != Stage::Ready || item.offered.is_some()) {
             return Ok(Next::Again);
@@ -1195,13 +1232,14 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             issue.wishes = self.hub.wishes(id)?;
         }
 
+        let labels_known = self.count_labels(id, &mut issue);
         issue.given_up.clone_from(&item.given_up);
         issue.issue_changed = item.issue_changed;
         issue.answers.clone_from(&item.answers);
         let head = item.head.as_deref().unwrap_or_default();
         match item.stage {
             Stage::Ready if issue.blocked => Ok(Next::Later),
-            Stage::Ready | Stage::Drafting => self.draft(id, item, &issue),
+            Stage::Ready | Stage::Drafting => self.draft(id, item, &issue, labels_known),
             Stage::Checking => {
                 if let Err(failure) = self.workshop.check(id, head, &issue.body) {
                     let code = matches!(failure.fault, Fault::Draft(_) | Fault::Ours(Ours::BrokenBase));
@@ -1429,7 +1467,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         Ok(Next::Again)
     }
 
-    fn draft(&self, id: &ItemId, item: &Item, issue: &Issue) -> Result<Next, Interrupted> {
+    fn draft(&self, id: &ItemId, item: &Item, issue: &Issue, labels_known: bool) -> Result<Next, Interrupted> {
         if item.empty_drafts >= 2 {
             return self.stop(id, item, StopReason::Unwritable);
         }
@@ -1452,7 +1490,8 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         let before = self.barred(&wrote);
         let skips = self.skips_review(issue);
         let usable = |writer: &&Agent| {
-            !writer.not_for.iter().any(|label| issue.labels.contains(label))
+            (labels_known || writer.not_for.is_empty())
+                && !writer.not_for.iter().any(|label| issue.labels.contains(label))
                 && (skips == Some(Unreviewed::Off)
                     || skips == Some(Unreviewed::Label) && self.excused(&wrote, Some(&writer.name))
                     || before.as_ref().is_some_and(|before| {
