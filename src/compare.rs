@@ -187,13 +187,18 @@ struct Revision {
     writer_family: String,
 }
 
-pub fn manifest(path: &Path) -> Result<Vec<u8>, String> {
+fn fixed_sample(path: &Path) -> Result<Revisions, String> {
     let revisions = candidates(path)?;
     for (kind, group) in groups(&revisions) {
         if group.len() != PER_KIND {
             return Err(format!("{kind} has {} candidates, needs {PER_KIND}", group.len()));
         }
     }
+    Ok(revisions)
+}
+
+pub fn manifest(path: &Path) -> Result<Vec<u8>, String> {
+    let revisions = fixed_sample(path)?;
     // Use the map's repository and commit order so the groups give nothing away.
     let rows: Vec<_> = revisions
         .into_iter()
@@ -206,7 +211,153 @@ pub fn manifest(path: &Path) -> Result<Vec<u8>, String> {
     json_line(&rows)
 }
 
-fn json_line(rows: &[impl Serialize]) -> Result<Vec<u8>, String> {
+// An untagged struct variant requires an object, never a positional array.
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Assessment {
+    Completed {
+        repo: String,
+        commit: String,
+        reviewer: String,
+        reviewer_family: String,
+        known_fault: String,
+        findings: Vec<String>,
+    },
+    Invalid(serde::de::IgnoredAny),
+}
+
+enum KnownFault {
+    Found,
+    Missed,
+    Unknown,
+    None,
+}
+
+struct Review {
+    fault: KnownFault,
+    false_alarms: usize,
+    unknown_findings: usize,
+}
+
+#[derive(Default, Serialize)]
+struct Score<'a> {
+    reviewer: &'a str,
+    changes: usize,
+    found: usize,
+    missed: usize,
+    false_alarms: usize,
+    unknown_known_faults: usize,
+    unknown_findings: usize,
+}
+
+impl<'a> Score<'a> {
+    fn new(reviewer: &'a str) -> Self {
+        Self {
+            reviewer,
+            ..Self::default()
+        }
+    }
+
+    fn count(&mut self, review: &Review) {
+        self.changes += 1;
+        match review.fault {
+            KnownFault::Found => self.found += 1,
+            KnownFault::Missed => self.missed += 1,
+            KnownFault::Unknown => self.unknown_known_faults += 1,
+            KnownFault::None => {}
+        }
+        self.false_alarms += review.false_alarms;
+        self.unknown_findings += review.unknown_findings;
+    }
+}
+
+#[derive(Serialize)]
+struct Pair<'a> {
+    left: Score<'a>,
+    right: Score<'a>,
+}
+
+#[derive(Default, Serialize)]
+struct Scores<'a> {
+    reviewers: Vec<Score<'a>>,
+    pairs: Vec<Pair<'a>>,
+}
+
+pub fn score(sample: &Path, assessments: &Path) -> Result<Vec<u8>, String> {
+    let revisions = fixed_sample(sample)?;
+    let input = fs::read(assessments).map_err(|_| "can't read assessments")?;
+    let rows: Vec<Assessment> = serde_json::from_slice(&input).map_err(|_| "expected a JSON array of assessments")?;
+    let mut completed = BTreeMap::new();
+    for (i, row) in rows.into_iter().enumerate() {
+        let invalid = || format!("invalid assessment at row {}", i + 1);
+        let Assessment::Completed {
+            repo,
+            commit,
+            reviewer,
+            reviewer_family,
+            known_fault,
+            findings,
+        } = row
+        else {
+            return Err(invalid());
+        };
+        let key = (repo.to_ascii_lowercase(), commit.to_ascii_lowercase());
+        let candidate = revisions.get(&key).ok_or_else(invalid)?;
+        let family = reviewer_family.trim();
+        if reviewer.trim().is_empty() || family.is_empty() || family == candidate.writer_family.trim() {
+            return Err(invalid());
+        }
+        let fault = match (matches!(candidate.answer, Answer::Clean { .. }), known_fault.as_str()) {
+            (true, "none") => KnownFault::None,
+            (false, "found") => KnownFault::Found,
+            (false, "missed") => KnownFault::Missed,
+            (false, "unknown") => KnownFault::Unknown,
+            _ => return Err(invalid()),
+        };
+        let mut review = Review {
+            fault,
+            false_alarms: 0,
+            unknown_findings: 0,
+        };
+        for finding in findings {
+            match finding.as_str() {
+                "false_alarm" => review.false_alarms += 1,
+                "unknown" => review.unknown_findings += 1,
+                _ => return Err(invalid()),
+            }
+        }
+        let (previous, reviews) = completed
+            .entry(reviewer.trim().to_owned())
+            .or_insert_with(|| (family.to_owned(), BTreeMap::new()));
+        if previous != family || reviews.insert(key, review).is_some() {
+            return Err(invalid());
+        }
+    }
+
+    let mut scores = Scores::default();
+    let mut reviewers = completed.iter();
+    while let Some((name, (_, reviews))) = reviewers.next() {
+        let mut total = Score::new(name);
+        for review in reviews.values() {
+            total.count(review);
+        }
+        scores.reviewers.push(total);
+        for (other, (_, theirs)) in reviewers.clone() {
+            let mut left = Score::new(name);
+            let mut right = Score::new(other);
+            for (key, review) in reviews {
+                if let Some(shared) = theirs.get(key) {
+                    left.count(review);
+                    right.count(shared);
+                }
+            }
+            scores.pairs.push(Pair { left, right });
+        }
+    }
+    json_line(&scores)
+}
+
+fn json_line(rows: &impl Serialize) -> Result<Vec<u8>, String> {
     let mut json = serde_json::to_vec(rows).map_err(|_| "can't encode sample")?;
     json.push(b'\n');
     Ok(json)

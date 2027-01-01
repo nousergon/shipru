@@ -455,6 +455,129 @@ fn compare_manifest_rejects_duplicates_wrong_counts_and_missing_evidence_before_
     reject(&sample, "duplicate revision at row 30");
 }
 
+fn score_sample() -> Vec<Value> {
+    let mut rows = candidates();
+    // The parent and repair of the handover fault in Shipru #169.
+    rows[11]["issue"] = json!("nousergon/shipru#169");
+    rows[11]["commit"] = json!("03e751d8eb2a899e7cfb4493c045098f99688a2c");
+    rows[11]["evidence"]["repair_commit"] = json!("8bca28c8d620136f5aed2821e62c8de9f5c20bc0");
+    rows[11]["evidence"]["test"] = json!("a_finished_change_is_thrown_away_for_a_word_in_its_handover");
+    let sample = compare_sample(&serde_json::to_vec(&rows).unwrap());
+    assert!(sample.status.success());
+    serde_json::from_slice(&sample.stdout).unwrap()
+}
+
+fn assessment(row: &Value, reviewer: &str, fault: &str) -> Value {
+    json!({
+        "repo": "nousergon/shipru", "commit": row["commit"],
+        "reviewer": reviewer, "reviewer_family": "other", "known_fault": fault, "findings": []
+    })
+}
+
+fn compare_score(sample: &[Value], assessments: &[Value]) -> Output {
+    let files = TempDir::new().unwrap();
+    for (name, rows) in [("sample", sample), ("assessments", assessments)] {
+        fs::write(files.path().join(name), serde_json::to_vec(rows).unwrap()).unwrap();
+    }
+    Command::new(env!("CARGO_BIN_EXE_shipru"))
+        .current_dir(files.path())
+        .args(["compare-score", "sample", "assessments"])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn compare_score_does_not_count_unfinished_or_unknown_reviews_as_misses() {
+    let sample = score_sample();
+    let empty = compare_score(&sample, &[]);
+    assert!(empty.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&empty.stdout).unwrap(),
+        json!({"reviewers":[], "pairs":[]})
+    );
+    let mut found = assessment(&sample[10], "a", "found");
+    found["commit"] = json!(found["commit"].as_str().unwrap().to_uppercase());
+    found["findings"] = json!(["unknown", "false_alarm", "unknown"]);
+    let rows = [
+        found,
+        assessment(&sample[0], "a", "missed"),
+        assessment(&sample[1], "a", "unknown"),
+    ];
+    let output = compare_score(&sample, &rows);
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!({
+            "reviewers": [{"reviewer":"a", "changes":3, "found":1, "missed":1,
+                "false_alarms":1, "unknown_known_faults":1, "unknown_findings":2}],
+            "pairs": []
+        })
+    );
+}
+
+#[test]
+fn compare_score_excludes_unshared_work_from_pairs_in_any_order() {
+    let mut sample = score_sample();
+    let mut rows = [
+        assessment(&sample[0], "b", "missed"),
+        assessment(&sample[1], "b", "found"),
+        assessment(&sample[0], "a", "found"),
+        assessment(&sample[20], "a", "none"),
+    ];
+    let first = compare_score(&sample, &rows);
+    assert!(first.status.success());
+    let report: Value = serde_json::from_slice(&first.stdout).unwrap();
+    let score = |reviewer: &str, changes, found, missed| {
+        json!({
+            "reviewer": reviewer, "changes": changes, "found": found, "missed": missed,
+            "false_alarms": 0, "unknown_known_faults": 0, "unknown_findings": 0
+        })
+    };
+    assert_eq!(report["reviewers"], json!([score("a", 2, 1, 0), score("b", 2, 1, 1)]));
+    assert_eq!(
+        report["pairs"],
+        json!([{"left":score("a",1,1,0), "right":score("b",1,0,1)}])
+    );
+    let disjoint = compare_score(&sample, &[rows[1].clone(), rows[3].clone()]);
+    let report: Value = serde_json::from_slice(&disjoint.stdout).unwrap();
+    assert_eq!(
+        report["pairs"],
+        json!([{"left":score("a",0,0,0), "right":score("b",0,0,0)}])
+    );
+    rows.reverse();
+    sample.reverse();
+    assert_eq!(compare_score(&sample, &rows).stdout, first.stdout);
+}
+
+#[test]
+fn compare_score_rejects_bad_adjudications_before_writing() {
+    let sample = score_sample();
+    let good = assessment(&sample[0], "a", "found");
+    let reject = |bad| {
+        let output = compare_score(&sample, &[good.clone(), bad]);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+    };
+    let mut own = assessment(&sample[1], "b", "found");
+    own["reviewer_family"] = sample[1]["writer_family"].clone();
+    reject(own);
+    reject(json!(["nousergon/shipru", REVISION, "b", "other", "found", []]));
+    reject(good.clone());
+    reject(assessment(&sample[20], "a", "found"));
+    reject(assessment(&sample[1], "a", "none"));
+    for (key, value) in [
+        ("reviewer_family", json!("different")),
+        ("reviewer", json!(" ")),
+        ("commit", json!(REPAIR)),
+        ("findings", Value::Null),
+        ("findings", json!(["found"])),
+    ] {
+        let mut bad = assessment(&sample[1], "a", "missed");
+        bad[key] = value;
+        reject(bad);
+    }
+}
+
 #[test]
 fn repair_overlap_loses_merge_credit_or_counts_a_replacement() {
     let dir = TempDir::new().unwrap();
