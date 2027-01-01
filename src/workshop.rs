@@ -346,7 +346,11 @@ impl<S: Source> Workshop for Shop<S> {
             secrets.extend(self.secrets(id, writer, Role::Writer, &room));
             further(rules, &entries, &Self::answers(text, answers, &secrets), answers.len())
         };
-        let (mut work, answer) = self.ask(id, writer, &room, prompt, (Role::Writer, &further), budget);
+        let Session {
+            mut work,
+            wrote,
+            result: answer,
+        } = self.ask(id, writer, &room, prompt, (Role::Writer, &further), budget);
         let mut secrets = secrets.into_inner();
         secrets.extend(self.secrets(id, writer, Role::Writer, &room));
         let answer = answer.map_err(|failure| Self::hide_refusal(failure, &secrets));
@@ -408,7 +412,7 @@ impl<S: Source> Workshop for Shop<S> {
             .map(|change| if change.files == 0 { "already_done" } else { "written" })
             .map_err(|failure| failure.fault);
         self.save(&room, &mut work, (id, issue.pull, head), outcome, secrets);
-        Session { work, result }
+        Session { work, wrote, result }
     }
 
     fn check(&self, id: &ItemId, head: &str, body: &str) -> Result<(), Failure> {
@@ -521,7 +525,11 @@ impl<S: Source> Workshop for Shop<S> {
         };
 
         let mut secrets = self.secrets(id, reviewer, Role::Reviewer, &room);
-        let (mut work, answer) = self.ask(id, reviewer, &room, prompt, (Role::Reviewer, &once_more), budget);
+        let Session {
+            mut work,
+            wrote,
+            result: answer,
+        } = self.ask(id, reviewer, &room, prompt, (Role::Reviewer, &once_more), budget);
         secrets.extend(self.secrets(id, reviewer, Role::Reviewer, &room));
         let safe = |text: &String| !secrets.iter().any(|secret| text.contains(secret));
         let answer = answer.map_err(|failure| Self::hide_refusal(failure, &secrets));
@@ -580,7 +588,7 @@ impl<S: Source> Workshop for Shop<S> {
             Err(failure) => Err(failure.fault),
         };
         self.save(&room, &mut work, (id, issue.pull, head), outcome, secrets);
-        Session { work, result }
+        Session { work, wrote, result }
     }
 
     fn catch_up(&self, id: &ItemId, head: &str) -> Result<String, Failure> {
@@ -1191,13 +1199,13 @@ impl<S: Source> Shop<S> {
         prompt: String,
         (role, further): (Role, &Further),
         budget: Option<u64>,
-    ) -> (Option<Work>, Result<Said, Failure>) {
+    ) -> Session<Said> {
         let Some(program) = self.programs.get(name) else {
             let failure = Failure {
                 fault: Fault::Ours(Ours::AgentStopped),
                 detail: format!("there is no agent called {name} in the settings"),
             };
-            return (None, Err(failure));
+            return Session::failed(failure);
         };
         let mut env = self.env(id);
         program.add_env(&mut env, self.agent_job(id, role), room.context.parent());
@@ -1205,7 +1213,7 @@ impl<S: Source> Shop<S> {
             let models = router.models(&env);
             for (path, text) in pi::files(router, &program.family, &program.model, *price, models) {
                 if let Err(error) = room.put(Path::new(path), &text) {
-                    return (None, Err(error.into()));
+                    return Session::failed(error.into());
                 }
             }
         }
@@ -1215,11 +1223,11 @@ impl<S: Source> Shop<S> {
             names.push(CUSTOM_HEADERS);
         }
         if let Err(error) = room.put(Path::new(FORGET), &format!("unset {}\n", names.join(" "))) {
-            return (None, Err(error.into()));
+            return Session::failed(error.into());
         }
         let signed_in = match program.sign_in.as_ref().map(|sign_in| sign_in.lend(room)).transpose() {
             Ok(signed_in) => signed_in,
-            Err(error) => return (None, Err(error.into())),
+            Err(error) => return Session::failed(error.into()),
         };
         let writes = role == Role::Writer;
         // Claude Code reads the file that this names. Pi's settings name it too, and Codex keeps keys back by itself.
@@ -1264,7 +1272,11 @@ impl<S: Source> Shop<S> {
         }
         let result = result.map(|()| (heard.text, heard.answers));
         if !heard.started && heard.interrupted {
-            return (None, result);
+            return Session {
+                work: None,
+                wrote: heard.wrote,
+                result,
+            };
         }
         room.recording.replace(heard.recording);
         let Heard {
@@ -1290,7 +1302,11 @@ impl<S: Source> Shop<S> {
             findings: None,
             notes: Vec::new(),
         };
-        (Some(work), result)
+        Session {
+            work: Some(work),
+            wrote: heard.wrote,
+            result,
+        }
     }
 }
 
@@ -1486,6 +1502,7 @@ impl<T> Session<T> {
     fn failed(failure: Failure) -> Self {
         Self {
             work: None,
+            wrote: false,
             result: Err(failure),
         }
     }

@@ -233,6 +233,7 @@ pub trait Hub: Sync + Visibility {
 /// What an agent session gave back, with what it used even if it failed.
 pub struct Session<T> {
     pub work: Option<Work>,
+    pub wrote: bool,
     pub result: Result<T, Failure>,
 }
 
@@ -366,8 +367,13 @@ pub enum Next {
     Finished,
 }
 
+struct FailedAgent {
+    name: String,
+    answered: bool,
+}
+
 enum Interrupted {
-    Failed(Failure, Option<String>),
+    Failed(Failure, Option<FailedAgent>),
     Ledger(ledger::Error),
 }
 
@@ -849,20 +855,22 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 // No other agent has more room.
                 let agent = agent.filter(|_| failure.fault != Fault::Ours(Ours::Disk));
                 let rests = match failure.fault {
-                    Fault::Ours(what) => !matches!(what, Ours::NoVerdict | Ours::ContentRefused),
+                    Fault::Ours(what) => !matches!(what, Ours::NoVerdict | Ours::ContentRefused | Ours::Interrupted),
                     _ => false,
                 };
                 if rests {
                     let who = match (&agent, failure.fault) {
                         // What stops it may be this project's set-up, and then it can still work for others.
-                        (Some(agent), Fault::Ours(Ours::AgentStopped | Ours::OutOfTime)) => only_for(id.repo(), agent),
-                        (Some(agent), _) => agent.clone(),
+                        (Some(FailedAgent { name, answered: true }), Fault::Ours(Ours::AgentStopped))
+                        | (Some(FailedAgent { name, .. }), Fault::Ours(Ours::OutOfTime)) => only_for(id.repo(), name),
+                        (Some(agent), _) => agent.name.clone(),
                         (None, _) => id.to_string(),
                     };
                     lock(&self.resting).again(who, Instant::now(), HOUR);
                 } else {
                     lock(&self.resting).0.remove(&id.to_string());
                 }
+                let agent = agent.map(|agent| agent.name);
                 if let Fault::Ours(what) = failure.fault {
                     self.alerts.fault(what, agent.as_deref().unwrap_or(id.repo()));
                 }
@@ -1631,7 +1639,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         let failed = |fault, detail| {
             Err(Interrupted::Failed(
                 Failure { fault, detail },
-                Some(reviewer.name.clone()),
+                Some(FailedAgent {
+                    name: reviewer.name.clone(),
+                    answered: true,
+                }),
             ))
         };
         match verdict? {
@@ -1760,7 +1771,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
 
     /// Record the outcome with the cost, even if a base change makes the verdict obsolete.
     fn finish<T>(&self, id: &ItemId, agent: &str, session: Session<T>) -> Result<T, Interrupted> {
-        let ran = session.work.is_some();
+        let failed_agent = session.work.as_ref().map(|work| FailedAgent {
+            name: agent.to_owned(),
+            answered: session.wrote || work.tokens.is_some_and(|tokens| tokens.output > 0),
+        });
         if let Some(mut work) = session.work {
             work.ended
                 .get_or_insert_with(|| !session.result.as_ref().is_err_and(|failure| failure.fault.cut_short()));
@@ -1771,13 +1785,12 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             }
         }
         if session.result.is_ok() {
-            let mut resting = lock(&self.resting);
-            resting.0.remove(agent);
-            resting.0.remove(&only_for(id.repo(), agent));
+            lock(&self.resting).succeeded(id.repo(), agent);
         }
         // If no session ran, the agent had no part in the failure.
-        let agent = ran.then(|| agent.to_owned());
-        session.result.map_err(|failure| Interrupted::Failed(failure, agent))
+        session
+            .result
+            .map_err(|failure| Interrupted::Failed(failure, failed_agent))
     }
 
     fn hold(&self, id: &ItemId, issue: &Issue, head: &str) -> Result<Vec<String>, Failure> {
@@ -1916,11 +1929,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
 
     /// Gives an agent a part of what is left of its day, unless it rests or has used that.
     fn allow<'a>(&'a self, agent: &'a Agent, id: &ItemId) -> Result<Allowance<'a>, Skip> {
-        let now = Instant::now();
-        if [agent.name.clone(), only_for(id.repo(), &agent.name)]
-            .iter()
-            .any(|who| lock(&self.resting).has(who, now))
-        {
+        if lock(&self.resting).has_agent(id.repo(), &agent.name, Instant::now()) {
             return Err(Skip::Unavailable);
         }
         if !self.workshop.ready(&agent.name) {
@@ -2285,6 +2294,15 @@ impl Resting {
         *times += 1;
     }
 
+    fn succeeded(&mut self, repo: &str, agent: &str) {
+        self.0.remove(agent);
+        self.0.remove(&only_for(repo, agent));
+    }
+
+    fn has_agent(&self, repo: &str, agent: &str, now: Instant) -> bool {
+        self.has(agent, now) || self.has(&only_for(repo, agent), now)
+    }
+
     fn has(&self, who: &str, now: Instant) -> bool {
         self.0.get(who).is_some_and(|(_, until)| *until > now)
     }
@@ -2333,6 +2351,20 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_that_is_back_stays_unused() {
+        let (mut resting, start) = (Resting::default(), Instant::now());
+        resting.again("one".into(), start, HOUR);
+        let retry = start + REST;
+        assert!(!resting.has_agent("other", "one", retry));
+        resting.succeeded("other", "one");
+        assert!(!resting.has_agent("first", "one", retry));
+        // A later failure starts at one minute again.
+        resting.again("one".into(), retry, HOUR);
+        assert!(resting.has_agent("other", "one", retry));
+        assert!(!resting.has_agent("first", "one", retry + REST));
+    }
 
     #[test]
     fn a_fault_that_lasts_for_days_is_met_again_every_minute() {
