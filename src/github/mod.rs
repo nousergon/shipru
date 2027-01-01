@@ -43,7 +43,7 @@ use self::{
     sign_in::Purpose,
 };
 use crate::{
-    engine::{Blocked, Delivery, Hub, Issue, Offer, Pull, PullState, Told, Trouble, Visibility},
+    engine::{Blocked, Delivery, Hub, Issue, Offer, Pull, PullState, RELABEL, Told, Trouble, Visibility},
     git::{self, Remote, Repo},
     workshop::{Source, tail},
 };
@@ -338,10 +338,8 @@ impl Github {
     /// An issue asks for a change in its own repository, and one in Linear in its team's. In Linear and in the shared
     /// tracker, a line like `Repo: owner/name` may name another.
     fn id(&self, tracker: &str, issue: &IssueNode) -> Option<ItemId> {
-        let named = issue.body.lines().find_map(|line| line.trim().strip_prefix("Repo:"));
         let usual = self.linear.as_ref().and_then(|linear| linear.repo(tracker));
-        let shared = self.tracker.as_deref() == Some(tracker) || usual.is_some();
-        let repo = match named.filter(|_| shared) {
+        let repo = match self.named(tracker, issue) {
             Some(name) => name.trim().trim_matches('`').to_lowercase(),
             None => usual.unwrap_or(tracker).to_owned(),
         };
@@ -350,6 +348,15 @@ impl Github {
             .any(|known| known == repo)
             .then(|| id.parse().ok())
             .flatten()
+    }
+
+    fn named<'a>(&self, tracker: &str, issue: &'a IssueNode) -> Option<&'a str> {
+        if self.tracker.as_deref() != Some(tracker)
+            && self.linear.as_ref().and_then(|linear| linear.repo(tracker)).is_none()
+        {
+            return None;
+        }
+        issue.body.lines().find_map(|line| line.trim().strip_prefix("Repo:"))
     }
 
     /// The pull request for this round of work. One that ended before the label was put on belongs to the last round.
@@ -496,6 +503,95 @@ impl Github {
 }
 
 impl Github {
+    fn list_ready(&self, place: &str, unknown: impl Fn(&IssueNode)) -> Result<Vec<(ItemId, Issue)>, Trouble> {
+        let issues = match &self.linear {
+            Some(linear) if place.starts_with(LINEAR) => linear.ready(place, &self.labels.ready)?,
+            _ => self.labelled(place)?,
+        };
+        let mut ready = vec![];
+        for issue in issues {
+            match self.id(place, &issue) {
+                Some(id) => ready.push((id, self.describe(issue, None))),
+                None => unknown(&issue),
+            }
+        }
+        Ok(ready)
+    }
+
+    /// Use the tracker address only for the reply. Never admit it as a fallback repository.
+    fn stop_unknown(&self, place: &str, issue: &IssueNode) -> Result<(), Trouble> {
+        let ready = &self.labels.ready;
+        if issue.state != "OPEN" || !has_label(ready, &issue.labels) || self.named(place, issue).is_none() {
+            return Ok(());
+        }
+        let label = issue.labelling(ready)?;
+        let id: ItemId = format!("{place}#{}", issue.number)
+            .parse()
+            .map_err(|_| trouble(Ours::Unreachable, "invalid issue address".into()))?;
+        let label = label.key();
+        let mark = format!("unknown-repo-{label}");
+        if !self.has_comment(&id, &mark)? {
+            let reason = "the line `Repo:` names no repository it works in";
+            let text = format!(
+                "Shipru stopped because {reason}. Write only `Repo: owner/name` on that line.\n\nTo retry, {RELABEL}."
+            );
+            self.comment(&id, &mark, &text)?;
+            warn!(place, issue = issue.number, "Shipru stopped because {reason}");
+        }
+        self.remove_ready(&id, &label, None)
+    }
+
+    /// Check the label and the requested repository again. A reply may already have led to an edit.
+    fn remove_ready(&self, id: &ItemId, label: &str, target: Option<&ItemId>) -> Result<(), Trouble> {
+        let ready = &self.labels.ready;
+        let linear = self.linear(id)?;
+        let current = match linear {
+            Some(source) => source.issue(id)?,
+            None => self.look(id)?.issue,
+        };
+        let Some(issue) = current.filter(|node| node.state == "OPEN" && has_label(ready, &node.labels)) else {
+            return Ok(());
+        };
+        if self.id(id.tracker(), &issue).as_ref() != target
+            || (target.is_none() && self.named(id.tracker(), &issue).is_none())
+        {
+            return Ok(());
+        }
+        let before = issue.labelling(ready)?;
+        if before.key() != label {
+            return Ok(());
+        }
+        if let Some(source) = linear {
+            return source.remove_label(id, &issue.labels, ready);
+        }
+        let token = self.token(id.tracker(), Purpose::Talk)?;
+        let name: String = url::form_urlencoded::byte_serialize(ready.as_bytes()).collect();
+        let name = name.replace('+', "%20");
+        let path = format!("/repos/{}/issues/{}/labels/{name}", id.tracker(), id.number());
+        if !self.http.delete(&token, &path)? {
+            return Ok(());
+        }
+
+        // GitHub deletes by name. A new request between the look and the DELETE goes with it.
+        let Some(after) = self.look(id)?.issue.filter(|issue| {
+            issue.state == "OPEN"
+                && target.is_none_or(|expected| self.id(id.tracker(), issue).as_ref() == Some(expected))
+        }) else {
+            return Ok(());
+        };
+        let latest = after.labelling(ready)?;
+        if latest.created_at < before.created_at {
+            return Err(trouble(Ours::Unreachable, "GitHub returned stale label events".into()));
+        }
+        if !has_label(ready, &after.labels) && latest.id != before.id {
+            let mark = format!("lost-{}", latest.id);
+            if !self.has_comment(id, &mark)? {
+                self.comment(id, &mark, "Shipru removed your new ready label. Please add it again.")?;
+            }
+        }
+        Ok(())
+    }
+
     /// The open issues with the ready label.
     fn labelled(&self, repo: &str) -> Result<Vec<IssueNode>, Trouble> {
         let (owner, name) = repo.split_once('/').unwrap_or_default();
@@ -727,18 +823,18 @@ impl Hub for &Github {
     }
 
     fn ready(&self, place: &str) -> Result<Vec<(ItemId, Issue)>, Trouble> {
-        let issues = match &self.linear {
-            Some(linear) if place.starts_with(LINEAR) => linear.ready(place, &self.labels.ready)?,
-            _ => self.labelled(place)?,
-        };
-        let mut ready = vec![];
-        for issue in issues {
-            match self.id(place, &issue) {
-                Some(id) => ready.push((id, self.describe(issue, None))),
-                None => warn!(place, issue = issue.number, "names no repository in the settings"),
+        self.list_ready(place, |issue| {
+            warn!(place, issue = issue.number, "names no repository in the settings")
+        })
+    }
+
+    fn ready_for_work(&self, place: &str, fault: &dyn Fn(Ours)) -> Result<Vec<(ItemId, Issue)>, Trouble> {
+        self.list_ready(place, |issue| {
+            if let Err(error) = self.stop_unknown(place, issue) {
+                warn!(place, issue = issue.number, fault = ?error.what, "can't stop issue");
+                fault(error.what);
             }
-        }
-        Ok(ready)
+        })
     }
 
     fn issue(&self, id: &ItemId) -> Result<Issue, Trouble> {
@@ -753,39 +849,7 @@ impl Hub for &Github {
         if !self.removes_ready(id) {
             return Ok(());
         }
-        let ready = &self.labels.ready;
-        let open = |issue: &IssueNode| issue.state == "OPEN";
-        let issue = self.tracked_issue(id)?.filter(open);
-        let Some(issue) = issue.filter(|issue| has_label(ready, &issue.labels)) else {
-            return Ok(());
-        };
-        let before = issue.labelling(ready)?;
-        if before.key() != label {
-            return Ok(());
-        }
-        let token = self.token(id.tracker(), Purpose::Talk)?;
-        let name: String = url::form_urlencoded::byte_serialize(ready.as_bytes()).collect();
-        let name = name.replace('+', "%20");
-        let path = format!("/repos/{}/issues/{}/labels/{name}", id.tracker(), id.number());
-        if !self.http.delete(&token, &path)? {
-            return Ok(());
-        }
-
-        // GitHub deletes by name. A new request between the look and the DELETE goes with it.
-        let Some(after) = self.tracked_issue(id)?.filter(open) else {
-            return Ok(());
-        };
-        let latest = after.labelling(ready)?;
-        if latest.created_at < before.created_at {
-            return Err(trouble(Ours::Unreachable, "GitHub returned stale label events".into()));
-        }
-        if !has_label(ready, &after.labels) && latest.id != before.id {
-            let mark = format!("lost-{}", latest.id);
-            if !self.has_comment(id, &mark)? {
-                self.comment(id, &mark, "Shipru removed your new ready label. Please add it again.")?;
-            }
-        }
-        Ok(())
+        self.remove_ready(id, label, Some(id))
     }
 
     fn pushed(&self, id: &ItemId) -> Result<Option<String>, Trouble> {
@@ -1282,6 +1346,7 @@ struct Nodes<T> {
 
 #[derive(Deserialize)]
 struct Name {
+    id: Option<String>,
     name: String,
 }
 

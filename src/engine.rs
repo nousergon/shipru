@@ -163,6 +163,8 @@ pub trait Visibility {
     }
 }
 
+pub(crate) const RELABEL: &str = "add the ready label again once it has come off";
+
 /// GitHub. Every change has a question that tells whether it was already made,
 /// so a crash in the middle never makes it twice.
 pub trait Hub: Sync + Visibility {
@@ -174,6 +176,10 @@ pub trait Hub: Sync + Visibility {
     }
     /// Every open issue with the ready label in one of them.
     fn ready(&self, place: &str) -> Result<Vec<(ItemId, Issue)>, Trouble>;
+    /// Unlike a scan, admission can stop requests that name no repository.
+    fn ready_for_work(&self, place: &str, _fault: &dyn Fn(Ours)) -> Result<Vec<(ItemId, Issue)>, Trouble> {
+        self.ready(place)
+    }
     fn issue(&self, id: &ItemId) -> Result<Issue, Trouble>;
     fn removes_ready(&self, id: &ItemId) -> bool {
         !id.tracker().starts_with(LINEAR)
@@ -637,7 +643,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         let busy = self.hub.busy();
         lock(&self.labels).by_place.retain(|place, _| busy.contains(place));
         for place in busy {
-            let listed = self.hub.ready(&place);
+            let listed = self.hub.ready_for_work(&place, &|what| self.alerts.fault(what, &place));
             match listed.and_then(|ready| Ok((ready, self.hub.offers(&place)?))) {
                 Ok((ready, offers)) => {
                     let issues = ready.iter().map(|(id, issue)| (id, issue));
@@ -1008,7 +1014,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
 
     fn retry(&self, id: &ItemId, item: &Item) -> &'static str {
         if item.offered.is_none() && self.hub.removes_ready(id) {
-            "add the ready label again once it has come off"
+            RELABEL
         } else {
             "remove the label and add it again"
         }
