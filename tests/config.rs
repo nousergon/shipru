@@ -18,14 +18,17 @@ fn shop_with(text: &str, has: impl Fn(&str) -> bool) -> Result<Shop<()>, Error> 
 }
 
 fn shop_of(config: &Config, has: impl Fn(&str) -> bool) -> Result<Shop<()>, Error> {
+    shop_told(config, |name| has(name).then(|| format!("the {name}")))
+}
+
+fn shop_told(config: &Config, told: impl Fn(&str) -> Option<String>) -> Result<Shop<()>, Error> {
     let bin = TempDir::new().unwrap();
     for program in ["codex-acp", "pi", "pi-acp"] {
         std::fs::write(bin.path().join(program), "").unwrap();
     }
     let variable = |name: &str| match name {
         "PATH" => Some(bin.path().display().to_string()),
-        _ if !has(name) => None,
-        _ => Some(format!("the {name}")),
+        _ => told(name),
     };
     config.shop(&config.with_a_role(), (), Arc::default(), variable)
 }
@@ -168,6 +171,58 @@ fn a_model_that_can_reach_more_than_its_router() {
     assert!(files.iter().all(|(_, text)| !text.contains("the ROUTER_KEY")));
     assert!(!knows_cost, "a cost of zero was believed");
     assert!(shop.projects.contains_key("owner/name"));
+}
+
+#[test]
+fn an_agent_keeps_the_routers_key_because_its_address_is_written_another_way() {
+    let text = WHOLE.replace("http://localhost:4000/v1", "https://router.example.com/v1");
+    let start = |address: &'static str, hosts: &str| {
+        let text = text.replace(
+            "[agents.codex]",
+            &format!("[agents.codex]\nenv = [\"ROUTER_KEY\", \"CODEX_CONFIG\"]\n{hosts}"),
+        );
+        let config = Config::read(&text).unwrap();
+        let told = |name: &str| match name {
+            "CODEX_CONFIG" => Some(format!("{{\"base_url\": \"{address}\"}}")),
+            _ => Some("the-real-key-of-the-router".to_owned()),
+        };
+        let shop = shop_told(&config, told);
+        shop.map(|shop| shop.programs["codex"].router.is_some())
+            .map_err(|error| error.to_string())
+    };
+    assert_eq!(
+        start("https://router.example.com/codex", "hosts = [\"router\"]"),
+        Ok(true)
+    );
+    for (address, hosts) in [
+        ("https://Router.example.com/codex", "hosts = [\"router\"]"),
+        ("https://router.example.com:443/codex", "hosts = [\"router\"]"),
+        ("https://router.example.com/codex", ""),
+    ] {
+        assert!(start(address, hosts).unwrap_err().contains("router's key"), "{address}");
+    }
+}
+
+#[test]
+fn a_repositorys_own_variables_carry_the_routers_key_inside() {
+    let start = |value: &str| {
+        let text = WHOLE.replacen(
+            "[[repo]]",
+            &format!("[[repo]]\nenv = {{ TOKEN = \"Bearer {value}\" }}"),
+            1,
+        );
+        shop_told(&Config::read(&text).unwrap(), |_| {
+            Some("the-real-key-of-the-router".to_owned())
+        })
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+    };
+    assert_eq!(start("the-key-of-something-else"), Ok(()));
+    assert!(
+        start("the-real-key-of-the-router")
+            .unwrap_err()
+            .contains("holds the router's key")
+    );
 }
 
 #[test]

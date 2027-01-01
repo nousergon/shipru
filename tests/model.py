@@ -29,7 +29,7 @@ class Model(http.server.BaseHTTPRequestHandler):
             return self.claude(json.loads(asked))
         if self.path.endswith("/responses"):
             return self.codex(json.loads(asked)["input"])
-        if self.headers["Authorization"] != "Bearer made-up":
+        if self.headers["Authorization"] != "Bearer made-up-for-the-router":
             return self.send_error(401)
         if json.loads(asked)["model"] == "unpaid":
             return self.send_error(402)

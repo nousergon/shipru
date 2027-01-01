@@ -25,10 +25,11 @@ use uuid::Uuid;
 use crate::{
     agent::{self, Ask, Further, Heard},
     alone,
+    door::{self, Door},
     engine::{Change, Failure, Issue, Session, Shutdown, Trouble, Workshop},
     git::{Extra, Remote, Repo, WORKFLOWS},
     pi, report,
-    sandbox::{Host, Net, Output, Sandbox, room_left},
+    sandbox::{Host, Net, Output, Sandbox, refused, room_left},
     trace,
 };
 
@@ -52,7 +53,7 @@ const HANDOVER_ASKED: usize = 4;
 /// How many tests are told by name.
 const NAMED: usize = 20;
 /// The shortest value that may be a key. Shorter ones are settings, and would be found everywhere.
-const SECRET: usize = 16;
+pub(crate) const SECRET: usize = 16;
 /// How a writer says that there is nothing to change.
 const DONE: &str = "ALREADY DONE";
 /// In an agent's home folder. Read before each command that its model runs, so that `env` shows no key to the model.
@@ -135,6 +136,8 @@ pub struct Program {
     pub env: Vec<(String, String)>,
     pub hosts: Vec<Host>,
     pub pi: Option<(pi::Router, Option<pi::Price>)>,
+    /// If it goes to the router with the router's key, which then stays outside.
+    pub router: Option<door::Router>,
     pub sign_in: Option<SignInFile>,
     /// Whether the cost it reports is real. An agent that doesn't know its model's price says zero.
     pub knows_cost: bool,
@@ -1288,9 +1291,27 @@ impl<S: Source> Shop<S> {
         };
         let mut env = self.env(id);
         program.add_env(&mut env, self.agent_job(id, role), room.context.parent());
+        let models = program.pi.as_ref().and_then(|(router, _)| router.models(&env));
+        let mut hosts = program.hosts.clone();
+        let door = match &program.router {
+            Some(router) => match Door::open(router) {
+                Ok(door) => Some((door, router)),
+                Err(error) => return Session::failed(refused(error).into()),
+            },
+            None => None,
+        };
+        if let Some((door, router)) = &door {
+            for (_, value) in &mut env {
+                *value = door.disguise(value);
+            }
+            hosts.retain(|host| *host != router.host);
+            hosts.push(door.host());
+        }
         if let Some((router, price)) = &program.pi {
-            let models = router.models(&env);
             for (path, text) in pi::files(router, &program.family, &program.model, *price, models) {
+                let text = door
+                    .as_ref()
+                    .map_or_else(|| text.clone(), |(door, _)| door.disguise(&text));
                 if let Err(error) = room.put(Path::new(path), &text) {
                     return Session::failed(error.into());
                 }
@@ -1318,7 +1339,7 @@ impl<S: Source> Shop<S> {
             may_write: writes,
             home: &room.home,
             tools: &tools,
-            net: Net::Hosts(&program.hosts),
+            net: Net::Hosts(&hosts),
             // With the project's own, so that it can run the tests.
             env: &env,
         };
