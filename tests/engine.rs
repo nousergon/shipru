@@ -4004,15 +4004,16 @@ fn a_repair_keeps_the_first_versions_exemption() {
 }
 
 #[test]
-fn the_last_writer_excuses_a_missing_or_stale_branch_history() {
-    for history in [vec![], vec!["two".into()]] {
+fn the_agent_confirming_a_draft_counts_as_its_only_writer() {
+    for (history, reviews) in [(vec![], 1), (vec!["two".into()], 0)] {
         let setup = small_issue(&["one", "two"]);
         setup.world.state().blocked = vec![Blocked::Pending];
         setup.drive();
         assert_eq!(setup.item().stage, Stage::Reviewing);
         setup.world.state().wrote = history;
         setup.drive();
-        assert_eq!(setup.world.state().reviewed_pulls.len(), 1);
+        assert_eq!(setup.world.state().reviewed_pulls.len(), reviews);
+        assert_eq!(setup.item().stage, Stage::Landed);
     }
 }
 

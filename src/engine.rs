@@ -1538,8 +1538,8 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         let mut writers = None;
         if skips == Some(Unreviewed::Label) && !issue.offered && self.settings.unreviewed_writers.is_some() {
             let wrote = self.workshop.writers(id)?;
-            // The branch history must account for the writer recorded for this version.
-            if item.writer.as_ref().is_none_or(|last| !wrote.contains(last)) || !self.excused(&wrote, None) {
+            // The last agent may have confirmed the draft without making a commit.
+            if wrote.is_empty() || !self.excused(&wrote, None) {
                 skips = None;
             }
             writers = Some(Self::with_last(wrote, item));
