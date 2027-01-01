@@ -124,6 +124,8 @@ pub struct Pull {
     pub number: u64,
     pub head: String,
     pub state: PullState,
+    /// It is a draft. This names the time it became one, and no other.
+    pub draft: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1225,6 +1227,17 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             ));
         }
 
+        if matches!(item.stage, Stage::Reviewing | Stage::Landing) {
+            let head = item.head.as_deref().unwrap_or_default();
+            if let Some(time) = self.draft_pull(id, item, pull.as_ref())? {
+                return self.wait_for_ready(id, item, head, time);
+            }
+            // Landing decides this itself, for every other reason too.
+            if item.stage == Stage::Reviewing && item.waits_for_person {
+                self.record_wait(id, head, false)?;
+            }
+        }
+
         let resolved;
         let item = if item.stage == Stage::Ready
             && !issue.blocked
@@ -1372,13 +1385,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 if let Some(waits_for_person) = wait
                     && waits_for_person != item.waits_for_person
                 {
-                    self.record(
-                        id,
-                        &Event::MergeWait {
-                            head: head.to_owned(),
-                            waits_for_person,
-                        },
-                    )?;
+                    self.record_wait(id, head, waits_for_person)?;
                 }
                 let reviewed = matches!(item.review, Some(Review::By(_)));
                 if let Some(reason) = item.refusal(head, pull.number) {
@@ -1458,6 +1465,38 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 Ok(Next::Finished)
             }
         }
+    }
+
+    /// When the pull request became a draft, if it is one that holds this item.
+    fn draft_pull<'a>(&self, id: &ItemId, item: &Item, pull: Option<&'a Pull>) -> Result<Option<&'a str>, Interrupted> {
+        let Some(pull) = pull.filter(|pull| pull.state == PullState::Open) else {
+            return Ok(None);
+        };
+        let Some(time) = &pull.draft else { return Ok(None) };
+        // Somebody else's commit ends the landing of a draft too, unless ours could still be pushed on top of it.
+        let holds = item.stage == Stage::Reviewing
+            || self.ledger().has_head(id, &pull.head)?
+            || self.changes_workflows(id, item.head.as_deref().unwrap_or_default())?;
+        Ok(holds.then_some(time))
+    }
+
+    /// Many projects run no checks on a draft. So a person who turned the pull request into one has to end that.
+    fn wait_for_ready(&self, id: &ItemId, item: &Item, head: &str, time: &str) -> Result<Next, Interrupted> {
+        if !self.let_go(id, item)? {
+            return Ok(Next::Again);
+        }
+        if !item.waits_for_person {
+            self.record_wait(id, head, true)?;
+        }
+        let text = "Shipru waits because its pull request is a draft. It goes on when somebody marks the pull request as \
+                    ready for review.";
+        self.comment_once(id, &format!("draft-{time}"), text)?;
+        Ok(Next::Later)
+    }
+
+    fn record_wait(&self, id: &ItemId, head: &str, waits_for_person: bool) -> Result<(), ledger::Error> {
+        let head = head.to_owned();
+        self.record(id, &Event::MergeWait { head, waits_for_person }).map(drop)
     }
 
     fn blocked(&self, id: &ItemId, head: &str) -> Result<Option<Blocked>, Trouble> {

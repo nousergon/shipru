@@ -31,6 +31,8 @@ Shipru sets `SHIPRU_JOB` for each agent to its role and item, such as `writer ow
 1. Sign in with GitHub's own `gh auth login`, or put a token in `GITHUB_TOKEN`.
 2. Label an issue `ready`, and start `shipru run`. It opens a reviewed pull request, and you merge it, or ask for changes there. If you may write to the repository, it writes what you ask of its newest commit, as long as the issue has a try left. Every later draft and review gets your words too, and they count before the issue, until you dismiss that review.
 
+To hold a pull request of Shipru's, turn it into a draft. Shipru says once on the issue that it waits, and starts no review or merge and pushes nothing until you mark it as ready for review. Then it goes on where it was.
+
 If a writer or reviewer stops without finishing and gave neither words nor output tokens, Shipru lets that agent rest across all repositories. Words alone count as an answer even when the agent reports no token counts. The wait starts at one minute and doubles with each failure up to an hour. A successful session resets it. If the agent answered first or ran out of time, it rests only in that repository.
 
 In a shared GitHub tracker or Linear, put `Repo: owner/name` on its own line, since Shipru comments and removes the ready label if the whole value fails to match a repository in the settings.

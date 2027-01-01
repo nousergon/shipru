@@ -73,7 +73,7 @@ pub enum Event {
     /// The newest code was merged into a reviewed change, because GitHub takes only changes that have it.
     /// It is a new commit, so it is checked and reviewed again.
     CaughtUp { head: String },
-    /// Whether this commit needs a person to merge it changed.
+    /// Whether this commit waits for a person changed: to merge it, or to mark its pull request as ready for review.
     MergeWait { head: String, waits_for_person: bool },
     /// GitHub merged the pull request.
     Merged { head: String, commit: String, by: MergedBy },

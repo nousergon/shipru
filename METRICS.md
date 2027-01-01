@@ -94,7 +94,7 @@ Missing reports are excluded. Even a zero sum cannot tell you what unreported wo
 - `item` identifies the issue or pull request. `labels` lists its starting labels.
 - `taken` records when the round began.
 - `began` records the first writer start in the round in UTC epoch milliseconds, or `null` if no writer started.
-- `waits_for_person` flags a landing commit that needs a person to merge it. It is false without a recorded wait for that commit.
+- `waits_for_person` flags a commit in review or landing that needs a person to merge it, or to mark its draft pull request as ready for review. It is false without a recorded wait for that commit.
 - `ended` records when it finished.
 - `offered` flags outside review requests.
 - `pull` is the number of the pull request Shipru opened or was asked to review, or `null` if unknown. Older issue rounds use the number recorded when the verdict was delivered.

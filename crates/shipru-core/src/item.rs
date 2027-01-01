@@ -210,7 +210,7 @@ pub struct Item {
     pub content_refused: Option<String>,
     /// Who reviewed `head`, or why nobody did. It passed, unless an offered one has `findings`.
     pub review: Option<Review>,
-    /// The current landing commit needs a person to merge it.
+    /// The current commit needs a person to merge it, or to mark its pull request as ready for review.
     pub waits_for_person: bool,
     /// Shipru asked GitHub to merge `head`.
     pub asked: bool,
@@ -521,10 +521,12 @@ impl Item {
                     ..item.clone()
                 })
             }
-            (Stage::Landing, Event::MergeWait { head, waits_for_person }) if same_head(head) => Ok(Self {
-                waits_for_person: *waits_for_person,
-                ..item.clone()
-            }),
+            (Stage::Reviewing | Stage::Landing, Event::MergeWait { head, waits_for_person }) if same_head(head) => {
+                Ok(Self {
+                    waits_for_person: *waits_for_person,
+                    ..item.clone()
+                })
+            }
             (Stage::Landing, Event::Told { head, pull }) if same_head(head) => Ok(Self {
                 told: Some(*pull),
                 ..item.clone()

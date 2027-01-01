@@ -284,6 +284,7 @@ impl Hub for &World {
                     number,
                     head,
                     state: PullState::Open,
+                    draft: None,
                 },
             );
         })?;
@@ -1830,6 +1831,7 @@ fn offer_files(setup: &Setup, number: u64, head: &str, files: &[&str], families:
             number,
             head: head.into(),
             state: PullState::Open,
+            draft: None,
         },
     );
     id
@@ -4408,4 +4410,99 @@ fn a_change_that_needs_no_review_waits_for_one_or_says_that_it_had_one() {
     assert_eq!(state.asked.len(), 1, "{:?}", state.asked);
     assert!(state.verdicts["c1"].contains("Not reviewed"), "{:?}", state.verdicts);
     assert!(state.merging.contains("c1"));
+}
+
+#[test]
+fn a_pull_request_turned_into_a_draft_waits_for_checks_that_never_run() {
+    let setup = Setup::new();
+    setup.world.state().blocked = vec![Blocked::Pending];
+    setup.drive();
+    let turn = |time: Option<&str>| {
+        setup.world.state().pulls.get_mut(&id()).unwrap().draft = time.map(str::to_owned);
+    };
+    turn(Some("1"));
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Reviewing);
+    assert!(setup.item().waits_for_person);
+    assert!(setup.world.state().reviewed_pulls.is_empty());
+
+    // Ready again, it waits for its checks like any other.
+    turn(None);
+    setup.world.state().blocked = vec![Blocked::Pending];
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Reviewing);
+    assert!(!setup.item().waits_for_person);
+}
+
+#[test]
+fn a_held_change_stays_held() {
+    for stage in [Stage::Reviewing, Stage::Landing] {
+        let setup = Setup::new();
+        if stage == Stage::Reviewing {
+            setup.world.state().blocked = vec![Blocked::Pending];
+        }
+        let engine = setup.engine();
+        engine.admit().unwrap();
+        while engine.step(&id()).unwrap() == Next::Again {}
+        drop(engine);
+        setup.world.state().pulls.get_mut(&id()).unwrap().draft = Some("1".into());
+        setup.drive();
+        assert_eq!(setup.item().stage, stage);
+        assert!(setup.item().waits_for_person);
+        // GitHub could merge it as soon as it is ready.
+        assert!(setup.world.state().merging.is_empty());
+
+        setup.world.state().pulls.get_mut(&id()).unwrap().draft = None;
+        setup.drive();
+        assert_eq!(setup.item().stage, Stage::Landed);
+        let state = setup.world.state();
+        assert_eq!((state.drafts, state.pulls[&id()].head.as_str()), (1, "c1"));
+        assert_eq!(state.reviewed_pulls.len(), 1);
+    }
+}
+
+#[test]
+fn a_repair_is_reviewed_or_pushed_while_its_pull_request_is_a_draft() {
+    for file in ["a.lock", ".github/workflows/ci.yml"] {
+        let setup = Setup::new();
+        setup.world.state().blocked = vec![Blocked::Draft(Draft::CheckFailed, "lint failed".into())];
+        setup.until_drafted();
+        // The check on GitHub fails.
+        setup.engine().step(&id()).unwrap();
+        setup.world.state().held = vec![file.into()];
+        setup.world.state().pulls.get_mut(&id()).unwrap().draft = Some("1".into());
+        setup.drive();
+        assert_eq!(setup.item().head.as_deref(), Some("c2"));
+        assert_eq!(setup.changes(), ["push c1", "open pull", "comment"]);
+        assert!(setup.world.state().reviewed_pulls.is_empty());
+    }
+}
+
+#[test]
+fn a_comment_at_every_look() {
+    let setup = Setup::new();
+    setup.world.state().blocked = vec![Blocked::Pending];
+    setup.drive();
+    for (time, comments) in [("1", 1), ("2", 2)] {
+        setup.world.state().pulls.get_mut(&id()).unwrap().draft = Some(time.into());
+        for _ in 0..2 {
+            let engine = setup.engine();
+            for _ in 0..5 {
+                assert_eq!(engine.step(&id()).unwrap(), Next::Later);
+            }
+        }
+        assert_eq!(setup.world.state().comments.len(), comments);
+    }
+}
+
+#[test]
+fn a_persons_commit_on_a_draft_no_longer_ends_its_landing() {
+    let setup = Setup::new();
+    setup.until_reviewed();
+    let mut state = setup.world.state();
+    let pull = state.pulls.get_mut(&id()).unwrap();
+    (pull.head, pull.draft) = ("theirs".into(), Some("1".into()));
+    drop(state);
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Stopped);
 }

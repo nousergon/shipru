@@ -235,6 +235,7 @@ impl Hub for &Local {
             number: LOCAL_PULL,
             head,
             state: PullState::Open,
+            draft: None,
         }))
     }
     fn open_pull(&self, _: &ItemId, _: &str, _: &str, _: &[String]) -> Result<u64, Trouble> {

@@ -133,7 +133,10 @@ query($owner: String!, $name: String!, $trackerOwner: String!, $tracker: String!
     ref(qualifiedName: $ref) { target { oid } }
     pullRequests(headRefName: $branch, last: 20) { nodes {
       id number state headRefOid closedAt isCrossRepository
-      mergeCommit { oid } mergedBy { login } autoMergeRequest { enabledAt } mergeQueueEntry { id }
+      mergeCommit { oid } mergedBy { login } autoMergeRequest { enabledAt } mergeQueueEntry { id } isDraft
+      drafted: timelineItems(last: 1, itemTypes: [CONVERT_TO_DRAFT_EVENT]) { nodes {
+        ... on ConvertToDraftEvent { id }
+      } }
     } }
   }
 }";
@@ -156,7 +159,7 @@ query($pull: ID!, $after: String) {
     } }
     timelineItems(last: 1, itemTypes: [
       PULL_REQUEST_COMMIT, AUTO_MERGE_ENABLED_EVENT, AUTO_MERGE_DISABLED_EVENT,
-      ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT
+      ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT, READY_FOR_REVIEW_EVENT
     ]) { nodes {
       __typename
       ... on AutoMergeDisabledEvent { actor { login } }
@@ -894,6 +897,10 @@ impl Hub for &Github {
             number: pull_number(Some(pull.number))?,
             head: pull.head_ref_oid.clone(),
             state,
+            draft: (pull.is_draft == Some(true)).then(|| {
+                let time = pull.drafted.as_ref().and_then(|all| all["nodes"][0]["id"].as_str());
+                time.unwrap_or(&pull.id).to_owned()
+            }),
         }))
     }
 
@@ -1109,7 +1116,8 @@ impl Hub for &Github {
             let detail = "The code changed in the meantime, and the draft no longer merges with it.";
             return Ok(Some(Blocked::Draft(Draft::Conflict, detail.into())));
         }
-        // What happened to it last. A newer commit makes the rest old news.
+        // What happened to it last. A newer commit makes the rest old news. So does marking it as ready for review: a
+        // merge that stopped because somebody turned it into a draft may go on.
         let last = &pull["timelineItems"]["nodes"][0];
         let by = |login: &str| last["actor"]["login"].as_str().map(plain) == Some(plain(login));
         let us = answer["viewer"]["login"].as_str().unwrap_or_default();
@@ -1380,6 +1388,8 @@ struct PullNode {
     merged_by: Option<Login>,
     auto_merge_request: Option<Value>,
     merge_queue_entry: Option<Value>,
+    is_draft: Option<bool>,
+    drafted: Option<Value>,
 }
 
 #[derive(Deserialize)]

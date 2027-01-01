@@ -165,6 +165,7 @@ fn reviewed(number: u64) -> Pull {
         number,
         head: "c9".into(),
         state: PullState::Open,
+        draft: None,
     }
 }
 
@@ -520,6 +521,15 @@ fn with_checks(
                 let info = json!({ "hasNextPage": page + 1 < pages.len(), "endCursor": "next" });
                 let rollup = json!({ "contexts": { "nodes": checks, "pageInfo": info } });
                 let mut node = node.clone();
+                // GitHub shows the last event of the kinds that the question names.
+                if let Some(events) = node["timelineItems"]["nodes"].as_array_mut() {
+                    let asked = body["query"].as_str().unwrap().replace('_', "").to_lowercase();
+                    events.retain(|event| {
+                        let kind = event["__typename"].as_str().unwrap_or_default();
+                        asked.contains(&kind.to_lowercase())
+                    });
+                    events.drain(..events.len().saturating_sub(1));
+                }
                 node["commits"] = json!({ "nodes": [{ "commit": { "oid": oid, "statusCheckRollup": rollup } }] });
                 (
                     200,
@@ -715,6 +725,29 @@ fn a_person_who_stops_a_merge_is_overruled_or_a_merge_queue_that_refuses_is_aske
     assert_eq!(after("AutoMergeDisabledEvent", "owner"), Some(Blocked::TakenOver));
     assert_eq!(after("AutoMergeDisabledEvent", "shipru"), None);
     assert_eq!(after("AddedToMergeQueueEvent", "shipru"), None);
+}
+
+#[test]
+fn a_draft_that_is_ready_again_looks_taken_over_or_like_one_that_waits() {
+    let found = |draft: Value, drafted: Value| {
+        let mut open = pull(9, "OPEN", None, false);
+        open["isDraft"] = draft;
+        open["drafted"] = drafted;
+        let setup = Setup::with(issue(user("owner"), json!([]), &[]), json!([open]));
+        (&setup.github).pull(&id()).unwrap().unwrap().draft
+    };
+    let drafted = json!({ "nodes": [{ "id": "D1" }] });
+    assert_eq!(found(json!(true), drafted.clone()).as_deref(), Some("D1"));
+    assert_eq!(found(json!(true), json!({ "nodes": [] })).as_deref(), Some("P9"));
+    assert_eq!(found(json!(false), drafted.clone()), None);
+    assert_eq!(found(Value::Null, drafted), None);
+
+    // The merge stopped in the name of whoever turned the pull request into a draft.
+    let stopped = json!({ "__typename": "AutoMergeDisabledEvent", "actor": { "login": "owner" } });
+    let ready = json!({ "__typename": "ReadyForReviewEvent" });
+    let node = json!({ "mergeable": "MERGEABLE", "timelineItems": { "nodes": [stopped, ready] } });
+    let blocked = with_checks(node, vec![("c9", json!([]))], ["SUCCESS"; 2], json!([]));
+    assert_eq!(blocked.unwrap(), None);
 }
 
 #[test]
