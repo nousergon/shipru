@@ -2,19 +2,22 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use shipru_core::Ours;
-use ureq::{Agent, Body, RequestBuilder, http::Response};
+use ureq::{Agent, Body, RequestBuilder, config::ConfigBuilder, http::Response, typestate::AgentScope};
 
 use crate::engine::Trouble;
 
 /// Speaks to the web, trusting whom this machine trusts.
 pub(crate) fn web(limit: Duration) -> Agent {
+    web_config().timeout_global(Some(limit)).build().into()
+}
+
+/// The same without a limit.
+pub(crate) fn web_config() -> ConfigBuilder<AgentScope> {
     let roots = ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier);
-    let config = Agent::config_builder()
+    Agent::config_builder()
         .http_status_as_error(false)
-        .timeout_global(Some(limit))
         .user_agent("shipru")
-        .tls_config(roots.build());
-    config.build().into()
+        .tls_config(roots.build())
 }
 
 /// Asks GitHub or Linear, and sorts what goes wrong by what helps against it.
