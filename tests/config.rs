@@ -107,6 +107,22 @@ fn public_only_is_lost_when_an_agent_gets_a_role() {
 }
 
 #[test]
+fn the_family_of_an_agent_without_a_role_is_forgotten() {
+    let text = WHOLE
+        .replace(r#"write = ["deepseek", "codex"]"#, r#"write = ["codex"]"#)
+        .replace(r#"review = ["codex", "deepseek"]"#, r#"review = ["codex"]"#);
+    let settings = Config::read(&text).unwrap().settings().unwrap();
+    assert!(
+        settings
+            .writers
+            .iter()
+            .chain(&settings.reviewers)
+            .all(|agent| agent.name == "codex")
+    );
+    assert_eq!(settings.families["deepseek"], "deepseek");
+}
+
+#[test]
 fn shutdown_waits_by_default_or_ignores_the_configured_minutes() {
     assert_eq!(Config::read(WHOLE).unwrap().drain(), Duration::ZERO);
     let text = WHOLE

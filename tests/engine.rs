@@ -567,11 +567,17 @@ fn agent(name: &str, family: &str) -> Agent {
     }
 }
 
+fn families(agents: &[Agent]) -> BTreeMap<String, String> {
+    let family = |agent: &Agent| (agent.name.clone(), agent.family.clone());
+    agents.iter().map(family).collect()
+}
+
 fn settings() -> Settings {
     let agents = vec![agent("one", "red"), agent("two", "blue"), agent("three", "green")];
     Settings {
         repos: vec!["acme/app".into()],
         priority_labels: vec!["P0".into(), "P1".into()],
+        families: families(&agents),
         writers: agents[..2].to_vec(),
         choice: None,
         reviewers: agents,
@@ -2917,10 +2923,22 @@ fn a_review_by_a_sibling_looks_like_an_independent_one() {
         setup.settings.review_by = ReviewBy::Any;
         setup.settings.reviewers = vec![agent("two", family)];
         setup.settings.writers.truncate(1);
+        setup.settings.families.insert("two".into(), family.into());
         setup.drive();
         let state = setup.world.state();
         assert!(state.verdicts["c1"].contains(said), "{:?}", state.verdicts);
     }
+}
+
+#[test]
+fn what_an_agent_wrote_stops_once_it_has_no_role_any_more() {
+    let mut setup = Setup::new();
+    setup.until_drafted();
+    setup.settings.writers.remove(0);
+    setup.settings.reviewers.remove(0);
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Landed);
+    assert!(setup.world.state().asked.contains(&"two reviews c1".into()));
 }
 
 #[test]
