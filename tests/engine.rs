@@ -1413,6 +1413,18 @@ fn a_small_offer_is_refused_without_any_unreviewed_labels() {
 }
 
 #[test]
+fn a_small_offer_gets_no_review_though_only_chosen_writers_are_excused() {
+    let mut setup = Setup::new();
+    setup.settings.unreviewed_writers = Some(vec!["one".into()]);
+    setup.world.state().issues.clear();
+    let mut small = offer("p1", "1");
+    small.issue.labels = vec!["small".into()];
+    setup.world.state().offer = Some(small);
+    setup.drive();
+    assert_eq!(setup.world.state().asked.len(), 1);
+}
+
+#[test]
 fn an_offer_needing_no_review_costs_one_or_cannot_be_asked_again() {
     let mut setup = Setup::new();
     setup.settings.label_command = Some(vec!["false".into()]);
