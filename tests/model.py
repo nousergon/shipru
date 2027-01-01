@@ -89,6 +89,7 @@ class Model(http.server.BaseHTTPRequestHandler):
     def stream(self, text):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(text.encode())))
         self.end_headers()
         self.wfile.write(text.encode())
 
