@@ -137,6 +137,9 @@ daily_usd = 5.0
 [roles]
 write = ["deepseek", "codex"]
 review = ["codex", "deepseek"]
+# For every repository, run this trusted program outside the sandbox with the title and body on stdin.
+# Each name:value line replaces issue labels with that name for Shipru alone.
+# label_command = ["./size.sh"]
 # Skip review for issues with one of these labels unless hold_command or a file rule leaves the merge to a person.
 # For these labels, Shipru runs the configured hold_command after checks pass. If it holds the change or
 # fails to run, Shipru reviews the change before pushing it unless review_by = "off".

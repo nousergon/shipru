@@ -12,6 +12,8 @@ use tracing::warn;
 
 use crate::github::web;
 
+pub(crate) const LABEL_FAILED: &str = "label_command_failed";
+
 /// The same trouble is not told again before this.
 const QUIET: Duration = Duration::from_secs(6 * 60 * 60);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -168,6 +170,15 @@ impl Alerts {
                  Shipru will try again."
             );
             self.send(&key, kind, repo, &text);
+        }
+    }
+
+    pub(crate) fn label_failed(&self, item: &str, words: &[u8; 32]) {
+        let key = format!("{LABEL_FAILED} {item} {words:x?}");
+        if !self.told(&key, Duration::MAX) {
+            let text =
+                format!("Shipru could not label {item}. Check label_command. Only unrestricted writers may begin it.");
+            self.send(&key, LABEL_FAILED, item, &text);
         }
     }
 

@@ -35,6 +35,18 @@ fn refusal(text: &str) -> String {
 }
 
 #[test]
+fn a_label_command_is_lost_or_has_no_program() {
+    let command = |text: &str| Config::read(text).unwrap().settings().unwrap().label_command;
+    assert_eq!(command(WHOLE), None);
+    let text = WHOLE.replace("# label_command", "label_command");
+    assert_eq!(command(&text), Some(vec!["./size.sh".into()]));
+    for bad in ["[]", r#"[" "]"#, "['private-value', 1]"] {
+        let said = refusal(&text.replace(r#"["./size.sh"]"#, bad));
+        assert!(said.contains("label_command") && !said.contains("private-value"));
+    }
+}
+
+#[test]
 fn a_label_excuses_every_writer_or_an_agent_that_only_reviews() {
     let writers = |text: &str| Config::read(text).unwrap().settings().unwrap().unreviewed_writers;
     assert_eq!(writers(WHOLE), None);

@@ -6,7 +6,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt::Write as _,
     fs,
-    io::{self, Write as _},
+    io::{self, Seek as _, Write as _},
     os::unix::{
         fs::{MetadataExt as _, OpenOptionsExt as _},
         process::ExitStatusExt as _,
@@ -60,6 +60,57 @@ pub(crate) const FORGET: &str = ".forget";
 const CUSTOM_HEADERS: &str = "ANTHROPIC_CUSTOM_HEADERS";
 /// The largest report of a check that is read.
 const REPORT: u64 = 64 * 1024 * 1024;
+
+/// An operator's program outside the sandbox. Give it only the words that key the answer.
+pub(crate) fn count_labels(command: &[String], issue: &Issue) -> Option<Vec<String>> {
+    use tokio::io::AsyncReadExt as _;
+
+    const LIMIT: u64 = 64 * 1024;
+    let (program, args) = command.split_first()?;
+    let mut input = tempfile::tempfile().ok()?;
+    writeln!(input, "{}\n\n{}", issue.title, issue.body).ok()?;
+    input.rewind().ok()?;
+    let run = async {
+        let mut child = tokio::process::Command::new(program)
+            .args(args)
+            .stdin(input)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .ok()?;
+        let mut output = String::new();
+        let read = child
+            .stdout
+            .take()?
+            .take(LIMIT + 1)
+            .read_to_string(&mut output)
+            .await
+            .ok()?;
+        if read as u64 > LIMIT || !child.wait().await.ok()?.success() || output.is_empty() {
+            return None;
+        }
+        let mut labels = Vec::new();
+        for line in output.lines() {
+            let (name, value) = line.split_once(':')?;
+            if name.is_empty()
+                || value.is_empty()
+                || value.contains(':')
+                || line.contains(char::is_whitespace)
+                || line.contains(char::is_control)
+            {
+                return None;
+            }
+            labels.push(line.to_owned());
+        }
+        Some(labels)
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    runtime.block_on(async { tokio::time::timeout(Duration::from_secs(5), run).await.ok()? })
+}
 
 fn job(role: &str, item: &str) -> (String, String) {
     let unsafe_char = |c: char| !c.is_ascii_alphanumeric() && !"._/#:-".contains(c);
