@@ -1503,18 +1503,15 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         let before = self.barred(&wrote);
         let skips = self.skips_review(issue);
         let (roster, names_writers) = self.roster();
-        let unread = |writer: &Agent| {
-            skips == Some(Unreviewed::Off)
-                || skips == Some(Unreviewed::Label) && self.excused(&wrote, Some(&writer.name))
-        };
-        let barred = |writer: &Agent| {
-            let before = before.as_ref()?;
-            Some([&before[..], std::slice::from_ref(&writer.family)].concat())
-        };
         let usable = |roster: &Roster, writer: &Agent| {
             (labels_known || writer.not_for.is_empty())
                 && !writer.not_for.iter().any(|label| issue.labels.contains(label))
-                && (unread(writer) || barred(writer).is_some_and(|all| self.reviewers(roster, &all).next().is_some()))
+                && (skips == Some(Unreviewed::Off)
+                    || skips == Some(Unreviewed::Label) && self.excused(&wrote, Some(&writer.name))
+                    || before.as_ref().is_some_and(|before| {
+                        let all = [&before[..], std::slice::from_ref(&writer.family)].concat();
+                        self.reviewers(roster, &all).next().is_some()
+                    }))
         };
         let mut writers: Vec<_> = roster.write.iter().filter(|writer| usable(&roster, writer)).collect();
         if writers.is_empty() {
@@ -1538,13 +1535,17 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         // A repair stays with a family that wrote in the version. Each further family is one less to review it.
         let wrote_in_it = |writer: &&Agent| wrote.iter().any(|name| self.family(name) == Some(&writer.family));
         writers.sort_by_key(|writer| !wrote_in_it(writer));
-        // With another family's repair nobody may be left to read it. So it waits, unless a reviewer is free now.
+        // With another family's repair nobody may be left to read it. So it waits, unless a reviewer could begin now. A
+        // label is no reason to go on: a change that is held gets its review all the same.
         let readable = |writer: &&Agent| {
-            let free = |all: Vec<_>| {
-                self.reviewers(&roster, &all)
-                    .any(|one| self.is_free(one, id) && one.may_see(id, &self.hub))
-            };
-            wrote.is_empty() || wrote_in_it(writer) || unread(writer) || barred(writer).is_some_and(free)
+            let all = [
+                before.as_deref().unwrap_or_default(),
+                std::slice::from_ref(&writer.family),
+            ]
+            .concat();
+            let mut reviewers = self.reviewers(&roster, &all);
+            let goes_on = wrote.is_empty() || wrote_in_it(writer) || skips == Some(Unreviewed::Off);
+            goes_on || reviewers.any(|reviewer| self.allow(reviewer, id).is_ok())
         };
         let allowed = writers
             .into_iter()
@@ -2080,13 +2081,12 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         }
     }
 
-    fn is_free(&self, agent: &Agent, id: &ItemId) -> bool {
-        !lock(&self.resting).has_agent(id.repo(), &agent.name, Instant::now()) && self.workshop.ready(&agent.name)
-    }
-
     /// Gives an agent a part of what is left of its day, unless it rests or has used that.
     fn allow<'a>(&'a self, agent: &'a Agent, id: &ItemId) -> Result<Allowance<'a>, Skip> {
-        if !self.is_free(agent, id) {
+        if lock(&self.resting).has_agent(id.repo(), &agent.name, Instant::now()) {
+            return Err(Skip::Unavailable);
+        }
+        if !self.workshop.ready(&agent.name) {
             return Err(Skip::Unavailable);
         }
         if !agent.may_see(id, &self.hub) {
