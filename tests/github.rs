@@ -165,7 +165,7 @@ fn reviewed(number: u64) -> Pull {
         number,
         head: "c9".into(),
         state: PullState::Open,
-        review_asked: false,
+        review_asked: Some(false),
     }
 }
 
@@ -1456,15 +1456,26 @@ fn an_app_made_by_another_site_or_a_key_that_others_can_read() {
 
 #[test]
 fn a_review_label_on_our_own_pull_request_is_ignored_or_its_labels_are_lost() {
-    let asked = |labels: Value| {
+    for (labels, asked) in [
+        (json!({ "nodes": [{ "name": "Review" }] }), Some(true)),
+        (json!({ "nodes": [{ "name": "easy" }] }), Some(false)),
+        (json!(null), None),
+        (json!({ "nodes": [{ "name": 3 }] }), None),
+    ] {
         let mut node = pull(9, "OPEN", None, false);
         node["labels"] = labels;
+        node["autoMergeRequest"] = json!({ "enabledAt": "now" });
         let setup = Setup::with(issue(user("owner"), json!([]), &[]), json!([node]));
-        (&setup.github).pull(&id()).map(|pull| pull.unwrap().review_asked)
-    };
-    assert!(asked(json!({ "nodes": [{ "name": "Review" }] })).unwrap());
-    assert!(!asked(json!({ "nodes": [{ "name": "easy" }] })).unwrap());
-    assert!(asked(json!(null)).is_err());
+        let github = &setup.github;
+        assert_eq!(github.pull(&id()).unwrap().unwrap().review_asked, asked);
+        // It came, or was lost, after the engine looked.
+        if asked != Some(false) {
+            assert!(!github.request_merge(&id(), &reviewed(9)).unwrap());
+        }
+        let before = setup.requests("POST /graphql").len();
+        github.call_off(&id()).unwrap();
+        assert_eq!(setup.requests("POST /graphql").len(), before + 2, "a look and the call");
+    }
 }
 
 #[test]

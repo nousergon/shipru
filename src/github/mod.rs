@@ -371,6 +371,15 @@ impl Github {
         })
     }
 
+    /// `None` if GitHub did not return its labels, or none that make sense.
+    fn review_asked(&self, pull: &PullNode) -> Option<bool> {
+        let Some(label) = &self.labels.review else {
+            return Some(false);
+        };
+        let labels = Nodes::deserialize(&pull.labels).ok()?;
+        Some(has_label(label, &labels))
+    }
+
     fn open(&self, id: &ItemId) -> Result<(Repository, PullNode), Trouble> {
         let at = self.look(id)?;
         let pull = self.current(&at).cloned();
@@ -893,19 +902,11 @@ impl Hub for &Github {
             },
             _ => PullState::Closed,
         };
-        let review_asked = match (&self.labels.review, &pull.labels) {
-            (Some(label), Some(labels)) => has_label(label, labels),
-            (Some(_), None) if state == PullState::Open => {
-                let detail = "GitHub did not return the labels of the pull request".into();
-                return Err(trouble(Ours::Unreachable, detail));
-            }
-            _ => false,
-        };
         Ok(Some(Pull {
             number: pull_number(Some(pull.number))?,
             head: pull.head_ref_oid.clone(),
             state,
-            review_asked,
+            review_asked: self.review_asked(pull),
         }))
     }
 
@@ -1032,18 +1033,22 @@ impl Hub for &Github {
 
     /// GitHub merges once everything it requires has passed. If nothing is
     /// left to wait for it refuses to wait, so then it is asked to merge now.
-    fn request_merge(&self, id: &ItemId, wanted: &Pull) -> Result<(), Trouble> {
+    fn request_merge(&self, id: &ItemId, wanted: &Pull) -> Result<bool, Trouble> {
         let (at, pull) = self.open(id)?;
         if pull.number != wanted.number {
             let detail = format!("pull request {} took the place of {}", pull.number, wanted.number);
             return Err(trouble(Ours::Refused, detail));
+        }
+        // A label copied with the verdict, or a person, may have asked for a review since the engine looked.
+        if self.review_asked(&pull) != wanted.review_asked {
+            return Ok(false);
         }
         let head = &wanted.head;
         let token = self.token(id.repo(), Purpose::Merge)?;
         let mut wanted = json!({ "pull": pull.id, "head": head });
         // A merge queue has a method of its own, and there is no way past it.
         if self.rules(id.repo())?.1.queue {
-            return self.http.graphql(&token, MERGE, &wanted).map(drop);
+            return self.http.graphql(&token, MERGE, &wanted).map(|_| true);
         }
         let method = match at {
             Repository {
@@ -1058,12 +1063,12 @@ impl Hub for &Github {
         };
         wanted["method"] = method.to_uppercase().into();
         if self.http.graphql(&token, MERGE, &wanted).is_ok() {
-            return Ok(());
+            return Ok(true);
         }
         let path = format!("/repos/{}/pulls/{}/merge", id.repo(), pull.number);
         self.http
             .put(&token, &path, &json!({ "sha": head, "merge_method": method }))
-            .map(drop)
+            .map(|_| true)
     }
 
     fn call_off(&self, id: &ItemId) -> Result<(), Trouble> {
@@ -1361,12 +1366,12 @@ struct PageInfo {
     end_cursor: Option<String>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Deserialize)]
 struct Nodes<T> {
     nodes: Vec<T>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Deserialize)]
 struct Name {
     id: Option<String>,
     name: String,
@@ -1396,7 +1401,9 @@ struct PullNode {
     head_ref_oid: String,
     closed_at: Option<String>,
     is_cross_repository: bool,
-    labels: Option<Nodes<Name>>,
+    /// Read apart, so that bad ones don't keep us from taking back a request to merge.
+    #[serde(default)]
+    labels: Value,
     merge_commit: Option<Commit>,
     merged_by: Option<Login>,
     auto_merge_request: Option<Value>,

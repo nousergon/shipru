@@ -235,7 +235,7 @@ impl Hub for &Local {
             number: LOCAL_PULL,
             head,
             state: PullState::Open,
-            review_asked: false,
+            review_asked: Some(false),
         }))
     }
     fn open_pull(&self, _: &ItemId, _: &str, _: &str, _: &[String]) -> Result<u64, Trouble> {
@@ -251,8 +251,8 @@ impl Hub for &Local {
     fn merge_requested(&self, _: &ItemId, _: &str) -> Result<bool, Trouble> {
         Ok(true)
     }
-    fn request_merge(&self, _: &ItemId, _: &Pull) -> Result<(), Trouble> {
-        Ok(())
+    fn request_merge(&self, _: &ItemId, _: &Pull) -> Result<bool, Trouble> {
+        Ok(true)
     }
     fn call_off(&self, _: &ItemId) -> Result<(), Trouble> {
         Ok(())

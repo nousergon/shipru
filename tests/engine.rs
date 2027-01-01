@@ -58,6 +58,8 @@ struct State {
     opening_labels: Vec<String>,
     verdicts: HashMap<String, String>,
     merging: BTreeSet<String>,
+    /// Whether the review label is on the pull request once the verdict is there.
+    late_label: Option<Option<bool>>,
     comments: Vec<String>,
     /// Every change made on GitHub, in order.
     changes: Vec<String>,
@@ -287,7 +289,7 @@ impl Hub for &World {
                     number,
                     head,
                     state: PullState::Open,
-                    review_asked: false,
+                    review_asked: Some(false),
                 },
             );
         })?;
@@ -315,18 +317,26 @@ impl Hub for &World {
             }
         })
     }
-    fn write_verdict(&self, _: &ItemId, head: &str, text: &str, _: &[String]) -> Result<(), Trouble> {
+    fn write_verdict(&self, id: &ItemId, head: &str, text: &str, _: &[String]) -> Result<(), Trouble> {
         self.change(format!("verdict {head}"), |s| {
             s.verdicts.insert(head.into(), text.into());
+            if let Some(asked) = s.late_label.take() {
+                s.pulls.get_mut(id).unwrap().review_asked = asked;
+            }
         })
     }
     fn merge_requested(&self, _: &ItemId, head: &str) -> Result<bool, Trouble> {
         Ok(self.call(|s| s.merging.contains(head)))
     }
-    fn request_merge(&self, _: &ItemId, Pull { head, .. }: &Pull) -> Result<(), Trouble> {
+    fn request_merge(&self, id: &ItemId, pull: &Pull) -> Result<bool, Trouble> {
+        if self.state().pulls[id].review_asked != pull.review_asked {
+            return Ok(false);
+        }
+        let head = &pull.head;
         self.change(format!("merge {head}"), |s| {
             s.merging.insert(head.clone());
-        })
+        })?;
+        Ok(true)
     }
     fn call_off(&self, id: &ItemId) -> Result<(), Trouble> {
         self.call(|s| {
@@ -1911,7 +1921,7 @@ fn offer_files(setup: &Setup, number: u64, head: &str, files: &[&str], families:
             number,
             head: head.into(),
             state: PullState::Open,
-            review_asked: false,
+            review_asked: Some(false),
         },
     );
     id
@@ -3836,9 +3846,9 @@ impl Setup {
         setup.git(0, &["merge", "--no-ff", "-qm", "land", "draft"]);
         let mut ledger = Ledger::open(&setup.dir.path().join("shipru.db")).unwrap();
         ledger
-            .record_both(
+            .record_all(
                 &id(),
-                [
+                &[
                     &Event::Admitted {
                         label: "1".into(),
                         labels: vec![],
@@ -4575,39 +4585,111 @@ fn a_change_that_needs_no_review_waits_for_one_or_says_that_it_had_one() {
 }
 
 fn ask_for_review(setup: &Setup) {
-    setup.world.state().pulls.get_mut(&id()).unwrap().review_asked = true;
+    setup.world.state().pulls.get_mut(&id()).unwrap().review_asked = Some(true);
+}
+
+/// A small change whose merge was requested without a review.
+fn merging_unreviewed() -> Setup {
+    let setup = small_issue(&["one"]);
+    let engine = setup.engine();
+    engine.admit().unwrap();
+    while engine.step(&id()).unwrap() == Next::Again {}
+    drop(engine);
+    assert!(setup.world.state().merging.contains("c1"));
+    setup
 }
 
 #[test]
 fn a_small_change_merges_before_the_review_somebody_asked_for_or_gets_two() {
-    for before in [true, false] {
+    for (before, refused) in [(true, false), (false, false), (true, true), (false, true)] {
         for calls in 0.. {
-            let setup = small_issue(&["one"]);
-            let engine = setup.engine();
-            engine.admit().unwrap();
-            while engine.step(&id()).unwrap() == Next::Again {}
-            drop(engine);
-            assert!(setup.world.state().merging.contains("c1"));
+            let setup = merging_unreviewed();
             ask_for_review(&setup);
-            setup.world.state().resting = vec!["two".into(), "three".into()];
+            if refused {
+                setup.world.state().reviews = vec![fail("wrong")];
+            }
             setup.world.state().fuse = Some((calls, before));
             let crashed = catch_unwind(AssertUnwindSafe(|| setup.drive())).is_err();
             setup.world.state().fuse = None;
+            // The reviewer was cut off before it gave its verdict, so there is none to keep.
+            let item = setup.item();
+            let begun = setup.world.state().reviewed_pulls.len();
+            let cut_off = !before && item.stage == Stage::Reviewing && item.head.as_deref() == Some("c1") && begun == 1;
             setup.drive();
-            assert_eq!(setup.item().stage, Stage::Reviewing, "crash at call {calls}");
-            assert!(setup.world.state().merging.is_empty(), "crash at call {calls}");
 
-            setup.world.state().resting.clear();
-            setup.drive();
             assert_eq!(setup.item().stage, Stage::Landed);
             let state = setup.world.state();
-            assert_eq!(state.asked[1..], ["two reviews c1"], "crash at call {calls}");
-            assert_eq!(state.changes[4..], ["call off", "verdict c1", "merge c1"]);
-            assert!(state.verdicts["c1"].contains("Reviewed and passed by two"));
+            let reviews = state.asked.iter().filter(|asked| *asked == "two reviews c1").count();
+            assert_eq!(reviews, 1 + usize::from(cut_off), "crash at call {calls}");
+            assert_eq!(state.changes[4], "call off", "crash at call {calls}");
+            if !refused {
+                assert_eq!(state.changes[5..], ["verdict c1", "merge c1"], "crash at call {calls}");
+                assert!(state.verdicts["c1"].contains("Reviewed and passed by two"));
+            }
             if !crashed {
                 break;
             }
         }
+    }
+}
+
+#[test]
+fn a_crash_keeps_the_cost_of_a_review_and_loses_its_verdict() {
+    for (verdict, kind) in [(Ok(Verdict::Pass), "approved"), (fail("wrong"), "failed")] {
+        let setup = Setup::new();
+        setup.until_drafted();
+        setup.world.state().reviews = vec![verdict];
+        let db = rusqlite::Connection::open(setup.dir.path().join("shipru.db")).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TRIGGER crash BEFORE INSERT ON entry WHEN NEW.kind = '{kind}' BEGIN SELECT RAISE(ABORT, 'crash'); END;"
+        ))
+        .unwrap();
+        assert!(setup.engine().step(&id()).is_err());
+        assert_eq!(setup.world.state().reviewed_pulls.len(), 1);
+        assert_eq!(setup.item().last_review, None);
+    }
+}
+
+#[test]
+fn a_review_label_that_comes_while_the_change_lands_is_too_late() {
+    let setup = small_issue(&["one"]);
+    setup.world.state().late_label = Some(Some(true));
+    setup.drive();
+    assert_eq!(setup.changes(), ["push c1", "open pull", "verdict c1"]);
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Landed);
+    assert_eq!(setup.world.state().asked[1..], ["two reviews c1"]);
+}
+
+#[test]
+fn a_change_merges_though_nobody_can_tell_whether_a_review_was_asked_for() {
+    let setup = merging_unreviewed();
+    setup.world.state().pulls.get_mut(&id()).unwrap().review_asked = None;
+    let engine = setup.engine();
+    assert_eq!(engine.step(&id()).unwrap(), Next::Later);
+    drop(engine);
+    assert!(setup.world.state().merging.is_empty());
+    assert_eq!(setup.item().stage, Stage::Landing);
+    assert!(setup.world.state().reviewed_pulls.is_empty());
+}
+
+#[test]
+fn a_held_repair_is_pushed_before_the_review_somebody_asked_for() {
+    for broken in [true, false] {
+        let setup = small_issue(&["one", "two"]);
+        setup.until_reviewed();
+        ask_for_review(&setup);
+        setup.world.state().reviews = vec![fail("wrong")];
+        let engine = setup.engine();
+        while setup.world.state().drafts < 2 {
+            assert_eq!(engine.step(&id()).unwrap(), Next::Again);
+        }
+        setup.world.state().hold_failed = broken;
+        setup.world.state().held = vec!["A person must merge it.".into()];
+        while setup.world.state().reviewed_pulls.len() < 2 {
+            assert_eq!(engine.step(&id()).unwrap(), Next::Again);
+        }
+        assert!(!setup.changes().contains(&"push c2".into()));
     }
 }
 

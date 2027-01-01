@@ -57,9 +57,9 @@ fn half_of_two_events_is_kept() {
     let (_dir, path) = file();
     let mut ledger = Ledger::open(&path).unwrap();
     // An item can't start from nothing twice.
-    ledger.record_both(&item(1), [&admitted(), &admitted()]).unwrap_err();
+    ledger.record_all(&item(1), &[&admitted(), &admitted()]).unwrap_err();
     assert_eq!(ledger.item(&item(1)).unwrap(), None);
-    ledger.record_both(&item(1), [&admitted(), &started()]).unwrap();
+    ledger.record_all(&item(1), &[&admitted(), &started()]).unwrap();
     assert_eq!(ledger.item(&item(1)).unwrap().unwrap().stage, Stage::Drafting);
 }
 
@@ -89,7 +89,7 @@ fn failures(path: &Path, failures: &[(u64, u64, Option<&str>, Fault)]) -> Reader
     let mut ledger = Ledger::open(path).unwrap();
     for (number, _, _, _) in failures {
         if ledger.item(&item(*number)).unwrap().is_none() {
-            ledger.record_both(&item(*number), [&admitted(), &started()]).unwrap();
+            ledger.record_all(&item(*number), &[&admitted(), &started()]).unwrap();
         }
     }
     drop(ledger);

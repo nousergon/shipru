@@ -304,7 +304,7 @@ fn an_unwritable_trace_store_stops_the_step_or_goes_uncounted() {
         digest: None,
         anew: false,
     };
-    ledger.record_both(&setup.id, [&admitted, &started]).unwrap();
+    ledger.record_all(&setup.id, &[&admitted, &started]).unwrap();
     ledger.record(&setup.id, &Event::Worked(work)).unwrap();
     let entries = ledger.entries().unwrap();
     let metrics = Metrics::of(&entries, 0, entries[2].at);
