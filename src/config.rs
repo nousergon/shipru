@@ -21,13 +21,14 @@ use crate::{
     alert::Alerts,
     alone,
     compare::Choice,
+    door,
     engine::{Agent, ReviewBy, Settings, Shutdown},
     git::{UNKNOWN, WORKFLOWS},
     github::{self, App, Github, Labels, Linear, SignIn},
     installed,
     pi::{self, Price},
     sandbox::Host,
-    workshop::{Install, Limits, Program, Project, RepeatReviews, Shop, SignInFile},
+    workshop::{Install, Limits, Program, Project, RepeatReviews, SECRET, Shop, SignInFile},
 };
 
 /// Files that decide what may merge, so no agent's change to them merges by itself. The same goes for `.github`.
@@ -776,6 +777,17 @@ impl Config {
         })
     }
 
+    /// The router and its key, for an agent that may go there. A key too short to be secret could be a part of any word.
+    fn behind(&self, hosts: &[Host], variable: &impl Fn(&str) -> Option<String>) -> Option<door::Router> {
+        let router = self.router.as_ref()?;
+        let host = self.router_host().ok().filter(|host| hosts.contains(host))?;
+        let key = variable(router.key_env.as_deref()?).filter(|key| key.chars().count() >= SECRET)?;
+        let start = router.url.find("://")? + 3;
+        let end = router.url[start..].find('/').map_or(router.url.len(), |at| start + at);
+        let origin = router.url[..end].to_owned();
+        Some(door::Router { origin, host, key })
+    }
+
     fn program(&self, name: &str, variable: &impl Fn(&str) -> Option<String>) -> Result<Program, Error> {
         let agent = self.agent(name)?;
         let runs = agent.runs(name);
@@ -790,6 +802,7 @@ impl Config {
             env: vec![],
             hosts: vec![],
             pi: None,
+            router: None,
             sign_in: None,
             knows_cost: true,
             is_claude: false,
@@ -888,6 +901,7 @@ impl Config {
             }
             program.env.push((wanted, value));
         }
+        program.router = self.behind(&program.hosts, variable);
         Ok(program)
     }
 }

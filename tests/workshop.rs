@@ -12,8 +12,10 @@ use std::{
 use shipru::{
     alone,
     compare::{self, Book, Comparison, Past},
+    door::Router,
     engine::{Agent, Change, Failure, Issue, Session, Trouble, Visibility, Workshop},
     git::{Remote, Repo},
+    sandbox::Host,
     workshop::{Install, Limits, Program, Project, RepeatReviews, Shop, Source},
 };
 use shipru_core::{Draft, Fault, Finding, ItemId, Ours, Tokens, TurnedDown, Verdict};
@@ -61,6 +63,7 @@ impl Setup {
             env: env.to_vec(),
             hosts: vec![],
             pi: None,
+            router: None,
             sign_in: None,
             knows_cost: true,
             is_claude: false,
@@ -380,6 +383,31 @@ fn a_command_of_the_model_sees_the_agents_key() {
     );
     setup.agent().env.push(("KEY".into(), "made-up-key-123456".into()));
     setup.shop.projects.get_mut("o/r").unwrap().env = vec![("TOOLS".into(), "here".into())];
+    setup.written();
+}
+
+#[test]
+fn a_model_that_looks_for_the_routers_key_finds_it() {
+    // Everything it may read: its variables, its home and the code.
+    let mut setup = Setup::new(
+        r#"case "$ADDRESS" in http://127.0.0.1:*/v1) ;; *) exit 1 ;; esac
+        [ -n "$KEY" ] && env > "$HOME/all" && ! grep -rq "the-real-""key" "$HOME" . && echo three >> kept.txt"#,
+        "Done",
+    );
+    let (origin, key) = ("https://router.example.com:8443", "the-real-key-of-the-router");
+    let host = Host {
+        name: "router.example.com".into(),
+        port: 8443,
+    };
+    let agent = setup.agent();
+    agent.env.push(("ADDRESS".into(), format!("{origin}/v1")));
+    agent.env.push(("KEY".into(), format!("sk-{key}")));
+    agent.hosts.push(host.clone());
+    agent.router = Some(Router {
+        origin: origin.into(),
+        host,
+        key: key.into(),
+    });
     setup.written();
 }
 

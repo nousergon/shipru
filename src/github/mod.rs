@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use shipru_core::{Draft, ItemId, LINEAR, Ours, spec};
 use tracing::warn;
 
-pub(crate) use self::http::web;
+pub(crate) use self::http::{web, web_config};
 pub use self::{
     linear::{API as LINEAR_API, Linear},
     register::Registration,
