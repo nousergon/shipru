@@ -8,7 +8,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -496,6 +496,26 @@ pub struct Engine<H, W> {
     counted: Mutex<Counted>,
     /// What the switches said last, so that only a change is told.
     switched: Mutex<String>,
+    /// How many places for any issue are at work.
+    busy: AtomicUsize,
+}
+
+/// One place at work, until it is dropped.
+struct Busy<'a>(&'a AtomicUsize);
+
+impl<'a> Busy<'a> {
+    /// `None` if so many are at work already.
+    fn one_of(count: &'a AtomicUsize, most: usize) -> Option<Self> {
+        let more = |busy| (busy < most).then_some(busy + 1);
+        let began = count.try_update(Ordering::SeqCst, Ordering::SeqCst, more);
+        began.is_ok().then_some(Self(count))
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[derive(Default)]
@@ -543,6 +563,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             labels: Mutex::default(),
             counted: Mutex::default(),
             switched: Mutex::default(),
+            busy: AtomicUsize::new(0),
         }
     }
 
@@ -564,7 +585,8 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 .map(|place| {
                     let queue = &queue;
                     log::spawn(scope, move || {
-                        self.work(queue, place, stop).inspect_err(|_| stop.fail())
+                        self.work(queue, place < self.settings.reviews, stop)
+                            .inspect_err(|_| stop.fail())
                     })
                 })
                 .collect();
@@ -602,15 +624,17 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         })
     }
 
-    fn work(&self, queue: &Queue, place: usize, stop: &Shutdown) -> Result<(), ledger::Error> {
-        let only_offers = place < self.settings.reviews;
+    fn work(&self, queue: &Queue, only_offers: bool, stop: &Shutdown) -> Result<(), ledger::Error> {
         while !stop.stopping() {
-            if place >= self.settings.reviews + self.roster().0.parallel.max(1) {
+            // Whoever is at work now counts, so a lower number holds from the next step on.
+            let busy = (!only_offers).then(|| Busy::one_of(&self.busy, self.roster().0.parallel.max(1)));
+            if matches!(busy, Some(None)) {
                 queue.wait(stop, Duration::from_secs(1));
                 continue;
             }
             let unfinished = self.ledger().unfinished()?;
             let Some((id, missing)) = queue.take(self.in_order(unfinished, only_offers), Instant::now()) else {
+                drop(busy);
                 queue.wait(stop, Duration::from_secs(1));
                 continue;
             };
@@ -1504,7 +1528,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         let wrote = self.workshop.writers(id)?;
         let before = self.barred(&wrote);
         let skips = self.skips_review(issue);
-        let (roster, chosen) = self.roster();
+        let (roster, names_writers) = self.roster();
         let usable = |roster: &Roster, writer: &Agent| {
             (labels_known || writer.not_for.is_empty())
                 && !writer.not_for.iter().any(|label| issue.labels.contains(label))
@@ -1517,15 +1541,17 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         };
         let mut writers: Vec<_> = roster.write.iter().filter(|writer| usable(&roster, writer)).collect();
         if writers.is_empty() {
-            // Who is switched off for now may be back.
-            let off = self.switched_off(chosen);
-            if off.is_some_and(|all| all.write.iter().any(|writer| usable(all, writer))) {
+            // Whoever is not switched on now may be later.
+            if self
+                .allowed()
+                .is_some_and(|all| all.write.iter().any(|writer| usable(all, writer)))
+            {
                 return Ok(Next::Later);
             }
             return self.stop(id, item, StopReason::NoAgent);
         }
         // An order that a person chose stays.
-        if let Some(choice) = self.settings.choice.as_ref().filter(|_| !chosen)
+        if let Some(choice) = self.settings.choice.as_ref().filter(|_| !names_writers)
             && let Err(error) = choice.sort(&mut writers, &issue.labels)
         {
             warn!(%error, "the results of shipru compare can't be read");
@@ -1657,7 +1683,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         let mut waiting = false;
         let mut ruled_out = false;
         let mut needs_public = false;
-        let (roster, chosen) = self.roster();
+        let (roster, _) = self.roster();
         let mut left = self.reviewers(&roster, &families).filter(|agent| !judged(agent));
         let Some((reviewer, allowance)) = left.find_map(|agent| {
             let failure = item.no_verdict.get(&agent.name);
@@ -1678,15 +1704,19 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 Err(Skip::Unavailable) => None,
             }
         }) else {
-            // A reviewer that is switched off for now may be back.
-            let off = self.switched_off(chosen).filter(|_| !waiting);
-            let fit =
-                |agent: &Agent| !judged(agent) && item.no_verdict.get(&agent.name).is_none_or(|&(_, count)| count < 2);
-            if off.is_some_and(|all| self.reviewers(all, &families).any(fit)) {
-                return Ok(Next::Later);
-            }
             // Limits alone never stop a review. Once a reviewer is ruled out, give the others a day to begin.
             if waiting && (needs_public || !ruled_out || item.last_review.is_none_or(|at| since(at) < DAY)) {
+                return Ok(Next::Later);
+            }
+            // Whoever is not switched on now may be later.
+            let fit = |agent: &Agent| {
+                let on = roster.review.iter().any(|other| other.name == agent.name);
+                !on && !judged(agent) && item.no_verdict.get(&agent.name).is_none_or(|&(_, count)| count < 2)
+            };
+            if self
+                .allowed()
+                .is_some_and(|all| self.reviewers(all, &families).any(fit))
+            {
                 return Ok(Next::Later);
             }
             let why = if item.content_refused.is_some() {
@@ -1900,7 +1930,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             .is_none_or(|allowed| wrote.iter().chain(next).all(|name| allowed.contains(name)))
     }
 
-    /// Who works at this moment, and whether a person chose that. A choice that is wrong counts as none.
+    /// Who works at this moment, and whether a person chose who writes. A choice that is wrong counts as none.
     fn roster(&self) -> (Roster, bool) {
         let settings = Roster {
             write: self.settings.writers.clone(),
@@ -1912,29 +1942,31 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         };
         let choice = switches.choose(&settings, SystemTime::now());
         let said = match &choice {
-            Ok(Some(chosen)) => format!("{:?}", chosen.names()),
+            Ok(Some(chosen)) => format!("{:?}", chosen.roster.names()),
             Ok(None) => String::new(),
-            Err(why) => why.clone(),
+            Err(why) => (*why).to_owned(),
         };
         let mut told = lock(&self.switched);
         if *told != said {
             match &choice {
-                Ok(Some(chosen)) => info!(roster = ?chosen.names(), "the switches changed who works"),
+                Ok(Some(chosen)) => info!(roster = ?chosen.roster.names(), "the switches changed who works"),
                 Ok(None) => info!("no switch is set, so the settings decide who works"),
-                Err(why) => warn!(%why, "the file with the switches is wrong, so the settings decide who works"),
+                Err(why) => warn!(
+                    why,
+                    "the file with the switches is wrong, so the settings decide who works"
+                ),
             }
             *told = said;
         }
         match choice {
-            Ok(Some(chosen)) => (chosen, true),
+            Ok(Some(chosen)) => (chosen.roster, chosen.names_writers),
             _ => (settings, false),
         }
     }
 
-    /// Everyone who could be switched on, if somebody chose who works now.
-    fn switched_off(&self, chosen: bool) -> Option<&Roster> {
-        let switches = self.settings.switches.as_ref().filter(|_| chosen)?;
-        Some(&switches.allowed)
+    /// Everyone who could be switched on.
+    fn allowed(&self) -> Option<&Roster> {
+        self.settings.switches.as_ref().map(|switches| &switches.allowed)
     }
 
     /// Who may review what models of these families wrote.

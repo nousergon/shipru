@@ -5,6 +5,7 @@ use std::{fs, io::ErrorKind, path::PathBuf, time::SystemTime};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::engine::Agent;
 
@@ -21,6 +22,14 @@ pub struct Roster {
 pub struct Switches {
     pub file: PathBuf,
     pub allowed: Roster,
+}
+
+/// What holds while somebody's choice counts.
+#[derive(Debug, Clone)]
+pub struct Chosen {
+    pub roster: Roster,
+    /// The choice names who writes, so its order stays.
+    pub names_writers: bool,
 }
 
 /// What the file says. What is missing stays as the settings have it.
@@ -47,7 +56,7 @@ pub struct Report {
     pub now: Names,
     pub chosen: bool,
     /// Why the file's choice doesn't count.
-    pub wrong: Option<String>,
+    pub wrong: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -58,13 +67,17 @@ pub struct Names {
 }
 
 impl Switches {
-    /// The settings' roster with the choice in place of each part that it names. `None` without a choice.
-    pub fn choose(&self, settings: &Roster, now: SystemTime) -> Result<Option<Roster>, String> {
+    /// The settings' roster with the choice in place of each part that it names. `None` without a choice. What is wrong is
+    /// told without the file's own words, because a secret may have got into it.
+    pub fn choose(&self, settings: &Roster, now: SystemTime) -> Result<Option<Chosen>, &'static str> {
         let text = match fs::read_to_string(&self.file) {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            other => other.map_err(|error| format!("it can't be read: {error}"))?,
+            other => other.map_err(|_| "it can't be read")?,
         };
-        let choice: Choice = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+        // A list in the order of the fields would pass for a choice too.
+        let choice = serde_json::from_str::<Map<String, Value>>(&text)
+            .and_then(|fields| serde_json::from_value::<Choice>(fields.into()))
+            .map_err(|_| "it isn't JSON with the fields that the example settings show")?;
         if let Some(until) = choice.until {
             let until =
                 DateTime::parse_from_rfc3339(&until).map_err(|_| "until is no time such as 2027-01-31T08:00:00Z")?;
@@ -74,13 +87,15 @@ impl Switches {
         }
         let parallel = choice.parallel.unwrap_or(settings.parallel);
         if parallel == 0 || parallel > self.allowed.parallel {
-            return Err(format!("parallel has to be from 1 to {}", self.allowed.parallel));
+            return Err("parallel is zero or more than the settings allow");
         }
-        Ok(Some(Roster {
-            write: pick("write", choice.write, &self.allowed.write, &settings.write)?,
-            review: pick("review", choice.review, &self.allowed.review, &settings.review)?,
+        let names_writers = choice.write.is_some();
+        let roster = Roster {
+            write: pick(choice.write, &self.allowed.write, &settings.write)?,
+            review: pick(choice.review, &self.allowed.review, &settings.review)?,
             parallel,
-        }))
+        };
+        Ok(Some(Chosen { roster, names_writers }))
     }
 
     pub fn report(&self, settings: &Roster, now: SystemTime) -> Report {
@@ -91,28 +106,28 @@ impl Switches {
         Report {
             allowed: self.allowed.names(),
             settings: settings.names(),
-            now: chosen.as_ref().unwrap_or(settings).names(),
+            now: chosen.as_ref().map_or(settings, |chosen| &chosen.roster).names(),
             chosen: chosen.is_some(),
             wrong,
         }
     }
 }
 
-fn pick(part: &str, names: Option<Vec<String>>, allowed: &[Agent], settings: &[Agent]) -> Result<Vec<Agent>, String> {
+fn pick(names: Option<Vec<String>>, allowed: &[Agent], settings: &[Agent]) -> Result<Vec<Agent>, &'static str> {
     let Some(names) = names else {
         return Ok(settings.to_vec());
     };
     let mut picked: Vec<Agent> = vec![];
     for name in names {
         let known = allowed.iter().find(|agent| agent.name == name);
-        let agent = known.ok_or_else(|| format!("{part} names an agent that the settings don't allow there"))?;
+        let agent = known.ok_or("it names an agent that the settings don't allow there")?;
         if picked.iter().any(|other| other.name == name) {
-            return Err(format!("{part} names {name} twice"));
+            return Err("it names an agent twice");
         }
         picked.push(agent.clone());
     }
     if picked.is_empty() {
-        return Err(format!("{part} names nobody"));
+        return Err("it names nobody to write or nobody to review");
     }
     Ok(picked)
 }

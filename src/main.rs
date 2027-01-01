@@ -647,6 +647,8 @@ fn attempt(
     let mut local = Local::new(code.canonicalize()?, folder.clone(), &text);
     local.prepare(&id, review, earlier)?;
     let mut settings = config.settings()?;
+    // They are for the service. This tries what the settings say.
+    settings.switches = None;
     let agents = if review.is_some() {
         settings.review_by = ReviewBy::Any;
         settings.reviewers.iter().map(|agent| agent.name.clone()).collect()
