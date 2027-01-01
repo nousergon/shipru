@@ -1535,8 +1535,20 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         // A repair stays with a family that wrote in the version. Each further family is one less to review it.
         let wrote_in_it = |writer: &&Agent| wrote.iter().any(|name| self.family(name) == Some(&writer.family));
         writers.sort_by_key(|writer| !wrote_in_it(writer));
+        // A family that is new to the change repairs it only while somebody else could begin to review the result. What a
+        // label excuses may still be held for a review, so a label doesn't count here. Waiting doesn't help a change whose
+        // writers nobody knows: it goes on, and stops with the reason if it needs a review.
+        let readable = |writer: &&Agent| {
+            before.as_ref().is_none_or(|before| {
+                let all = [&before[..], std::slice::from_ref(&writer.family)].concat();
+                let mut reviewers = self.reviewers(&roster, &all);
+                reviewers.any(|reviewer| self.allow(reviewer, id).is_ok())
+            })
+        };
+        let as_before = |writer: &&Agent| wrote.is_empty() || wrote_in_it(writer) || skips == Some(Unreviewed::Off);
         let allowed = writers
             .into_iter()
+            .filter(|writer| as_before(writer) || readable(writer))
             .find_map(|agent| Some((agent, self.allow(agent, id).ok()?)));
         let Some((writer, allowance)) = allowed else {
             return Ok(Next::Later);

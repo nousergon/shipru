@@ -1390,6 +1390,56 @@ fn a_repair_by_another_family_leaves_nobody_to_review_it() {
     }
 }
 
+#[test]
+fn another_family_repairs_what_nobody_can_read_then() {
+    for spent in [false, true] {
+        let mut setup = Setup::new();
+        setup.world.state().reviews = vec![fail("wrong")];
+        setup.until_drafted();
+        setup.world.state().resting = vec!["one".into()];
+        if spent {
+            setup.settings.reviewers[2].daily_tokens = Some(0);
+        } else {
+            setup.world.state().resting.push("three".into());
+        }
+        setup.drive();
+        assert_eq!(setup.world.state().wrote, ["one"]);
+        assert_eq!(setup.item().stage, Stage::Ready);
+
+        setup.settings.reviewers[2].daily_tokens = None;
+        setup.world.state().resting.truncate(1);
+        setup.drive();
+        let state = setup.world.state();
+        assert_eq!(state.wrote, ["one", "two"]);
+        assert!(state.asked[3].starts_with("three reviews"), "{:?}", state.asked);
+    }
+}
+
+#[test]
+fn another_family_repairs_a_small_held_change_that_nobody_can_read_then() {
+    let setup = small_issue(&["one", "two"]);
+    setup.world.state().held = vec!["src/secret.rs".into()];
+    setup.world.state().reviews = vec![fail("wrong")];
+    setup.until_drafted();
+    setup.world.state().resting = vec!["one".into(), "three".into()];
+    setup.drive();
+    assert_eq!(setup.world.state().wrote, ["one"]);
+}
+
+#[test]
+fn a_held_change_whose_writer_nobody_knows_waits_for_ever_without_a_word() {
+    let setup = Setup::new();
+    {
+        let mut state = setup.world.state();
+        state.issues.get_mut(&id()).unwrap().labels = vec!["small".into()];
+        state.held = vec!["src/secret.rs".into()];
+        state.wrote = vec!["gone".into()];
+    }
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Stopped);
+    assert_eq!(setup.world.state().comments.len(), 1);
+}
+
 fn fail(problem: &str) -> Result<Verdict, Failure> {
     Ok(Verdict::Fail {
         findings: vec![Finding {
