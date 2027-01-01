@@ -4254,27 +4254,67 @@ fn a_change_of_two_writers_is_excused_by_the_last_one_alone() {
     assert_eq!(state.asked[3], "three reviews c2");
 }
 
-#[test]
-fn a_change_that_reviews_refused_lands_unreviewed_once_its_issue_counts_as_small() {
+/// Two reviews refused this issue. Then it is rewritten, and counts as small.
+fn refused_then_small() -> Setup {
     let setup = small_issue(&["one", "two"]);
     let relabel = |size: &str, label: &str| {
         let mut state = setup.world.state();
         let issue = state.issues.get_mut(&id()).unwrap();
         issue.labels = vec![size.into()];
         issue.label = Some(label.into());
-        issue.body.push_str(label);
+        issue.body = format!("{label}\n## Files\n`a`");
     };
     relabel("large", "1");
     setup.world.state().reviews = vec![fail("c"), fail("b")];
     setup.drive();
     assert_eq!(setup.item().stage, Stage::Stopped);
-    assert_eq!(setup.item().refusals_ever, 2);
-
     relabel("small", "2");
-    let before = setup.world.state().reviewed_pulls.len();
+    setup.world.state().reviewed_pulls.clear();
+    setup
+}
+
+#[test]
+fn a_change_that_reviews_refused_lands_unreviewed_once_its_issue_counts_as_small() {
+    let setup = refused_then_small();
     setup.drive();
-    assert_eq!(setup.world.state().reviewed_pulls.len(), before + 1);
+    assert_eq!(setup.world.state().reviewed_pulls.len(), 1);
     assert_eq!(setup.item().stage, Stage::Landed);
+}
+
+#[test]
+fn a_held_change_is_pushed_before_its_review_because_an_earlier_one_was_refused() {
+    let setup = refused_then_small();
+    setup.world.state().held = vec!["src/secret.rs".into()];
+    // A copy has no pull request yet.
+    let copy = copy_issue(&setup, "acme/app#2", "## Files\n`a`");
+    setup.drive_item(&copy);
+    assert_eq!(setup.world.state().reviewed_pulls, [None]);
+}
+
+#[test]
+fn a_copy_of_a_refused_issue_lands_unreviewed() {
+    let setup = refused_then_small();
+    for (name, body, reviews) in [
+        ("acme/app#2", "## Files\n`a`", 1),
+        ("acme/app#3", "## Files\n`other`", 0),
+    ] {
+        setup.world.state().reviewed_pulls.clear();
+        let copy = copy_issue(&setup, name, body);
+        setup.drive_item(&copy);
+        assert_eq!(setup.world.state().reviewed_pulls.len(), reviews, "{name}");
+        assert_eq!(setup.item_at(&copy).stage, Stage::Landed);
+    }
+}
+
+#[test]
+fn a_small_offer_is_refused_a_review_though_its_writer_isnt_excused() {
+    let setup = small_issue(&["one"]);
+    setup.world.state().issues.clear();
+    let mut small = offer("p1", "1");
+    small.issue.labels = vec!["small".into()];
+    setup.world.state().offer = Some(small);
+    setup.drive();
+    assert_eq!(setup.world.state().asked.len(), 1);
 }
 
 #[test]

@@ -10,7 +10,7 @@ use std::{
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::Value;
-use shipru_core::{Event, Fault, Illegal, Item, ItemId, Ours, Stage};
+use shipru_core::{Event, Fault, Illegal, Item, ItemId, Ours, Stage, StopReason};
 
 /// One row, with the item as it was after it.
 #[derive(Debug, Clone)]
@@ -203,19 +203,20 @@ impl Reader {
         Ok(waiting)
     }
 
-    /// The most recent used-up issue changing the same repository, then the lowest item id.
-    pub fn predecessor(&self, id: &ItemId, files: &[String]) -> Result<Option<ItemId>, Error> {
+    /// The issue that most recently stopped for one of these reasons and changes the same files of the same repository,
+    /// then the lowest item id.
+    pub fn predecessor(&self, id: &ItemId, files: &[String], why: &[StopReason]) -> Result<Option<ItemId>, Error> {
         if files.is_empty() {
             return Ok(None);
         }
         let mut query = self.0.prepare_cached(&format!(
             "WITH own_files AS (SELECT DISTINCT value FROM json_each(?1))
              SELECT e.item, max(stop.at) FROM entry AS e JOIN entry AS stop ON stop.item = e.item
-             WHERE e.kind = 'lineage' AND stop.kind = 'stopped' AND stop.event ->> 'why' = 'used_up'
+             WHERE e.kind = 'lineage' AND stop.kind = 'stopped' AND stop.event ->> 'why' IN (SELECT value FROM json_each(?3))
                  AND stop.at >= ?2 AND {OVERLAP}
              GROUP BY e.item"
         ))?;
-        let mut rows = query.query((serde_json::to_string(files)?, recent()))?;
+        let mut rows = query.query((serde_json::to_string(files)?, recent(), serde_json::to_string(why)?))?;
         let mut best = None;
         while let Some(row) = rows.next()? {
             let name: String = row.get(0)?;

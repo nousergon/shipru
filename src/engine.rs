@@ -1013,7 +1013,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         let explicit = spec::parent(body);
         let mut parent = match explicit {
             Some(text) => text.parse::<ItemId>().ok().filter(|other| other.issue() != id.issue()),
-            None => self.ledger().predecessor(id, &files)?,
+            None => self.ledger().predecessor(id, &files, &[StopReason::UsedUp])?,
         };
         // A shared tracker records the target after the issue number.
         if let (Some(text), Some(parsed)) = (explicit, &parent)
@@ -1276,8 +1276,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                     return self.stop(id, item, StopReason::TakenOver);
                 }
                 let workflows = self.changes_workflows(id, head)?;
-                let hold =
-                    (self.skips_review(item, &issue) == Some(Unreviewed::Label)).then(|| self.hold(id, &issue, head));
+                let hold = (self.label_excuses(&issue) == Some(Unreviewed::Label)).then(|| self.hold(id, &issue, head));
                 let before = match &hold {
                     _ if workflows => Some(BeforePush::Workflow),
                     None => None,
@@ -1502,7 +1501,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         // A draft that nobody may review can't land, so it isn't written. It builds on what others wrote before it.
         let wrote = self.workshop.writers(id)?;
         let before = self.barred(&wrote);
-        let skips = self.skips_review(item, issue);
+        let skips = self.skips_review(id, item, issue)?;
         let (roster, names_writers) = self.roster();
         let usable = |roster: &Roster, writer: &Agent| {
             (labels_known || writer.not_for.is_empty())
@@ -1604,7 +1603,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         if item.refused_by.len() >= 2 {
             return self.stop(id, item, StopReason::ContentRefused);
         }
-        let mut skips = self.skips_review(item, issue).filter(|_| before.is_none());
+        let mut skips = self.skips_review(id, item, issue)?.filter(|_| before.is_none());
         let mut writers = None;
         if skips == Some(Unreviewed::Label) && !issue.offered && self.settings.unreviewed_writers.is_some() {
             let wrote = self.workshop.writers(id)?;
@@ -1886,13 +1885,25 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         }
     }
 
-    fn skips_review(&self, item: &Item, issue: &Issue) -> Option<Unreviewed> {
+    /// A label excuses neither somebody else's pull request when only some writers are excused, nor work that reviews
+    /// refused: once rewritten or copied, its issue may count as smaller.
+    fn skips_review(&self, id: &ItemId, item: &Item, issue: &Issue) -> Result<Option<Unreviewed>, ledger::Error> {
+        let skips = self.label_excuses(issue);
+        if skips != Some(Unreviewed::Label) {
+            return Ok(skips);
+        }
+        if item.refusals_ever > 0 || issue.offered && self.settings.unreviewed_writers.is_some() {
+            return Ok(None);
+        }
+        let files: Vec<_> = spec::files(&issue.body).into_iter().map(String::from).collect();
+        let refused = [StopReason::TurnedDown, StopReason::UsedUp];
+        let before = self.ledger().predecessor(id, &files, &refused)?;
+        Ok(skips.filter(|_| before.is_none()))
+    }
+
+    fn label_excuses(&self, issue: &Issue) -> Option<Unreviewed> {
         if self.settings.review_by == ReviewBy::Off {
             return Some(Unreviewed::Off);
-        }
-        // A rewritten issue may count as smaller, but a reviewer has found faults in this work.
-        if item.refusals_ever > 0 {
-            return None;
         }
         let excused = issue
             .labels
