@@ -3519,7 +3519,8 @@ fn a_newly_missing_issue_is_not_held_back_by_a_draft_retry_delay() {
                 std::thread::sleep(Duration::from_millis(10));
                 engine.admit().unwrap();
             }
-            withdrawn = (0..200).any(|_| {
+            // An idle worker can sleep for a full second between queue checks.
+            withdrawn = (0..1000).any(|_| {
                 std::thread::sleep(Duration::from_millis(5));
                 reader
                     .entries()
