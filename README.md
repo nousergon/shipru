@@ -41,7 +41,7 @@ Shipru remembers the result for each issue text until restart. If the program fa
 
 An issue label in `unreviewed_labels` lets Shipru skip review unless `hold_command` or a file rule leaves the merge to a person. For these labels, Shipru runs the configured hold command after checks pass. If the command holds the change or fails to run, Shipru reviews the change before pushing it. With `review_by = "off"`, it skips review even then.
 
-To limit that exception, set `unreviewed_writers = ["codex"]` under `[roles]`. Each name must be in `write`. Every writer of the current change, including repairs, must be on the list. A person's contribution or an unknown writer rules out the exception. An empty list excuses nobody. Omit the setting to keep the label alone sufficient. Pull requests offered for review are unaffected.
+To limit that exception, set `unreviewed_writers = ["codex"]` under `[roles]`. Each name must be in `write`. Every writer of the current change, including repairs, must be on the list. A person's contribution or an unknown writer rules out the exception. An empty list excuses nobody. Omit the setting to keep the label alone sufficient. With this setting, a pull request offered for review is reviewed whatever its label.
 
 After a refusal, the reviewer reads the whole change by default, or with `repeat_reviews = "repair"` checks only earlier findings and edits since the last review unless findings or the last commit are missing, the code is unchanged or the default branch changed a file in the patch.
 

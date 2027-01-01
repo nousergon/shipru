@@ -1889,6 +1889,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         if self.settings.review_by == ReviewBy::Off {
             return Some(Unreviewed::Off);
         }
+        // Somebody else wrote it, so the exception for some of our writers isn't for it.
+        if issue.offered && self.settings.unreviewed_writers.is_some() {
+            return None;
+        }
         let excused = issue
             .labels
             .iter()
