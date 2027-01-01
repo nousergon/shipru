@@ -16,7 +16,7 @@ To let a GitHub App start work by labelling issues, put `trusted = ["name[bot]"]
 
 ## Reviews of other pull requests
 
-With `review_label` set, that label on anyone else's pull request asks for a review, and new commits for another one, except in a draft or from a fork. If the pull request has a label in `unreviewed_labels`, Shipru says once that it needs no review. To ask for one, change the complexity and remove and reapply the review label. A review comes as a comment, or through a program of yours (`verdict_command`). A review after a repair also gets what earlier ones found and what changed since. Your `rules_file` can say how much a later review looks at.
+With `review_label` set, that label on anyone else's pull request asks for a review, and new commits for another one, except in a draft or from a fork. If the pull request has a label in `unreviewed_labels` and `unreviewed_writers` isn't set, Shipru says once that it needs no review. To ask for one, change the complexity and remove and reapply the review label. A review comes as a comment, or through a program of yours (`verdict_command`). A review after a repair also gets what earlier ones found and what changed since. Your `rules_file` can say how much a later review looks at.
 Review notes worth fixing later stay in the local ledger and appear with the session in `shipru metrics --json`, without going to GitHub or later agents.
 
 ## Refused text

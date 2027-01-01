@@ -1605,7 +1605,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         }
         let mut skips = self.skips_review(issue).filter(|_| before.is_none());
         let mut writers = None;
-        if skips == Some(Unreviewed::Label) && !issue.offered && self.settings.unreviewed_writers.is_some() {
+        if skips == Some(Unreviewed::Label) && self.settings.unreviewed_writers.is_some() && issue.offered {
+            // Somebody else wrote it, so the exception of the chosen writers isn't for it.
+            skips = None;
+        } else if skips == Some(Unreviewed::Label) && self.settings.unreviewed_writers.is_some() {
             let wrote = self.workshop.writers(id)?;
             // The last agent may have confirmed the draft without making a commit.
             if wrote.is_empty() || !self.excused(&wrote, None) {
