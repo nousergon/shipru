@@ -1047,6 +1047,29 @@ fn a_verdict_refused_for_good_runs_the_program_once() {
 }
 
 #[test]
+fn a_new_review_of_the_same_commit_does_not_reuse_a_refusal() {
+    let setup = Setup::new();
+    {
+        let mut state = setup.world.state();
+        state.issues.clear();
+        state.offer = Some(offer("p1", "1"));
+        state.tells = true;
+        state.refusal = Some("No such check".into());
+    }
+    setup.drive();
+    assert!(setup.world.state().comments[0].contains("No such check"));
+
+    setup.world.state().refusal = None;
+    setup.world.state().offer = Some(offer("p1", "2"));
+    setup.until_reviewed();
+    setup.drive();
+    assert_eq!(setup.item().told, Some(1));
+    let state = setup.world.state();
+    assert_eq!(state.told.len(), 2);
+    assert_eq!(state.comments.len(), 1);
+}
+
+#[test]
 fn a_refused_draft_of_our_own_stops_with_the_reason() {
     let setup = Setup::new();
     {
@@ -1132,11 +1155,12 @@ fn a_corrected_base_branch_gets_its_review() {
     let mut again = offer("p1", "1");
     again.base_change = Some("B5".into());
     setup.world.state().offer = Some(again);
+    setup.world.state().refusal = Some("Unknown writer".into());
     setup.drive();
     let state = setup.world.state();
-    assert_eq!(state.told.len(), 1);
+    assert_eq!(state.told.len(), 2);
     assert_eq!(state.comments.len(), 3);
-    assert!(state.comments[2].contains("No such check"));
+    assert!(state.comments[2].contains("Unknown writer"));
 }
 
 #[test]
