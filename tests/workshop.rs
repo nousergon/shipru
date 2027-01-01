@@ -14,7 +14,7 @@ use shipru::{
     compare::{self, Book, Comparison, Past},
     engine::{Agent, Change, Failure, Issue, Session, Trouble, Visibility, Workshop},
     git::{Remote, Repo},
-    workshop::{Install, Limits, Program, Project, Shop, Source},
+    workshop::{Install, Limits, Program, Project, RepeatReviews, Shop, Source},
 };
 use shipru_core::{Draft, Fault, Finding, ItemId, Ours, Tokens, TurnedDown, Verdict};
 use tempfile::TempDir;
@@ -97,6 +97,7 @@ impl Setup {
                 check: minute,
                 free: 0,
                 kept_free: 0,
+                repeat_reviews: RepeatReviews::default(),
                 review_lines: None,
                 uncounted: vec![],
                 rules_answered: false,
@@ -1122,8 +1123,41 @@ fn turned_down(head: &str, findings: &str) -> TurnedDown {
 }
 
 #[test]
+fn the_setting_alone_decides_how_a_repeat_is_read() {
+    let mut setup = Setup::new("echo three >> kept.txt", r#"{\"verdict\":\"pass\"}"#);
+    let first = setup.written().head;
+    setup.shop.projects.get_mut("o/r").unwrap().workflows = true;
+    setup.act("echo four >> kept.txt; mkdir -p .github/workflows; echo x > .github/workflows/a.yml");
+    let head = setup.written().head;
+    let again = Issue {
+        heard: vec![turned_down(&first, "missing four")],
+        ..issue()
+    };
+    setup.act(
+        r#"grep -qF 'This changes GitHub workflows.' "$HOME/prompt" &&
+           grep -qF 'look through the whole change' "$HOME/prompt" &&
+           grep -qF '# The change\n\ndiff' "$HOME/prompt" &&
+           grep -qF '\n+three\n+four' "$HOME/prompt" &&
+           grep -qF 'missing four' "$HOME/prompt" &&
+           grep -qF '\n three\n+four' "$HOME/prompt" || SAY='{}'"#,
+    );
+    let review = |setup: &Setup| {
+        setup
+            .shop
+            .review(&setup.id, &again, &head, "fake", None)
+            .result
+            .unwrap()
+    };
+    assert_eq!(review(&setup), Verdict::Pass);
+    setup.shop.limits.repeat_reviews = RepeatReviews::Repair;
+    setup.act(r#"grep -q 'This changes GitHub workflows.*Review the repair' "$HOME/prompt" || SAY='{}'"#);
+    assert_eq!(review(&setup), Verdict::Pass);
+}
+
+#[test]
 fn a_repaired_change_is_read_from_the_start_again() {
     let mut setup = Setup::new("echo three >> kept.txt", r#"{\"verdict\":\"pass\"}"#);
+    setup.shop.limits.repeat_reviews = RepeatReviews::Repair;
     let first = setup.written().head;
     setup.act("echo four >> kept.txt");
     let second = setup.written().head;
@@ -1156,6 +1190,7 @@ fn a_repaired_change_is_read_from_the_start_again() {
 #[test]
 fn a_change_of_the_default_branch_in_the_same_file_is_overlooked() {
     let mut setup = Setup::new("echo three >> kept.txt", r#"{\"verdict\":\"pass\"}"#);
+    setup.shop.limits.repeat_reviews = RepeatReviews::Repair;
     let first = setup.written().head;
     setup.act("echo four >> kept.txt");
     let head = setup.written().head;
@@ -1171,7 +1206,8 @@ fn a_change_of_the_default_branch_in_the_same_file_is_overlooked() {
 
 #[test]
 fn a_failed_git_comparison_still_allows_a_repair_review() {
-    let setup = Setup::new("echo three >> kept.txt", r#"{\"verdict\":\"pass\"}"#);
+    let mut setup = Setup::new("echo three >> kept.txt", r#"{\"verdict\":\"pass\"}"#);
+    setup.shop.limits.repeat_reviews = RepeatReviews::Repair;
     let head = setup.written().head;
     let repo = Repo::open(&setup.shop.dir, setup.id.repo()).unwrap();
     // The earlier commit is readable, but has no common ancestor with the default branch.
@@ -1189,6 +1225,7 @@ fn a_failed_git_comparison_still_allows_a_repair_review() {
 #[test]
 fn a_repeat_without_an_earlier_commit_gets_the_small_task() {
     let mut setup = Setup::new("echo three >> kept.txt", r#"{\"verdict\":\"pass\"}"#);
+    setup.shop.limits.repeat_reviews = RepeatReviews::Repair;
     let head = setup.written().head;
     let repo = Repo::open(&setup.shop.dir, setup.id.repo()).unwrap();
     let same = git(

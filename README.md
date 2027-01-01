@@ -35,7 +35,7 @@ In a shared GitHub tracker or Linear, put `Repo: owner/name` on its own line, si
 
 An issue label in `unreviewed_labels` lets Shipru skip review unless `hold_command` or a file rule leaves the merge to a person. For these labels, Shipru runs the configured hold command after checks pass. If the command holds the change or fails to run, Shipru reviews the change before pushing it. With `review_by = "off"`, it skips review even then.
 
-After a refusal, the reviewer checks earlier findings and edits since the last review, but reads the whole change again if findings or the last commit are missing, the code is unchanged or the default branch changed a file in the patch.
+After a refusal, the reviewer reads the whole change by default, or with `repeat_reviews = "repair"` checks only earlier findings and edits since the last review unless findings or the last commit are missing, the code is unchanged or the default branch changed a file in the patch.
 
 More: [retries, bots, reviews, merging and Linear](docs/github.md).
 
@@ -44,7 +44,7 @@ More: [retries, bots, reviews, merging and Linear](docs/github.md).
 | Command         | What it does                                                                    |
 | --------------- | ------------------------------------------------------------------------------- |
 | `shipru init` | Write the first settings and an example issue for the repository you are in |
-| `shipru try`    | Work from an issue file without GitHub, or use `--review BRANCH` to review an existing revision against the default branch |
+| `shipru try`    | Work from an issue file without GitHub, or use `--review BRANCH` to review an existing revision against the default branch and add `--earlier REVISION --findings FILE` to replay a repeat review |
 | `shipru doctor` | Check that everything is there and safe, and say how to fix what isn't |
 | `shipru check` | Run each repository's own check in the sandbox, on its newest code, before any issue depends on it |
 | `shipru app` | Make the GitHub App that Shipru works as, with one click in your browser |

@@ -160,6 +160,9 @@ kinds = ["easy", "hard"]
 # parallel = 2
 # Places beside those that only review, so that nobody waits there for a draft to end.
 # reviews = 1
+# After a refusal, review the whole change again. Set "repair" to check earlier findings and what changed since
+# when the earlier code and findings are available, the code differs and the default branch changed no file in the patch.
+# repeat_reviews = "whole"
 # Runs only one check or install at a time all the same, for a machine with room for one. A model's answer takes none.
 # one_check = true
 # A check that takes longer counts as failed.

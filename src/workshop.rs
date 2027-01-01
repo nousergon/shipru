@@ -161,6 +161,17 @@ pub struct Install {
     pub hosts: Vec<Host>,
 }
 
+#[derive(Debug, Clone, Copy, Default, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepeatReviews {
+    #[default]
+    Whole,
+    Repair,
+    // Refuse it in Config::checked without printing the rejected value.
+    #[serde(untagged)]
+    Invalid(serde::de::IgnoredAny),
+}
+
 #[derive(Debug, Clone)]
 pub struct Limits {
     /// How long an agent may take to answer at all.
@@ -172,6 +183,7 @@ pub struct Limits {
     /// works. What an agent builds may take many times the room of the code.
     pub free: u64,
     pub kept_free: u64,
+    pub repeat_reviews: RepeatReviews,
     /// The most lines that a change may add if it is to be reviewed, and the files that don't count.
     pub review_lines: Option<u32>,
     pub uncounted: Vec<String>,
@@ -502,14 +514,18 @@ impl<S: Source> Workshop for Shop<S> {
                 })
             };
             let diff = repo.diff(&default, head)?;
+            let repairs = matches!(self.limits.repeat_reviews, RepeatReviews::Repair);
+            let same = || (Some("The code is the same as in the last of them.".to_owned()), false);
             let (since, repair) = match issue.heard.last() {
-                Some(_) if issue.heard.iter().any(|one| one.findings.trim().is_empty()) => (None, false),
+                Some(_) if repairs && issue.heard.iter().any(|one| one.findings.trim().is_empty()) => (None, false),
+                Some(last) if last.head == head => same(),
                 Some(last) if repo.find(&format!("{}^{{commit}}", last.head))?.as_ref() == Some(&last.head) => {
                     let since = repo.since(&last.head, head)?;
-                    if since.is_empty() {
-                        (Some("The code is the same as in the last of them.".to_owned()), false)
+                    if repairs && since.is_empty() {
+                        same()
                     } else {
-                        let repair = !diff.is_empty() && !repo.default_changed(&last.head, &default, head)?;
+                        let repair =
+                            repairs && !diff.is_empty() && !repo.default_changed(&last.head, &default, head)?;
                         let since = shown("since.diff", since, false)?;
                         let changed = format!(
                             "The code changed like this since the last of them, also by what others changed meanwhile:\n\n{since}"

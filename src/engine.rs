@@ -1612,10 +1612,8 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         };
 
         info!(item = %id, agent = reviewer.name, "a review begins");
-        let issue = Issue {
-            heard: item.turned_down.clone(),
-            ..issue.clone()
-        };
+        let mut issue = issue.clone();
+        issue.heard.extend_from_slice(&item.turned_down);
         let session = self.workshop.review(id, &issue, head, &reviewer.name, allowance.budget);
         let verdict = self.finish(id, &reviewer.name, session);
         drop(allowance);
