@@ -3120,6 +3120,19 @@ fn a_shipru_that_cleans_its_disk_first_looks_dead_to_whoever_started_it() {
 }
 
 #[test]
+fn a_shipru_that_is_told_to_stop_at_its_start_still_looks_around_and_cleans() {
+    let setup = Setup::new();
+    let ledger = setup.dir.path().join("shipru.db");
+    setup.world.state().ledger = Some(ledger.clone());
+    let engine = setup.engine();
+    setup.world.stop.request();
+    engine.run(&setup.world.stop).unwrap();
+    assert!(Reader::seen(&ledger).unwrap().unwrap().as_secs() > 1000);
+    assert!(Reader::open(&ledger).unwrap().unfinished().unwrap().is_empty());
+    assert_eq!(setup.world.state().looked_before_cleaning, None);
+}
+
+#[test]
 fn a_shipru_that_is_busy_with_a_slow_draft_looks_stuck() {
     let setup = Setup::new();
     // Its writer goes on until there are two.

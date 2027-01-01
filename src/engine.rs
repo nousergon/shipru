@@ -556,9 +556,11 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             error!(items = ?newer, "a newer release wrote about them what this one can't read, so they are left alone");
         }
         // First, because whoever starts Shipru waits for this look, and the cleaning can take half a minute.
-        let mut result = self.admit();
+        if !stop.stopping() {
+            self.admit()?;
+        }
         let mut looked = Some(Instant::now());
-        if result.is_ok() && !stop.stopping() {
+        if !stop.stopping() {
             self.workshop.clean();
         }
         let queue = Queue::default();
@@ -577,6 +579,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                     })
                 })
                 .collect();
+            let mut result = Ok(());
             let mut looked_back: Option<Instant> = None;
             while !stop.stopping() {
                 if looked.is_none_or(|at| at.elapsed() >= REST) {
