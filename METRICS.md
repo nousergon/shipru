@@ -30,6 +30,9 @@ Counts cover issue rounds. Outside pull requests contribute only to `reviewed`, 
 - `awaiting_review` counts drafts currently in review.
 - `longest_review_wait_seconds` measures seconds since the oldest current review wait began.
 - `median_seconds_to_land` gives the middle label-to-merge time in seconds (upper middle for even counts).
+- `followed` counts merged rounds checked after seven days.
+- `reverted` counts those explicitly reverted on the default branch in those seven days.
+- `repaired` counts those with a first-parent commit in those seven days that edits a line credited to the merge and whose subject starts with `fix(`, `fix:` or `fix!`, ignoring case.
 - `aged` counts merged rounds checked after two weeks that added lines.
 - `standing` counts those retaining at least half their additions. Survival cannot prove correctness.
 - `faults` groups failures by cause.
@@ -46,6 +49,12 @@ Counts cover issue rounds. Outside pull requests contribute only to `reviewed`, 
 - `standing` counts those passing it.
 
 These four outcome counts stay zero for reviewers. Shipru selects the merged draft if it recognizes the commit, otherwise the latest draft.
+
+The following counts apply to the selected writer and each reviewer model that approved the merged commit.
+
+- `followed` counts changes checked after seven days.
+- `reverted` counts those explicitly reverted as defined in `total`.
+- `repaired` counts those repaired under the same `fix` rule as in `total`.
 
 ## `used`
 
@@ -92,6 +101,7 @@ Missing reports are excluded. Even a zero sum cannot tell you what unreported wo
 - `tries` counts consecutive failures of ours without progress.
 - `unaided` and `redone` flag the outcomes defined above.
 - `edited` flags a merge matching no recorded draft.
+- `followed` is null until the seven-day check, then records `reverted` and `repaired` as independent booleans.
 - `aged` records the two-week check. `added` counts lines introduced by the merge. `kept` counts those still present.
 - `drafts` counts drafts committed.
 - `files` counts files changed in the selected draft.

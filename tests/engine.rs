@@ -14,6 +14,7 @@ use shipru::{
         Agent, Blocked, Change, Delivery, Engine, Failure, Hub, Issue, Next, Offer, Pull, PullState, ReviewBy, Session,
         Settings, Shutdown, Told, Trouble, Visibility, Workshop,
     },
+    git::{Remote, Repo},
     ledger::{Ledger, Reader},
     metrics::Metrics,
 };
@@ -32,6 +33,7 @@ struct World {
 
 #[derive(Default)]
 struct State {
+    history: Option<PathBuf>,
     issues: BTreeMap<ItemId, Issue>,
     public: BTreeMap<String, bool>,
     omitted: Option<ItemId>,
@@ -378,6 +380,16 @@ impl Workshop for &World {
             s.moved = s.moved.saturating_sub(1);
             head.to_owned() + if newer { "+" } else { "" }
         }))
+    }
+    fn follow_up(&self, id: &ItemId, commit: &str, at: u64, now: u64) -> Result<(bool, bool), Trouble> {
+        let dir = self.state().history.clone().unwrap();
+        let repo = Repo::open(&dir, id.repo())?;
+        repo.fetch(&Remote {
+            url: dir.to_string_lossy().into_owned(),
+            token: None,
+            default_ref: None,
+        })?;
+        repo.follow_up(commit, at, now)
     }
     fn kept(&self, _: &ItemId, _: &str, _: u64) -> Result<(u32, u32), Trouble> {
         Ok(self.call(|_| (3, 10)))
@@ -3595,23 +3607,145 @@ fn an_urgent_issue_waits_behind_the_others_or_begun_work_is_left_lying() {
     assert_eq!(opened, [3, 2, 4, 1]);
 }
 
+impl Setup {
+    fn git(&self, day: u64, args: &[&str]) -> String {
+        let at = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let output = std::process::Command::new("git")
+            .current_dir(self.dir.path())
+            .env("GIT_COMMITTER_DATE", format!("@{} +0000", at + day * 86400))
+            .args(["-c", "user.name=t", "-c", "user.email=t@localhost"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn landed() -> Self {
+        let setup = Self::new();
+        setup.world.state().history = Some(setup.dir.path().to_owned());
+        setup.git(0, &["init", "-q", "-b", "main"]);
+        let file = setup.dir.path().join("code");
+        std::fs::write(&file, "old\n").unwrap();
+        setup.git(0, &["add", "code"]);
+        setup.git(0, &["commit", "-qm", "base"]);
+        setup.git(0, &["switch", "-qc", "draft"]);
+        std::fs::write(file, "old\nnew\n").unwrap();
+        setup.git(0, &["commit", "-qam", "change"]);
+        setup.git(0, &["switch", "-q", "main"]);
+        setup.git(0, &["merge", "--no-ff", "-qm", "land", "draft"]);
+        let mut ledger = Ledger::open(&setup.dir.path().join("shipru.db")).unwrap();
+        ledger
+            .record_both(
+                &id(),
+                [
+                    &Event::Admitted {
+                        label: "1".into(),
+                        labels: vec![],
+                    },
+                    &Event::Merged {
+                        head: "a".into(),
+                        commit: setup.git(0, &["rev-parse", "HEAD"]),
+                        by: MergedBy::Person,
+                    },
+                ],
+            )
+            .unwrap();
+        setup
+    }
+
+    fn looks(&self, days: u64) -> Vec<Event> {
+        self.engine()
+            .look_back(SystemTime::now() + Duration::from_secs(days * 86400))
+            .unwrap();
+        Reader::open(&self.dir.path().join("shipru.db"))
+            .unwrap()
+            .entries()
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.event)
+            .filter(|event| matches!(event, Event::Followed { .. } | Event::Aged { .. }))
+            .collect()
+    }
+}
+
 #[test]
-fn a_landed_change_is_never_looked_at_again_or_too_soon_or_twice() {
-    let setup = Setup::new();
-    setup.drive();
-    assert_eq!(setup.item().stage, Stage::Landed);
-    let day = Duration::from_secs(24 * 60 * 60);
-    let engine = setup.engine();
-    let aged = |days| {
-        engine.look_back(SystemTime::now() + day * days).unwrap();
-        let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
-        let entries = reader.entries().unwrap();
-        entries
-            .iter()
-            .filter(|entry| matches!(entry.event, Event::Aged { .. }))
-            .count()
+fn a_repair_within_a_week_is_called_a_change_that_held() {
+    for (day, subject, contents, repaired) in [
+        (3, "fix: error", "old\nfixed\n", true),
+        (6, "FiX(code): error", "old\nfixed\n", true),
+        (3, "FIX!: error", "old\nfixed\n", true),
+        (8, "fix: error", "old\nfixed\n", false),
+        (3, "fix: error", "fixed\nnew\n", false),
+        (3, "prefix: error", "old\nfixed\n", false),
+    ] {
+        let setup = Setup::landed();
+        std::fs::write(setup.dir.path().join("code"), contents).unwrap();
+        setup.git(day, &["commit", "-qam", subject]);
+        assert_eq!(
+            setup.looks(9),
+            [Event::Followed {
+                reverted: false,
+                repaired
+            }],
+            "{subject} on day {day}"
+        );
+    }
+}
+
+#[test]
+fn a_revert_counts_as_a_repair_too() {
+    let setup = Setup::landed();
+    setup.git(2, &["revert", "-m", "1", "--no-edit", "HEAD"]);
+    assert_eq!(
+        setup.looks(7),
+        [Event::Followed {
+            reverted: true,
+            repaired: false
+        }]
+    );
+}
+
+#[test]
+fn a_look_after_a_week_hides_the_one_after_two() {
+    let setup = Setup::landed();
+    let followed = Event::Followed {
+        reverted: false,
+        repaired: false,
     };
-    assert_eq!((aged(13), aged(15), aged(16)), (0, 1, 1));
+    assert!(setup.looks(6).is_empty());
+    assert_eq!(setup.looks(7).as_slice(), std::slice::from_ref(&followed));
+    let both = [followed, Event::Aged { kept: 3, added: 10 }];
+    assert_eq!(setup.looks(14), both);
+    assert_eq!(setup.looks(15), both);
+}
+
+#[test]
+fn a_change_without_its_history_looks_clean() {
+    let setup = Setup::landed();
+    setup.git(0, &["branch", "shipru/side"]);
+    setup.git(0, &["switch", "--detach", "HEAD^"]);
+    assert!(setup.looks(7).is_empty());
+    let aged = Event::Aged { kept: 3, added: 10 };
+    assert_eq!(setup.looks(14).as_slice(), std::slice::from_ref(&aged));
+    setup.git(0, &["switch", "-"]);
+    assert_eq!(
+        setup.looks(15),
+        [
+            aged,
+            Event::Followed {
+                reverted: false,
+                repaired: false
+            }
+        ]
+    );
 }
 
 #[test]

@@ -22,6 +22,9 @@ use uuid::Uuid;
 
 use crate::engine::{Change, Trouble};
 
+/// The follow-up window in milliseconds.
+pub(crate) const WEEK: u64 = 7 * 24 * 60 * 60 * 1000;
+
 /// How much history an agent gets to read.
 const HISTORY: &str = "50";
 /// The author of drafts made here.
@@ -523,11 +526,27 @@ impl Repo {
         merged_at: u64,
         as_of: u64,
     ) -> Result<Option<String>, Trouble> {
+        Ok(self.scan_week(merge, merged_at, as_of, false)?.0)
+    }
+
+    /// Explicit revert and overlapping fix, both against the same default branch tip.
+    pub fn follow_up(&self, merge: &str, merged_at: u64, as_of: u64) -> Result<(bool, bool), Trouble> {
+        let (revert, repaired) = self.scan_week(merge, merged_at, as_of, true)?;
+        Ok((revert.is_some(), repaired))
+    }
+
+    fn scan_week(
+        &self,
+        merge: &str,
+        merged_at: u64,
+        as_of: u64,
+        check_repairs: bool,
+    ) -> Result<(Option<String>, bool), Trouble> {
         let unknown = || Trouble {
             what: Ours::Git,
-            detail: "incomplete history or window in Repo::explicit_revert_within_week".to_owned(),
+            detail: "incomplete history or window in Repo::scan_week".to_owned(),
         };
-        let cutoff = merged_at.checked_add(604_800_000).ok_or_else(unknown)?;
+        let cutoff = merged_at.checked_add(WEEK).ok_or_else(unknown)?;
         if as_of < cutoff || !full(merge) {
             return Err(unknown());
         }
@@ -537,7 +556,14 @@ impl Repo {
             return Err(unknown());
         }
         let range = format!("{merge}..{tip}^{{commit}}");
-        let history = self.draft_git(["log", "--first-parent", "-z", "--format=%H %ct %P%n%B", &range, "--"])?;
+        let history = self.draft_git([
+            "log",
+            "--first-parent",
+            "-z",
+            "--format=%H %ct %P%n%s%n%B",
+            &range,
+            "--",
+        ])?;
         if !history.is_empty() && !history.ends_with('\0') {
             return Err(unknown());
         }
@@ -546,6 +572,7 @@ impl Repo {
         // Walk newest first, keeping the last match even when the dates run backwards.
         let mut expected = tip.as_str();
         let mut found = None;
+        let mut repaired = false;
         for record in history.split_terminator('\0') {
             let (header, message) = record.split_once('\n').ok_or_else(unknown)?;
             let mut fields = header.split(' ');
@@ -559,6 +586,14 @@ impl Repo {
             expected = parent;
             if at <= merged_at || at > cutoff {
                 continue;
+            }
+            let (subject, message) = message.split_once('\n').ok_or_else(unknown)?;
+            if check_repairs
+                && !repaired
+                && subject.get(..3).is_some_and(|word| word.eq_ignore_ascii_case("fix"))
+                && subject[3..].starts_with(['(', ':', '!'])
+            {
+                repaired = self.overlap(&merge, sha, parent)?;
             }
             for line in message.lines() {
                 let Some(rest) = line.strip_prefix("This reverts commit ") else {
@@ -579,7 +614,7 @@ impl Repo {
         if expected != merge {
             return Err(unknown());
         }
-        Ok(found)
+        Ok((found, repaired))
     }
 
     /// Whether a later change took out any lines still credited to the earlier one.
@@ -590,17 +625,22 @@ impl Repo {
         }
         let original = original.to_ascii_lowercase();
         let candidate = candidate.to_ascii_lowercase();
-        let kind = repo.read(["rev-parse", "--is-bare-repository", "--is-shallow-repository"], None)?;
+        let parent = repo.repair_parent(&original, &candidate)?;
+        repo.overlap(&original, &candidate, &parent)
+    }
+
+    /// The caller has established the first-parent chain from candidate through parent to original.
+    fn overlap(&self, original: &str, candidate: &str, parent: &str) -> Result<bool, Trouble> {
+        let kind = self.read(["rev-parse", "--is-bare-repository", "--is-shallow-repository"], None)?;
         match kind.as_slice() {
             b"true\nfalse\n" => {}
             b"true\ntrue\n" => {
                 // Blame credits inherited lines to the shallow boundary. We need to see past the original.
-                repo.read(["rev-parse", "--verify", &format!("{original}^1")], None)?;
+                self.read(["rev-parse", "--verify", &format!("{original}^1")], None)?;
             }
             _ => return Err(incomplete()),
         }
-        let parent = repo.repair_parent(&original, &candidate)?;
-        let diff = repo.read(
+        let diff = self.read(
             [
                 "diff",
                 "--no-ext-diff",
@@ -613,8 +653,8 @@ impl Repo {
                 "--unified=0",
                 "--inter-hunk-context=0",
                 "--submodule=short",
-                &parent,
-                &candidate,
+                parent,
+                candidate,
                 "--",
             ],
             None,
@@ -656,7 +696,7 @@ impl Repo {
             let path = OsStr::from_bytes(path);
             let patch = patches.next().ok_or_else(incomplete)?;
             for (start, count) in old_ranges(patch, counts)? {
-                found |= repo.blamed_on(&parent, path, start, count, &original)?;
+                found |= self.blamed_on(parent, path, start, count, original)?;
             }
         }
         if patches.next().is_some() {

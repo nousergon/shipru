@@ -620,7 +620,7 @@ impl Item {
                 asked: item.asked || (*done && *action == Action::Merge),
                 ..item.clone()
             }),
-            (Stage::Landed, Event::Aged { .. }) => Ok(item.clone()),
+            (Stage::Landed, Event::Followed { .. } | Event::Aged { .. }) => Ok(item.clone()),
             (Stage::Reviewing, Event::Worked(_)) => Ok(Self {
                 last_review: Some(at),
                 ..item.clone()

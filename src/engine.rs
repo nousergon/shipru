@@ -24,6 +24,7 @@ use tracing::{error, field::debug, info, warn};
 use crate::{
     alert::Alerts,
     compare::Choice,
+    git::WEEK,
     ledger::{self, Ledger, Rival, Waiting},
     log,
 };
@@ -42,9 +43,6 @@ const HOUR: Duration = Duration::from_secs(60 * 60);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long GitHub may take to merge what it was asked to, with all its checks.
 const UNMERGED: Duration = Duration::from_secs(6 * 60 * 60);
-
-/// How long after a change landed it is looked at again.
-const AGED: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 
 /// Something that went wrong, and what to say about it.
 #[derive(Debug, Clone)]
@@ -264,6 +262,8 @@ pub trait Workshop: Sync {
     fn review(&self, id: &ItemId, issue: &Issue, head: &str, reviewer: &str, budget: Option<u64>) -> Session<Verdict>;
     /// The same change with the newest code merged into it.
     fn catch_up(&self, id: &ItemId, head: &str) -> Result<String, Failure>;
+    /// Reverted and repaired in the first week. Both times are milliseconds since 1970.
+    fn follow_up(&self, id: &ItemId, commit: &str, at: u64, now: u64) -> Result<(bool, bool), Trouble>;
     /// How many lines a landed change added, and how many were still there at `then`, in seconds since 1970.
     fn kept(&self, id: &ItemId, commit: &str, then: u64) -> Result<(u32, u32), Trouble>;
     /// What only a person may merge: files in the change, and what a program finds in it or in its issue.
@@ -741,19 +741,42 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         Ok(())
     }
 
-    /// Looks again at what landed two weeks ago. A weak test lets much land, and little of that stays.
+    /// Check the first week for reverts and repairs, and count surviving lines after two.
     pub fn look_back(&self, now: SystemTime) -> Result<(), ledger::Error> {
-        let age = u64::try_from(AGED.as_millis()).unwrap_or(u64::MAX);
         let now = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
-        let until = u64::try_from(now).unwrap_or(u64::MAX).saturating_sub(age);
-        let landed = self.ledger().unaged(until)?;
-        for (id, commit, at) in landed {
-            if !self.settings.repos.iter().any(|repo| repo == id.repo()) {
-                continue;
-            }
-            match self.workshop.kept(&id, &commit, (at + age) / 1000) {
-                Ok((kept, added)) => drop(self.record(&id, &Event::Aged { kept, added })?),
-                Err(trouble) => warn!(item = %id, fault = ?trouble.what, "can't look at it again"),
+        let now = u64::try_from(now).unwrap_or(u64::MAX);
+        for (kind, age) in [("followed", WEEK), ("aged", 2 * WEEK)] {
+            let Some(until) = now.checked_sub(age) else { continue };
+            let landed = self.ledger().unaged(until, kind)?;
+            for (id, commit, at) in landed {
+                if !self.settings.repos.iter().any(|repo| repo == id.repo()) {
+                    continue;
+                }
+                let look = if kind == "followed" {
+                    self.workshop
+                        .follow_up(&id, &commit, at, now)
+                        .map(|(reverted, repaired)| Event::Followed { reverted, repaired })
+                } else {
+                    self.workshop
+                        .kept(&id, &commit, (at + age) / 1000)
+                        .map(|(kept, added)| Event::Aged { kept, added })
+                };
+                match look {
+                    Ok(event) => {
+                        // Another look or a new label may have arrived while Git was working.
+                        let mut ledger = self.ledger();
+                        if ledger
+                            .pending(until, kind, Some(&id))?
+                            .contains(&(id.clone(), commit, at))
+                        {
+                            log(&id, &event, &ledger.record(&id, &event)?);
+                        }
+                    }
+                    Err(trouble) => {
+                        warn!(item = %id, kind, fault = ?trouble.what, "can't look at it again");
+                        self.alerts.look_failed(id.repo());
+                    }
+                }
             }
         }
         Ok(())

@@ -159,6 +159,18 @@ impl Alerts {
         );
     }
 
+    pub fn look_failed(&self, repo: &str) {
+        let kind = "look_failed";
+        let key = format!("{kind} {repo}");
+        if !self.told(&key, QUIET) {
+            let text = format!(
+                "Shipru could not check a landed change in {repo}. Check the log and the default branch history. \
+                 Shipru will try again."
+            );
+            self.send(&key, kind, repo, &text);
+        }
+    }
+
     pub fn trace_failed(&self) {
         let kind = "trace_failed";
         if !self.told(kind, QUIET) {
@@ -196,6 +208,18 @@ impl Alerts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_look_is_told_twice_or_silences_another_repository() {
+        let alerts = Alerts::default();
+        let told = |key: &str| alerts.faults.lock().unwrap()[key].told.unwrap();
+        alerts.look_failed("one");
+        let first = told("look_failed one");
+        alerts.look_failed("one");
+        alerts.look_failed("two");
+        assert_eq!(told("look_failed one"), first);
+        assert!(told("look_failed two") >= first);
+    }
 
     #[test]
     fn used_up_credit_is_told_again_after_only_seven_hours() {

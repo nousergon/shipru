@@ -548,6 +548,10 @@ impl<S: Source> Workshop for Shop<S> {
         })
     }
 
+    fn follow_up(&self, id: &ItemId, commit: &str, at: u64, now: u64) -> Result<(bool, bool), Trouble> {
+        self.update(id)?.0.follow_up(commit, at, now)
+    }
+
     fn kept(&self, id: &ItemId, commit: &str, then: u64) -> Result<(u32, u32), Trouble> {
         self.update(id)?.0.kept(commit, then)
     }
