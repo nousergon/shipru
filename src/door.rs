@@ -10,7 +10,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use tracing::warn;
@@ -31,10 +31,10 @@ pub struct Router {
     pub key: String,
 }
 
-/// How much of a request is read before its text, and how long a program may take to send all of it.
+/// How much of a request is read before its text, how long a program may take to send all of it, and how many run at once.
 const HEAD: usize = 256 * 1024;
-const BODY: usize = 256 * 1024 * 1024;
-const SLOW: Duration = Duration::from_secs(60);
+const SLOW: Duration = Duration::from_secs(120);
+const MOST: usize = 64;
 
 /// What is between two programs only, and what the other side works out anew.
 const OWN: [HeaderName; 9] = [
@@ -87,9 +87,18 @@ impl Door {
                 if inside.closed() {
                     return;
                 }
+                let Some(stream) = stream.ok().and_then(|stream| inside.admit(number, stream)) else {
+                    continue;
+                };
                 let desk = inside.clone();
+                let begun = thread::Builder::new().spawn(move || {
+                    desk.serve(stream);
+                    desk.running().remove(&number);
+                });
                 // Without a thread for it, this one request fails, and the agent asks again.
-                let _ = stream.and_then(|stream| thread::Builder::new().spawn(move || desk.take(number, stream)));
+                if begun.is_err() {
+                    inside.running().remove(&number);
+                }
             }
         })?;
         Ok(Self { desk, port })
@@ -137,28 +146,34 @@ impl Desk {
         self.running.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn take(&self, number: u64, stream: TcpStream) {
-        let Ok(other) = stream.try_clone() else {
-            return;
-        };
-        {
-            let mut running = self.running();
-            // Whoever closes comes before this or finds it here.
-            if self.closed() {
-                return;
-            }
-            running.insert(number, other);
+    /// Nothing if the session is over or too many run, whoever they are from.
+    fn admit(&self, number: u64, mut stream: TcpStream) -> Option<TcpStream> {
+        let other = stream.try_clone().ok()?;
+        let mut running = self.running();
+        // Whoever closes comes before this or finds it here.
+        if self.closed() {
+            return None;
         }
-        self.serve(stream);
-        self.running().remove(&number);
+        if running.len() >= MOST {
+            drop(running);
+            refuse(&mut stream, StatusCode::SERVICE_UNAVAILABLE);
+            return None;
+        }
+        running.insert(number, other);
+        Some(stream)
     }
 
     /// One request and its answer. Then the connection ends.
     fn serve(&self, mut stream: TcpStream) {
         let answer = stream
-            .set_read_timeout(Some(SLOW))
+            .try_clone()
             .map_err(|_| StatusCode::BAD_REQUEST)
-            .and_then(|()| self.read(&mut stream))
+            .and_then(|stream| {
+                self.read(Sent {
+                    stream,
+                    until: Instant::now() + SLOW,
+                })
+            })
             .and_then(|request| {
                 self.agent.run(request).map_err(|error| {
                     // Without the address, which may hold a secret.
@@ -168,17 +183,14 @@ impl Desk {
                 })
             });
         // Nobody is left to hear of an answer that can't be given.
-        let _ = match answer {
-            Ok(answer) => pass_on(&mut stream, answer),
-            Err(status) => write!(
-                stream,
-                "HTTP/1.1 {status}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
-            ),
-        };
+        match answer {
+            Ok(answer) => drop(self.pass_on(&mut stream, answer)),
+            Err(status) => refuse(&mut stream, status),
+        }
         let _ = stream.shutdown(Shutdown::Write);
     }
 
-    fn read(&self, stream: &mut TcpStream) -> Result<Request<SendBody<'static>>, StatusCode> {
+    fn read(&self, mut sent: Sent) -> Result<Request<SendBody<'static>>, StatusCode> {
         let bad = StatusCode::BAD_REQUEST;
         let mut text = Vec::new();
         let (method, path, mut headers, start) = loop {
@@ -197,9 +209,12 @@ impl Desk {
                 }
                 break (method, path, headers, start);
             }
-            if text.len() > HEAD || more(stream, &mut text)? == 0 {
+            if text.len() > HEAD {
                 return Err(bad);
             }
+            let mut part = [0; 16 * 1024];
+            let read = sent.read(&mut part).map_err(|_| StatusCode::REQUEST_TIMEOUT)?;
+            text.extend_from_slice(&part[..read]);
         };
         // Any program on this machine can knock here.
         if !self.show_the_key(&mut headers) {
@@ -212,16 +227,6 @@ impl Desk {
             Some(length) => length.to_str().ok().and_then(|length| length.parse().ok()).ok_or(bad)?,
             None => 0,
         };
-        if length > BODY {
-            return Err(StatusCode::PAYLOAD_TOO_LARGE);
-        }
-        let mut body = text.split_off(start);
-        while body.len() < length {
-            if more(stream, &mut body)? == 0 {
-                return Err(bad);
-            }
-        }
-        body.truncate(length);
         for name in &OWN {
             headers.remove(name);
         }
@@ -240,7 +245,8 @@ impl Desk {
         let target = Uri::from_parts(target).map_err(|_| bad)?;
         let has_body = method != Method::GET && method != Method::HEAD;
         let body = if has_body {
-            SendBody::from_owned_reader(io::Cursor::new(body))
+            // It goes on as it comes, so nothing large is kept here.
+            SendBody::from_owned_reader(io::Cursor::new(text.split_off(start)).chain(sent).take(length))
         } else {
             SendBody::none()
         };
@@ -256,13 +262,15 @@ impl Desk {
         Ok(request)
     }
 
-    /// Puts the real key where the made-up one is. False if it is nowhere.
+    /// Puts the real key where the made-up one is, in the fields for keys. A router may say any other field again in its
+    /// answer. False if it is nowhere.
     fn show_the_key(&self, headers: &mut HeaderMap) -> bool {
         let mut shown = false;
-        for value in headers.values_mut() {
+        for (name, value) in headers.iter_mut() {
             let real = value
                 .to_str()
                 .ok()
+                .filter(|_| *name == header::AUTHORIZATION || name.as_str().ends_with("api-key"))
                 .filter(|text| text.contains(&self.made_up))
                 .and_then(|text| HeaderValue::from_str(&text.replace(&self.made_up, &self.router.key)).ok());
             if let Some(real) = real {
@@ -272,43 +280,85 @@ impl Desk {
         }
         shown
     }
-}
 
-fn more(stream: &mut TcpStream, text: &mut Vec<u8>) -> Result<usize, StatusCode> {
-    let mut part = [0; 16 * 1024];
-    let read = stream.read(&mut part).map_err(|_| StatusCode::REQUEST_TIMEOUT)?;
-    text.extend_from_slice(&part[..read]);
-    Ok(read)
-}
-
-/// Each part goes on as soon as it comes. An answer that breaks off gets no end, so the agent knows.
-fn pass_on(stream: &mut TcpStream, answer: Response<Body>) -> io::Result<()> {
-    let (head, body) = answer.into_parts();
-    let mut text = format!(
-        "HTTP/1.1 {}\r\nconnection: close\r\ntransfer-encoding: chunked\r\n",
-        head.status
-    )
-    .into_bytes();
-    for (name, value) in head.headers.iter().filter(|(name, _)| !OWN.contains(name)) {
-        text.extend_from_slice(name.as_str().as_bytes());
-        text.extend_from_slice(b": ");
-        text.extend_from_slice(value.as_bytes());
-        text.extend_from_slice(b"\r\n");
+    /// Takes out of `held` what may go on: with the made-up key in place of the real one, and without an end that could be
+    /// the real one's beginning.
+    fn hide_the_key(&self, held: &mut Vec<u8>) -> Vec<u8> {
+        let key = self.router.key.as_bytes();
+        let mut safe = vec![];
+        while let Some(at) = held.windows(key.len()).position(|part| part == key) {
+            safe.extend_from_slice(&held[..at]);
+            safe.extend_from_slice(self.made_up.as_bytes());
+            held.drain(..at + key.len());
+        }
+        let begun = (1..key.len()).rev().find(|&length| held.ends_with(&key[..length]));
+        safe.extend(held.drain(..held.len() - begun.unwrap_or(0)));
+        safe
     }
-    text.extend_from_slice(b"\r\n");
-    stream.write_all(&text)?;
-    let mut body = body.into_reader();
-    let mut part = [0; 16 * 1024];
-    loop {
-        let read = body.read(&mut part)?;
-        let mut chunk = format!("{read:x}\r\n").into_bytes();
-        chunk.extend_from_slice(&part[..read]);
-        chunk.extend_from_slice(b"\r\n");
-        stream.write_all(&chunk)?;
-        if read == 0 {
-            return Ok(());
+
+    /// Each part goes on as soon as it comes. An answer that breaks off gets no end, so the agent knows.
+    fn pass_on(&self, stream: &mut TcpStream, answer: Response<Body>) -> io::Result<()> {
+        let (head, body) = answer.into_parts();
+        let mut text = format!(
+            "HTTP/1.1 {}\r\nconnection: close\r\ntransfer-encoding: chunked\r\n",
+            head.status
+        )
+        .into_bytes();
+        for (name, value) in head.headers.iter().filter(|(name, _)| !OWN.contains(name)) {
+            text.extend_from_slice(name.as_str().as_bytes());
+            text.extend_from_slice(b": ");
+            text.extend_from_slice(value.as_bytes());
+            text.extend_from_slice(b"\r\n");
+        }
+        text.extend_from_slice(b"\r\n");
+        stream.write_all(&self.hide_the_key(&mut text))?;
+        let mut body = body.into_reader();
+        let (mut part, mut held) = ([0; 16 * 1024], vec![]);
+        loop {
+            let read = body.read(&mut part)?;
+            held.extend_from_slice(&part[..read]);
+            let mut safe = self.hide_the_key(&mut held);
+            if read == 0 {
+                safe.append(&mut held);
+            }
+            if !safe.is_empty() {
+                write!(stream, "{:x}\r\n", safe.len())?;
+                safe.extend_from_slice(b"\r\n");
+                stream.write_all(&safe)?;
+            }
+            if read == 0 {
+                return stream.write_all(b"0\r\n\r\n");
+            }
         }
     }
+}
+
+/// What an agent sends. All of it has to be here in time, so an end of it that comes too early is an error.
+struct Sent {
+    stream: TcpStream,
+    until: Instant,
+}
+
+impl Read for Sent {
+    fn read(&mut self, part: &mut [u8]) -> io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        match self.stream.read(part)? {
+            0 if !part.is_empty() => Err(io::ErrorKind::UnexpectedEof.into()),
+            read => Ok(read),
+        }
+    }
+}
+
+fn refuse(stream: &mut TcpStream, status: StatusCode) {
+    // Nobody is left to hear it if this fails.
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
+    );
 }
 
 #[cfg(test)]
@@ -320,6 +370,15 @@ mod tests {
     };
 
     use super::*;
+
+    const KEY: &str = "the-real-key-of-the-router";
+
+    fn more(stream: &mut TcpStream, text: &mut Vec<u8>) -> io::Result<usize> {
+        let mut part = [0; 1024];
+        let read = stream.read(&mut part)?;
+        text.extend_from_slice(&part[..read]);
+        Ok(read)
+    }
 
     /// A router that says what it was sent, and answers with what `say` writes.
     fn router(say: impl FnOnce(&mut TcpStream) + Send + 'static) -> (Door, mpsc::Receiver<String>) {
@@ -341,7 +400,7 @@ mod tests {
                 name: "localhost".into(),
                 port,
             },
-            key: "the-real-key-of-the-router".into(),
+            key: KEY.into(),
         });
         (door.unwrap(), heard)
     }
@@ -378,7 +437,7 @@ mod tests {
             wait.recv().unwrap();
             write!(stream, "4\r\ntwo\n\r\n0\r\n\r\n").unwrap();
         });
-        let mut answer = ask(&door, &door.disguise("the-real-key-of-the-router"));
+        let mut answer = ask(&door, &door.disguise(KEY));
         let first = until(&mut answer, "one");
         assert!(first.starts_with("HTTP/1.1 200"), "{first}");
         go.send(()).unwrap();
@@ -397,7 +456,7 @@ mod tests {
         let (door, _heard) = router(|stream| {
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\none\n").unwrap();
         });
-        let mut answer = ask(&door, &door.disguise("the-real-key-of-the-router"));
+        let mut answer = ask(&door, &door.disguise(KEY));
         let mut text = String::new();
         answer.read_to_string(&mut text).unwrap();
         assert!(text.contains("one\n"), "{text}");
@@ -407,7 +466,7 @@ mod tests {
     #[test]
     fn an_agent_sends_the_key_to_another_machine() {
         let (door, heard) = router(|_| {});
-        let key = door.disguise("the-real-key-of-the-router");
+        let key = door.disguise(KEY);
         for target in [
             "@example.com/v1",
             ".example.com/v1",
@@ -418,7 +477,7 @@ mod tests {
             let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, door.port)).unwrap();
             write!(
                 stream,
-                "POST {target} HTTP/1.1\r\nX-Key: {key}\r\nContent-Length: 5\r\n\r\nhello"
+                "POST {target} HTTP/1.1\r\nX-Api-Key: {key}\r\nContent-Length: 5\r\n\r\nhello"
             )
             .unwrap();
             let refused = until(&mut BufReader::new(stream), "\r\n");
@@ -435,7 +494,7 @@ mod tests {
             stream.set_read_timeout(Some(SLOW)).unwrap();
             send.send(more(stream, &mut vec![])).unwrap();
         });
-        let mut waits = ask(&door, &door.disguise("the-real-key-of-the-router"));
+        let mut waits = ask(&door, &door.disguise(KEY));
         heard.recv().unwrap();
         // Another one that is still being sent.
         let mut half = TcpStream::connect((Ipv4Addr::LOCALHOST, door.port)).unwrap();
@@ -445,13 +504,89 @@ mod tests {
             thread::yield_now();
         }
         drop(door);
-        assert_eq!(ended.recv().unwrap(), Ok(0));
+        assert_eq!(ended.recv().unwrap().unwrap(), 0);
         for stream in [waits.get_mut(), &mut half] {
             let mut rest = vec![];
             let _ = stream.read_to_end(&mut rest);
             assert!(!rest.starts_with(b"HTTP/1.1 200"));
         }
         assert!(began.elapsed() < SLOW / 2);
+    }
+
+    #[test]
+    fn a_router_that_repeats_a_field_tells_the_agent_the_key() {
+        let (door, heard) = router(|stream| {
+            // The key comes in two parts, and so does something that only begins like it.
+            let (start, end) = KEY.split_at(9);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nX-Told: {KEY}\r\nTransfer-Encoding: chunked\r\n\r\n"
+            )
+            .unwrap();
+            for part in ["a ".to_owned() + start, end.to_owned() + " b the-re", "st".to_owned()] {
+                write!(stream, "{:x}\r\n{part}\r\n", part.len()).unwrap();
+                stream.flush().unwrap();
+                thread::sleep(Duration::from_millis(20));
+            }
+            write!(stream, "0\r\n\r\n").unwrap();
+        });
+        let made_up = door.disguise(KEY);
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, door.port)).unwrap();
+        write!(
+            stream,
+            "POST /v1 HTTP/1.1\r\nX-Api-Key: {made_up}\r\nX-Request-Id: {made_up}\r\nContent-Length: 5\r\n\r\nhello"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        assert!(
+            !answer.contains(KEY) && answer.contains(&format!("x-told: {made_up}\r\n")),
+            "{answer}"
+        );
+        let text: String = answer
+            .split("\r\n\r\n")
+            .nth(1)
+            .unwrap()
+            .split("\r\n")
+            .skip(1)
+            .step_by(2)
+            .collect();
+        assert_eq!(text, format!("a {made_up} b the-rest"));
+        let asked = heard.recv().unwrap().to_lowercase();
+        assert!(asked.contains(&format!("x-request-id: {made_up}\r\n")), "{asked}");
+    }
+
+    #[test]
+    fn requests_that_never_end_take_every_thread() {
+        let (door, _heard) = router(|_| {});
+        let connect = || TcpStream::connect((Ipv4Addr::LOCALHOST, door.port)).unwrap();
+        let mut waiting: Vec<_> = (0..MOST).map(|_| connect()).collect();
+        while door.desk.running().len() < MOST {
+            thread::yield_now();
+        }
+        let refused = until(&mut BufReader::new(connect()), "\r\n");
+        assert!(refused.starts_with("HTTP/1.1 503"), "{refused}");
+        waiting.pop();
+        while door.desk.running().len() == MOST {
+            thread::yield_now();
+        }
+        let heard = until(&mut ask(&door, "a-guess"), "\r\n");
+        assert!(heard.starts_with("HTTP/1.1 403"), "{heard}");
+    }
+
+    #[test]
+    fn a_program_that_sends_a_little_at_a_time_is_heard_for_ever() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut side = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        side.write_all(b"ab").unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let mut sent = Sent {
+            stream,
+            until: Instant::now() + SLOW,
+        };
+        assert_eq!(sent.read(&mut [0]).unwrap(), 1);
+        sent.until = Instant::now();
+        assert!(sent.read(&mut [0]).is_err());
     }
 
     #[test]

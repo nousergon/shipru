@@ -183,12 +183,18 @@ fn an_agent_keeps_the_routers_key_because_its_address_is_written_another_way() {
         );
         let config = Config::read(&text).unwrap();
         let told = |name: &str| match name {
-            "CODEX_CONFIG" => Some(format!("{{\"base_url\": \"{address}\"}}")),
+            // The same characters as the key's, written another way.
+            "CODEX_CONFIG" => Some(format!(
+                r#"{{"base_url": "{address}", "key": "\u0074he-real-key-of-the-router"}}"#
+            )),
             _ => Some("the-real-key-of-the-router".to_owned()),
         };
         let shop = shop_told(&config, told);
-        shop.map(|shop| shop.programs["codex"].router.is_some())
-            .map_err(|error| error.to_string())
+        shop.map(|shop| {
+            let env = &shop.programs["codex"].env;
+            shop.programs["codex"].router.is_some() && !env.iter().any(|(_, value)| value.contains("u0074"))
+        })
+        .map_err(|error| error.to_string())
     };
     assert_eq!(
         start("https://router.example.com/codex", "hosts = [\"router\"]"),
@@ -218,6 +224,10 @@ fn a_repositorys_own_variables_carry_the_routers_key_inside() {
         .map_err(|error| error.to_string())
     };
     assert_eq!(start("the-key-of-something-else"), Ok(()));
+    let odd = shop_told(&Config::read(WHOLE).unwrap(), |_| {
+        Some("a-key-with-a-\"-in-it".to_owned())
+    });
+    assert!(odd.err().unwrap().to_string().contains("bearer token"));
     assert!(
         start("the-real-key-of-the-router")
             .unwrap_err()

@@ -688,12 +688,12 @@ impl Config {
             ));
         }
         let path = variable("PATH").unwrap_or_default();
-        let key = self.router_key(&variable);
+        let key = self.router_key(&variable)?;
         let project = |repo: &Repository| -> Result<_, Error> {
             // Every agent and every check there would get it as it is.
             if key
                 .as_ref()
-                .is_some_and(|key| repo.env.values().any(|value| value.contains(key)))
+                .is_some_and(|key| repo.env.values().any(|value| in_one_way(value).contains(key)))
             {
                 return Err(wrong(format!(
                     "the env of {} holds the router's key. Name its variable in the env of the agent that needs it",
@@ -789,9 +789,16 @@ impl Config {
     }
 
     /// What must never get into the sandbox. A key too short to be secret could be a part of any word.
-    fn router_key(&self, variable: &impl Fn(&str) -> Option<String>) -> Option<String> {
-        let key = self.router.as_ref()?.key_env.as_deref().and_then(variable);
-        key.filter(|key| key.chars().count() >= SECRET)
+    fn router_key(&self, variable: &impl Fn(&str) -> Option<String>) -> Result<Option<String>, Error> {
+        let key = self.router.as_ref().and_then(|router| router.key_env.as_deref());
+        let Some(key) = key.and_then(variable).filter(|key| key.chars().count() >= SECRET) else {
+            return Ok(None);
+        };
+        // RFC 6750. None of these is written another way in JSON, so the key is found wherever it is.
+        if !key.chars().all(|c| c.is_ascii_alphanumeric() || "-._~+/=".contains(c)) {
+            return Err(wrong("the router's key has a character that no bearer token can have"));
+        }
+        Ok(Some(key))
     }
 
     /// The router and its key, for an agent that holds it. Its key stays outside the sandbox, so its address has to be one
@@ -806,7 +813,7 @@ impl Config {
             return Ok(None);
         };
         let holds = |text: &str| program.env.iter().any(|(_, value)| value.contains(text));
-        let Some(key) = self.router_key(variable).filter(|key| holds(key)) else {
+        let Some(key) = self.router_key(variable)?.filter(|key| holds(key)) else {
             return Ok(None);
         };
         let start = router.url.find("://").map_or(0, |at| at + 3);
@@ -939,11 +946,20 @@ impl Config {
             if runs == "codex" && wanted == "CODEX_CONFIG" {
                 value = codex_headers(&value)?;
             }
-            program.env.push((wanted, value));
+            program.env.push((wanted, in_one_way(&value)));
         }
         program.router = self.behind(name, &program, variable)?;
         Ok(program)
     }
+}
+
+/// JSON can write the same character in several ways. Here each has one, so that a key is found.
+fn in_one_way(value: &str) -> String {
+    let read = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(value);
+    read.map_or_else(
+        |_| value.to_owned(),
+        |fields| serde_json::Value::from(fields).to_string(),
+    )
 }
 
 fn codex_headers(value: &str) -> Result<String, Error> {
