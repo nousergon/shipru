@@ -2,10 +2,11 @@
 //! machine and a made-up key. Here the real one takes its place, so nothing that runs in the sandbox can find it.
 
 use std::{
+    collections::HashMap,
     io::{self, Read, Write},
     net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -15,7 +16,7 @@ use std::{
 use tracing::warn;
 use ureq::{
     Agent, Body, SendBody,
-    http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, header},
 };
 use uuid::Uuid;
 
@@ -59,6 +60,8 @@ struct Desk {
     made_up: String,
     agent: Agent,
     closed: AtomicBool,
+    /// The agent's side of each request that runs, by number.
+    running: Mutex<HashMap<u64, TcpStream>>,
 }
 
 impl Door {
@@ -67,6 +70,7 @@ impl Door {
         let port = listener.local_addr()?.port();
         // A model may think for as long as it likes. The session has its own limit.
         let config = web_config()
+            .timeout_resolve(Some(Duration::from_secs(30)))
             .timeout_connect(Some(Duration::from_secs(30)))
             .max_redirects(0)
             .build();
@@ -75,16 +79,17 @@ impl Door {
             made_up: format!("made-up-{}", Uuid::new_v4().simple()),
             agent: config.into(),
             closed: AtomicBool::new(false),
+            running: Mutex::default(),
         });
         let inside = desk.clone();
         thread::Builder::new().spawn(move || {
-            for stream in listener.incoming() {
-                if inside.closed.load(Ordering::Relaxed) {
+            for (number, stream) in (0..).zip(listener.incoming()) {
+                if inside.closed() {
                     return;
                 }
                 let desk = inside.clone();
                 // Without a thread for it, this one request fails, and the agent asks again.
-                let _ = stream.and_then(|stream| thread::Builder::new().spawn(move || desk.serve(stream)));
+                let _ = stream.and_then(|stream| thread::Builder::new().spawn(move || desk.take(number, stream)));
             }
         })?;
         Ok(Self { desk, port })
@@ -108,13 +113,46 @@ impl Door {
 
 impl Drop for Door {
     fn drop(&mut self) {
-        self.desk.closed.store(true, Ordering::Relaxed);
+        self.desk.close();
         // Wakes the thread that waits for the next request.
         let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port));
     }
 }
 
 impl Desk {
+    fn closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Ends each request that runs, on both sides, so that none outlives the session with the key.
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        for (_, stream) in self.running().drain() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        self.agent.clone().shutdown();
+    }
+
+    fn running(&self) -> MutexGuard<'_, HashMap<u64, TcpStream>> {
+        self.running.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn take(&self, number: u64, stream: TcpStream) {
+        let Ok(other) = stream.try_clone() else {
+            return;
+        };
+        {
+            let mut running = self.running();
+            // Whoever closes comes before this or finds it here.
+            if self.closed() {
+                return;
+            }
+            running.insert(number, other);
+        }
+        self.serve(stream);
+        self.running().remove(&number);
+    }
+
     /// One request and its answer. Then the connection ends.
     fn serve(&self, mut stream: TcpStream) {
         let answer = stream
@@ -190,10 +228,16 @@ impl Desk {
         // Packed, a stream would wait until there is enough to pack.
         headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
         // A program that goes through a proxy names the whole address.
-        let path = match path.split_once("://") {
-            Some((_, rest)) => rest.find('/').map_or("/", |at| &rest[at..]),
-            None => &path,
-        };
+        let asked: Uri = path.parse().map_err(|_| bad)?;
+        // Only the path is the agent's to choose. Where it goes is not.
+        let path = asked
+            .path_and_query()
+            .filter(|path| path.as_str().starts_with('/'))
+            .ok_or(bad)?;
+        let router: Uri = self.router.origin.parse().map_err(|_| bad)?;
+        let mut target = router.into_parts();
+        target.path_and_query = Some(path.clone());
+        let target = Uri::from_parts(target).map_err(|_| bad)?;
         let has_body = method != Method::GET && method != Method::HEAD;
         let body = if has_body {
             SendBody::from_owned_reader(io::Cursor::new(body))
@@ -202,7 +246,7 @@ impl Desk {
         };
         let mut request = Request::builder()
             .method(method)
-            .uri(format!("{}{path}", self.router.origin))
+            .uri(target)
             .body(body)
             .map_err(|_| bad)?;
         if has_body {
@@ -272,6 +316,7 @@ mod tests {
     use std::{
         io::{BufRead, BufReader},
         sync::mpsc,
+        time::Instant,
     };
 
     use super::*;
@@ -357,6 +402,56 @@ mod tests {
         answer.read_to_string(&mut text).unwrap();
         assert!(text.contains("one\n"), "{text}");
         assert!(!text.ends_with("0\r\n\r\n"), "{text}");
+    }
+
+    #[test]
+    fn an_agent_sends_the_key_to_another_machine() {
+        let (door, heard) = router(|_| {});
+        let key = door.disguise("the-real-key-of-the-router");
+        for target in [
+            "@example.com/v1",
+            ".example.com/v1",
+            ":1@example.com/",
+            "example.com:443",
+            "*",
+        ] {
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, door.port)).unwrap();
+            write!(
+                stream,
+                "POST {target} HTTP/1.1\r\nX-Key: {key}\r\nContent-Length: 5\r\n\r\nhello"
+            )
+            .unwrap();
+            let refused = until(&mut BufReader::new(stream), "\r\n");
+            assert!(refused.starts_with("HTTP/1.1 400"), "{target}: {refused}");
+        }
+        assert!(heard.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_request_goes_on_with_the_key_after_its_session() {
+        let (send, ended) = mpsc::channel();
+        let (door, heard) = router(move |stream| {
+            // It never answers, and hears whether the other side is still there.
+            stream.set_read_timeout(Some(SLOW)).unwrap();
+            send.send(more(stream, &mut vec![])).unwrap();
+        });
+        let mut waits = ask(&door, &door.disguise("the-real-key-of-the-router"));
+        heard.recv().unwrap();
+        // Another one that is still being sent.
+        let mut half = TcpStream::connect((Ipv4Addr::LOCALHOST, door.port)).unwrap();
+        half.write_all(b"POST /v1 HTTP/1.1\r\n").unwrap();
+        let (desk, began) = (door.desk.clone(), Instant::now());
+        while desk.running().len() < 2 {
+            thread::yield_now();
+        }
+        drop(door);
+        assert_eq!(ended.recv().unwrap(), Ok(0));
+        for stream in [waits.get_mut(), &mut half] {
+            let mut rest = vec![];
+            let _ = stream.read_to_end(&mut rest);
+            assert!(!rest.starts_with(b"HTTP/1.1 200"));
+        }
+        assert!(began.elapsed() < SLOW / 2);
     }
 
     #[test]

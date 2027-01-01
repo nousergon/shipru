@@ -1293,15 +1293,12 @@ impl<S: Source> Shop<S> {
         program.add_env(&mut env, self.agent_job(id, role), room.context.parent());
         let models = program.pi.as_ref().and_then(|(router, _)| router.models(&env));
         let mut hosts = program.hosts.clone();
-        let holds = |text: &str| env.iter().any(|(_, value)| value.contains(text));
         let door = match &program.router {
-            // An agent that goes there without the key, or has the address from somewhere else, still goes by itself.
-            Some(router) if holds(&router.key) && (program.pi.is_some() || holds(&router.origin)) => {
-                match Door::open(router) {
-                    Ok(door) => Some((door, router)),
-                    Err(error) => return Session::failed(refused(error).into()),
-                }
-            }
+            // An agent that goes there without the key goes by itself.
+            Some(router) if env.iter().any(|(_, value)| value.contains(&router.key)) => match Door::open(router) {
+                Ok(door) => Some((door, router)),
+                Err(error) => return Session::failed(refused(error).into()),
+            },
             _ => None,
         };
         if let Some((door, router)) = &door {
