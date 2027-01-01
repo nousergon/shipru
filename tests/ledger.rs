@@ -249,6 +249,21 @@ fn a_damaged_ledger_is_used() {
 }
 
 #[test]
+fn a_negative_merge_time_is_read_as_a_real_week() {
+    let (_dir, path) = file();
+    let mut ledger = Ledger::open(&path).unwrap();
+    ledger.record(&item(1), &admitted()).unwrap();
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            r#"INSERT INTO entry (item, seq, at, from_stage, to_stage, event) VALUES
+                ('acme/app#1', 2, -1, 'ready', 'landed', '{"kind":"merged","head":"a","commit":"b","by":"person"}');"#,
+        )
+        .unwrap();
+    assert!(ledger.unaged(u64::MAX, "followed").is_err());
+}
+
+#[test]
 fn an_older_release_can_not_start_after_a_step_back() {
     let (_dir, path) = file();
     drafting(&path);
@@ -276,7 +291,7 @@ fn an_older_release_can_not_start_after_a_step_back() {
     let mut ledger = Ledger::open(&path).unwrap();
     assert_eq!(Vec::from_iter(ledger.newer()), [&item(1), &item(2)]);
     assert!(matches!(ledger.record(&item(1), &started()), Err(Error::Newer(_))));
-    assert!(ledger.unaged(u64::MAX).unwrap().is_empty());
+    assert!(ledger.unaged(u64::MAX, "aged").unwrap().is_empty());
     ledger.record(&item(3), &started()).unwrap();
     let waiting = Reader::open(&path).unwrap().unfinished().unwrap();
     assert_eq!(waiting.iter().map(|one| &one.id).collect::<Vec<_>>(), [&item(3)]);

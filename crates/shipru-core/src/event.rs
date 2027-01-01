@@ -92,6 +92,8 @@ pub enum Event {
     Told { head: String, pull: u64 },
     /// The operator's own program will never take this verdict.
     VerdictRefused { head: String, pull: u64, reason: String },
+    /// Whether the change was explicitly reverted or repaired in its first week.
+    Followed { reverted: bool, repaired: bool },
     /// Two weeks after it landed: how many of the lines it added were still there, unchanged.
     Aged { kept: u32, added: u32 },
     /// A step failed.

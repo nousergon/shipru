@@ -63,6 +63,7 @@ pub struct Round {
     pub unaided: bool,
     /// A person merged something other than a draft of ours.
     pub edited: bool,
+    pub followed: Option<Followed>,
     /// Two weeks after it landed: the lines it added, and those still there. `None` before that.
     pub aged: Option<Aged>,
     pub drafts: u32,
@@ -80,6 +81,9 @@ pub struct Round {
     pub sessions: Vec<Work>,
     /// Every review that ended with a verdict, in order.
     pub reviews: Vec<Reviewed>,
+    /// Approved heads and reviewer models, narrowed to the merged head when it lands.
+    #[serde(skip)]
+    approvals: BTreeSet<(String, String)>,
     /// The reviewer awaiting a verdict.
     #[serde(skip)]
     judge: Option<String>,
@@ -144,6 +148,12 @@ pub struct Failed {
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
+pub struct Followed {
+    pub reverted: bool,
+    pub repaired: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
 pub struct Aged {
     pub kept: u32,
     pub added: u32,
@@ -186,6 +196,9 @@ pub struct Total {
     /// Landed rounds that were looked at again two weeks later, and those of which most was still there.
     pub aged: u32,
     pub standing: u32,
+    pub followed: u32,
+    pub reverted: u32,
+    pub repaired: u32,
     pub faults: Faults,
     /// Failed drafts and reviews are in it too.
     pub used: Used,
@@ -204,6 +217,9 @@ pub struct Model {
     /// Of those, how many were looked at again two weeks later, and how many still stood.
     pub aged: u32,
     pub standing: u32,
+    pub followed: u32,
+    pub reverted: u32,
+    pub repaired: u32,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -322,6 +338,7 @@ fn land_the_round_of(head: &str, rounds: &mut Vec<Round>) {
         landed.redone |= round.redone;
         landed.sessions.extend(round.sessions);
         landed.reviews.extend(round.reviews);
+        landed.approvals.extend(round.approvals);
         for failed in round.failures {
             landed.faults.add(failed.fault);
             landed.failures.push(failed);
@@ -358,6 +375,7 @@ impl Round {
             tries: 0,
             unaided: false,
             edited: false,
+            followed: None,
             aged: None,
             drafts: 0,
             redone: false,
@@ -369,6 +387,7 @@ impl Round {
             failures: vec![],
             sessions: vec![],
             reviews: vec![],
+            approvals: BTreeSet::new(),
             judge: None,
             draft_began: None,
             versions: vec![],
@@ -386,6 +405,9 @@ impl Round {
         let Some(reviewer) = self.judge.take() else {
             return;
         };
+        if let Event::Approved { head, .. } = &entry.event {
+            self.approvals.insert((head.clone(), reviewer.clone()));
+        }
         let draft = self.versions.last();
         let families = || entry.after.offered.as_ref().map(|families| families.join(", "));
         self.reviews.push(Reviewed {
@@ -476,6 +498,12 @@ impl Round {
                     removed: *removed,
                 });
             }
+            Event::Followed { reverted, repaired } => {
+                self.followed = Some(Followed {
+                    reverted: *reverted,
+                    repaired: *repaired,
+                });
+            }
             Event::Aged { kept, added } => {
                 self.aged = Some(Aged {
                     kept: *kept,
@@ -513,6 +541,7 @@ impl Round {
                 }
             }
             Event::Merged { by, head, commit } => {
+                self.approvals.retain(|(approved, _)| approved == head);
                 let shipru = *by == MergedBy::Shipru;
                 self.shipru_merge_commit = shipru.then(|| commit.clone());
                 self.unaided = shipru && !self.again;
@@ -750,6 +779,11 @@ fn total(rounds: &[Round], now: u64) -> Total {
             Stage::Withdrawn => &mut total.withdrawn,
             _ => &mut total.unfinished,
         }) += 1;
+        if let Some(look) = round.followed {
+            total.followed += 1;
+            total.reverted += u32::from(look.reverted);
+            total.repaired += u32::from(look.repaired);
+        }
         let stands = round.aged.and_then(Aged::stands);
         total.aged += u32::from(stands.is_some());
         total.standing += u32::from(stands == Some(true));
@@ -772,6 +806,9 @@ fn models(rounds: &[Round]) -> Vec<Model> {
     for round in rounds {
         for work in &round.sessions {
             let model = &work.agent.model;
+            if model.is_empty() {
+                continue;
+            }
             let known = models.entry((model.clone(), work.role == Role::Reviewer));
             let known = known.or_insert_with(|| Model {
                 model: model.clone(),
@@ -781,6 +818,9 @@ fn models(rounds: &[Round]) -> Vec<Model> {
                 landed: 0,
                 aged: 0,
                 standing: 0,
+                followed: 0,
+                reverted: 0,
+                repaired: 0,
             });
             known.used.add(work);
         }
@@ -789,6 +829,17 @@ fn models(rounds: &[Round]) -> Vec<Model> {
             .last()
             // Nothing to change says nothing about how well a model writes.
             .filter(|_| round.ended.is_some() && round.stage != Stage::AlreadyDone);
+        if let Some(look) = round.followed {
+            let writer = last.map(|version| (version.model.clone(), false));
+            let reviewers = round.approvals.iter().map(|(_, model)| (model.clone(), true));
+            for key in writer.into_iter().chain(reviewers) {
+                if let Some(known) = models.get_mut(&key) {
+                    known.followed += 1;
+                    known.reverted += u32::from(look.reverted);
+                    known.repaired += u32::from(look.repaired);
+                }
+            }
+        }
         if let Some(known) = last.and_then(|last| models.get_mut(&(last.model.clone(), false))) {
             known.ended += 1;
             known.landed += u32::from(round.stage == Stage::Landed);
@@ -1268,6 +1319,80 @@ mod tests {
         assert_eq!(metrics.rounds[0].pull, Some(1));
         let review = &metrics.rounds[0].reviews[0];
         assert_eq!((review.writer.as_str(), review.added), ("one, two", None));
+    }
+
+    #[test]
+    fn a_repair_is_charged_to_the_reviewer_of_an_earlier_version() {
+        let admitted = Event::Admitted {
+            label: "1".into(),
+            labels: vec![],
+        };
+        let merged = Event::Merged {
+            head: "b".into(),
+            commit: "m".into(),
+            by: MergedBy::Person,
+        };
+        let mut all = entries(
+            "o/r#1",
+            &[
+                admitted.clone(),
+                Event::Started {
+                    writer: "a".into(),
+                    wishes: 0,
+                    digest: None,
+                    anew: false,
+                },
+                work(Role::Writer, "same", None),
+                committed("a"),
+                Event::CheckPassed { head: "a".into() },
+                work(Role::Reviewer, "early", None),
+                Event::Approved {
+                    head: "a".into(),
+                    by: "x".into(),
+                },
+                Event::CaughtUp { head: "b".into() },
+                Event::CheckPassed { head: "b".into() },
+                work(Role::Reviewer, "same", None),
+                Event::Approved {
+                    head: "b".into(),
+                    by: "y".into(),
+                },
+                merged.clone(),
+                Event::Followed {
+                    reverted: false,
+                    repaired: true,
+                },
+            ],
+        );
+        all.extend(entries(
+            "o/r#2",
+            &[
+                admitted.clone(),
+                merged.clone(),
+                Event::Followed {
+                    reverted: true,
+                    repaired: false,
+                },
+            ],
+        ));
+        all.extend(entries("o/r#3", &[admitted, merged]));
+        let metrics = Metrics::of(&all, 0, 20000);
+        assert!(metrics.rounds[2].followed.is_none());
+        let total = metrics.total;
+        assert_eq!((total.followed, total.reverted, total.repaired), (2, 1, 1));
+        let rows: Vec<_> = metrics
+            .models
+            .iter()
+            .map(|m| (m.model.as_str(), m.role, m.followed, m.reverted, m.repaired))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("early", Role::Reviewer, 0, 0, 0),
+                ("same", Role::Writer, 1, 0, 1),
+                ("same", Role::Reviewer, 1, 0, 1),
+            ]
+        );
     }
 
     #[test]
