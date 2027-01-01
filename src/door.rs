@@ -192,10 +192,12 @@ impl Desk {
                 })
             })
             .and_then(|answer| {
-                let field = |name| answer.headers().get(name).and_then(|value| value.to_str().ok());
-                let sized = match field(header::TRANSFER_ENCODING) {
-                    Some(how) => how.eq_ignore_ascii_case("chunked"),
-                    None => field(header::CONTENT_LENGTH).is_some_and(|length| length.parse::<u64>().is_ok()),
+                let fields = |name| answer.headers().get_all(name).iter().map(HeaderValue::as_bytes);
+                let sized = if answer.headers().contains_key(header::TRANSFER_ENCODING) {
+                    fields(header::TRANSFER_ENCODING).all(|how| how.eq_ignore_ascii_case(b"chunked"))
+                } else {
+                    fields(header::CONTENT_LENGTH)
+                        .any(|length| str::from_utf8(length).is_ok_and(|length| length.parse::<u64>().is_ok()))
                 };
                 if sized || [StatusCode::NO_CONTENT, StatusCode::NOT_MODIFIED].contains(&answer.status()) {
                     return Ok(answer);
@@ -554,6 +556,7 @@ mod tests {
             "",
             "Transfer-Encoding: gzip\r\n",
             "Transfer-Encoding: chunked, gzip\r\n",
+            "Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n",
         ] {
             let (door, _heard) = router(move |stream| {
                 write!(stream, "HTTP/1.1 200 OK\r\n{field}\r\none\n").unwrap();
