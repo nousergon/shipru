@@ -210,7 +210,7 @@ pub struct Item {
     pub asked: bool,
     /// The pull request for which the operator's own program has the verdict on `head`.
     pub told: Option<u64>,
-    /// Permanent refusals survive a new request for the same commit and pull request.
+    /// The operator's refusals stand until a reviewer gives a new verdict.
     refusals: Vec<(String, u64, String)>,
     /// How often the newest code was merged in after a review.
     pub caught_up: u32,
@@ -449,6 +449,7 @@ impl Item {
             }
             (Stage::Reviewing, Event::Approved { head, by }) if same_head(head) => Ok(Self {
                 review: Some(Review::By(by.clone())),
+                refusals: vec![],
                 turned_down: vec![],
                 ..to(Stage::Landing)
             }),
@@ -497,6 +498,7 @@ impl Item {
                 findings: Some(detail.clone()),
                 turned_down: turned_down(detail, agent),
                 review: agent.clone().map(Review::By),
+                refusals: vec![],
                 ..to(Stage::Landing)
             }),
             (Stage::Reviewing, Event::BaseDeclined) if item.off_default => Ok(to(Stage::Stopped)),
