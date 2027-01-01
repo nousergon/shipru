@@ -1155,11 +1155,12 @@ fn a_corrected_base_branch_gets_its_review() {
     let mut again = offer("p1", "1");
     again.base_change = Some("B5".into());
     setup.world.state().offer = Some(again);
+    setup.world.state().refusal = Some("Unknown writer".into());
     setup.drive();
     let state = setup.world.state();
-    assert_eq!(state.told.len(), 1);
+    assert_eq!(state.told.len(), 2);
     assert_eq!(state.comments.len(), 3);
-    assert!(state.comments[2].contains("No such check"));
+    assert!(state.comments[2].contains("Unknown writer"));
 }
 
 #[test]
