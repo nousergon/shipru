@@ -1028,6 +1028,157 @@ fn an_issue_that_changes_the_wrong_repository() {
     assert!(from("Repo: o/unknown").is_empty());
 }
 
+#[test]
+fn a_bad_repo_line_waits_in_silence_or_is_told_twice_after_a_failed_delete() {
+    let mut node = issue(user("owner"), json!([]), &[]);
+    node["body"] = json!("Repo: o/other. Parent: o/plan#1.");
+    let current = Arc::new(Mutex::new(node));
+    let shared = Arc::clone(&current);
+    let comments = Mutex::new(Vec::<Value>::new());
+    let failed = Cell::new(false);
+    let delete = "DELETE /repos/o/r/issues/7/labels/ready";
+    let setup = Setup::new(
+        SignIn::Token("t".into()),
+        Box::new(move |what, body| match what {
+            "POST /graphql" => {
+                let node = shared.lock().unwrap();
+                if body["variables"]["number"] == 7 {
+                    return (200, json!({"data": {"repository": {}, "tracker": {"issue": *node}}}));
+                }
+                let issues = json!({"nodes": [*node], "pageInfo": {"hasNextPage": false, "endCursor": null}});
+                (200, json!({"data": {"repository": {"issues": issues}}}))
+            }
+            "GET /repos/o/r/issues/7/comments?per_page=100&page=1" => (200, json!(*comments.lock().unwrap())),
+            "POST /repos/o/r/issues/7/comments" => {
+                comments.lock().unwrap().push(body.clone());
+                (201, body.clone())
+            }
+            path if path == delete && !failed.replace(true) => (503, json!({})),
+            path if path == delete => {
+                shared.lock().unwrap()["labels"]["nodes"] = json!([]);
+                (200, json!([]))
+            }
+            _ => (404, json!({})),
+        }),
+    );
+    let github = &setup.github;
+    let post = "POST /repos/o/r/issues/7/comments";
+    assert!(github.ready("o/r").unwrap().is_empty());
+    assert!(!github.issue(&id()).unwrap().open);
+    assert!(setup.requests(post).is_empty());
+    assert!(setup.requests(delete).is_empty());
+
+    assert_eq!(
+        github.ready_for_work("o/other", &|_| panic!()).unwrap()[0].0.repo(),
+        "o/other"
+    );
+    let faults = Cell::new(0);
+    let poll = || github.ready_for_work("o/r", &|_| faults.set(faults.get() + 1)).unwrap();
+    let log = setup._folder.path().join("log");
+    tracing::subscriber::with_default(shipru::log::json(fs::File::create(&log).unwrap()), || {
+        assert!(poll().is_empty());
+        assert_eq!(faults.get(), 1);
+        assert!(poll().is_empty());
+    });
+    assert_eq!(faults.get(), 1);
+    assert_eq!(current.lock().unwrap()["labels"]["nodes"], json!([]));
+
+    let mut fixed = issue(user("owner"), json!([]), &[]);
+    fixed["timelineItems"]["nodes"][0]["id"] = json!("L2");
+    fixed["body"] = json!("Repo: o/other\nParent: o/plan#1.");
+    *current.lock().unwrap() = fixed;
+    assert_eq!(poll()[0].0.repo(), "o/other");
+    current.lock().unwrap()["body"] = json!("Fix it");
+    assert_eq!(poll()[0].0, id());
+
+    assert_eq!(setup.requests(delete).len(), 2);
+    let comments = setup.requests(post);
+    assert_eq!(comments.len(), 1);
+    let text = comments[0]["body"].as_str().unwrap();
+    assert!(text.starts_with(
+        "Shipru stopped because the line `Repo:` names no repository it works in. \
+        Write only `Repo: owner/name` on that line.\n\nTo retry, add the ready label again once it has come off."
+    ));
+    let log = fs::read_to_string(log).unwrap();
+    assert_eq!(log.matches("names no repository").count(), 1);
+    assert!(log.contains(r#""issue":7"#));
+    assert!(!log.contains("Parent") && !text.contains("Parent"));
+}
+
+#[test]
+fn linear_loses_the_ready_label_before_the_comment_or_keeps_it_afterwards() {
+    let issue = json!({
+        "id": "I7", "number": 7, "title": "t", "description": "Repo: o/unknown",
+        "createdAt": "2026-01-02T00:00:00.000Z", "state": {"type": "started"},
+        "labels": {"nodes": [{"id": "other", "name": "easy"}, {"id": "R", "name": "Ready"}]},
+        "inverseRelations": {"nodes": []},
+        "history": {"nodes": [], "pageInfo": {"hasNextPage": false, "endCursor": null}},
+    });
+    let looked = Cell::new(false);
+    let tried = Cell::new(false);
+    let removed = Cell::new(false);
+    let comment = Mutex::new(Value::Null);
+    let linear = Setup::new(
+        SignIn::Token(String::new()),
+        Box::new(move |_, body| {
+            let query = body["query"].as_str().unwrap();
+            let mut posted = comment.lock().unwrap();
+            let data = if query.contains("commentCreate") {
+                let success = tried.replace(true);
+                if success {
+                    *posted = body["variables"]["comment"]["id"].clone();
+                }
+                json!({"commentCreate": {"success": success}})
+            } else if query.contains("issueRemoveLabel") {
+                json!({"issueRemoveLabel": {"success": removed.replace(true)}})
+            } else if query.contains("comments(") {
+                let nodes = if !looked.replace(true) {
+                    json!([{}])
+                } else if posted.is_null() {
+                    json!([])
+                } else {
+                    json!([{"id": *posted}])
+                };
+                json!({"comments": {"nodes": nodes}})
+            } else {
+                json!({"issues": {"nodes": [issue], "pageInfo": {"hasNextPage": false, "endCursor": null}}})
+            };
+            (200, json!({"data": data}))
+        }),
+    );
+    let address = format!("http://{}", linear.server.server_addr());
+    let source = Linear::new(&address, "k".into(), &[("ENG".into(), "o/r".into())].into());
+    let mut setup = Setup::with(Value::Null, json!([]));
+    setup.github.listen_to(source, vec![]);
+    let github = &setup.github;
+    let faults = Cell::new(0);
+    let poll = || {
+        github
+            .ready_for_work("linear.app/eng", &|_| faults.set(faults.get() + 1))
+            .unwrap()
+    };
+    // Incomplete lookup, refused comment, refused removal, then just the removal again.
+    for expected in [1, 2, 3, 3] {
+        assert!(poll().is_empty());
+        assert_eq!(faults.get(), expected);
+    }
+
+    let asked = linear.requests("POST /graphql");
+    let mutations: Vec<_> = asked
+        .iter()
+        .filter(|q| q["query"].as_str().unwrap().trim_start().starts_with("mutation"))
+        .map(|q| &q["variables"])
+        .collect();
+    let [first, second, failed, retried] = mutations.as_slice() else {
+        panic!()
+    };
+    assert_eq!(first["comment"]["issueId"], "ENG-7");
+    assert_eq!(first, second);
+    assert_eq!(**failed, json!({"id": "ENG-7", "labelId": "R"}));
+    assert_eq!(failed, retried);
+    assert!(setup.asked.lock().unwrap().is_empty());
+}
+
 /// ENG-7 of Linear, whose code is in `o/r`, and Linear itself. It was made on day 2, with its label.
 /// Its history comes in two parts, and only the second tells what `history` says.
 fn in_linear(history: Value, state: &'static str, blocker: &'static str) -> (Setup, Setup) {
@@ -1046,7 +1197,7 @@ fn in_linear(history: Value, state: &'static str, blocker: &'static str) -> (Set
     let linear = Setup::new(
         SignIn::Token(String::new()),
         Box::new(move |_, _| {
-            let data = json!({ "issues": issues, "issue": rest, "comments": { "nodes": [] }, "teams": { "nodes": [{ "key": "ENG" }] } });
+            let data = json!({ "issues": issues, "issue": rest, "commentCreate": {"success": true}, "comments": { "nodes": [] }, "teams": { "nodes": [{ "key": "ENG" }] } });
             (200, json!({ "data": data }))
         }),
     );

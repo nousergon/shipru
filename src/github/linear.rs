@@ -24,7 +24,7 @@ query($filter: IssueFilter!, $after: String) {
       id number title description createdAt
       state { type }
       creator { email }
-      labels(first: 50) { nodes { name } }
+      labels(first: 50) { nodes { id name } }
       inverseRelations(first: 50) { nodes { type issue { state { type } } } }
       history(first: 50) { ...entries }
     }
@@ -52,6 +52,9 @@ query($filter: CommentFilter!) { comments(filter: $filter, first: 1) { nodes { i
 
 const COMMENT: &str = "
 mutation($comment: CommentCreateInput!) { commentCreate(input: $comment) { success } }";
+
+const REMOVE_LABEL: &str = "
+mutation($id: String!, $labelId: String!) { issueRemoveLabel(id: $id, labelId: $labelId) { success } }";
 
 /// The states of an issue that nobody works on any more.
 const OVER: [&str; 3] = ["completed", "canceled", "duplicate"];
@@ -145,15 +148,35 @@ impl Linear {
     }
 
     pub(super) fn has_comment(&self, id: &ItemId, mark: &str) -> Result<bool, Trouble> {
-        let answer = self.ask(COMMENTS, &json!({ "filter": { "id": { "eq": name(id, mark) } } }))?;
-        Ok(answer["comments"]["nodes"]
-            .as_array()
-            .is_some_and(|found| !found.is_empty()))
+        let expected = name(id, mark);
+        let answer = self.ask(COMMENTS, &json!({ "filter": { "id": { "eq": expected } } }))?;
+        match answer["comments"]["nodes"].as_array().map(Vec::as_slice) {
+            Some([]) => Ok(false),
+            Some([comment]) if comment["id"] == expected => Ok(true),
+            _ => Err(trouble(Ours::Unreachable, "Linear returned incomplete comments".into())),
+        }
     }
 
     pub(super) fn comment(&self, id: &ItemId, mark: &str, text: &str) -> Result<(), Trouble> {
         let comment = json!({ "id": name(id, mark), "issueId": id.issue(), "body": text });
-        self.ask(COMMENT, &json!({ "comment": comment })).map(drop)
+        let answer = self.ask(COMMENT, &json!({ "comment": comment }))?;
+        if answer["commentCreate"]["success"] != true {
+            return Err(trouble(Ours::Refused, "Linear did not post the comment".into()));
+        }
+        Ok(())
+    }
+
+    pub(super) fn remove_label(&self, id: &ItemId, labels: &Nodes<Name>, ready: &str) -> Result<(), Trouble> {
+        let label = labels.nodes.iter().find(|label| label.name.eq_ignore_ascii_case(ready));
+        let label = label
+            .and_then(|label| label.id.as_deref())
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| trouble(Ours::Unreachable, "Linear returned no label id".into()))?;
+        let answer = self.ask(REMOVE_LABEL, &json!({ "id": id.issue(), "labelId": label }))?;
+        if answer["issueRemoveLabel"]["success"] != true {
+            return Err(trouble(Ours::Refused, "Linear did not remove the label".into()));
+        }
+        Ok(())
     }
 
     fn ask(&self, query: &str, variables: &Value) -> Result<Value, Trouble> {
@@ -270,11 +293,14 @@ impl From<Node> for IssueNode {
         };
         let mut happened = vec![];
         // An issue may be made with its labels, and then no entry of its history tells of them.
-        for Name { name } in &node.labels.nodes {
+        for Name { name, .. } in &node.labels.nodes {
             let by = node.creator.as_ref().map(|by| User {
                 email: by.email.clone(),
             });
-            let label = Name { name: name.clone() };
+            let label = Name {
+                id: None,
+                name: name.clone(),
+            };
             happened.push(labelled(node.id.clone(), node.created_at.clone(), label, actor(by)));
         }
         let mut edits = vec![];
