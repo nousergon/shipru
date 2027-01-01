@@ -146,6 +146,12 @@ enum Command {
     ///
     /// Each row gives the code repository, commit and writer family for reviewer eligibility.
     CompareManifest { sample: PathBuf },
+    /// Score completed reviews against the fixed sample, including each pair's shared changes.
+    ///
+    /// Supply a JSON array with repo, commit, reviewer, reviewer_family, known_fault
+    /// (found, missed, unknown or none for clean changes) and findings (an array of
+    /// false_alarm or unknown for other findings). Omit unfinished reviews.
+    CompareScore { sample: PathBuf, assessments: PathBuf },
     /// Print whether the candidate edits lines still credited to the original on the default branch
     RepairOverlap {
         bare_repo: PathBuf,
@@ -185,6 +191,14 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
             .map_err(|_| "can't write manifest")?;
         return Ok(());
     }
+    if let Command::CompareScore { sample, assessments } = &cli.command {
+        let report = compare::score(sample, assessments)?;
+        io::stdout()
+            .lock()
+            .write_all(&report)
+            .map_err(|_| "can't write scores")?;
+        return Ok(());
+    }
     if let Command::RepairOverlap {
         bare_repo,
         original,
@@ -206,6 +220,7 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
         | Command::Init { .. }
         | Command::CompareSample { .. }
         | Command::CompareManifest { .. }
+        | Command::CompareScore { .. }
         | Command::RepairOverlap { .. } => {}
         Command::Scan => scan(&config)?,
         Command::Run => work(&config, &ledger)?,
