@@ -71,6 +71,8 @@ pub struct Heard {
     pub(crate) ended: bool,
     /// The agent's own name and version.
     pub program: Option<String>,
+    /// A tool call clears the message, but the model has still answered.
+    pub(crate) wrote: bool,
     /// The last message of its work.
     pub text: String,
     /// What it said to each further question.
@@ -361,6 +363,7 @@ impl Heard {
         match update {
             SessionUpdate::AgentMessageChunk(chunk) => {
                 if let ContentBlock::Text(text) = chunk.content {
+                    self.wrote |= !text.text.trim().is_empty();
                     self.message().push_str(&text.text);
                 }
             }
@@ -466,6 +469,19 @@ mod tests {
     use serde_json::json;
 
     use super::{Heard, interrupted, named, unpaid};
+
+    #[test]
+    fn a_tool_call_erases_the_only_sign_of_an_answer() {
+        let mut heard = Heard::default();
+        for update in [
+            json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"looking"}}),
+            json!({"sessionUpdate":"tool_call","toolCallId":"one","title":"read"}),
+        ] {
+            heard.note(serde_json::from_value(update).unwrap());
+        }
+        assert!(heard.text.is_empty());
+        assert!(heard.wrote);
+    }
 
     #[test]
     fn shutdown_during_a_further_question_loses_the_work_or_hides_the_cutoff() {

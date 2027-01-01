@@ -60,6 +60,8 @@ struct State {
     checks: Vec<Result<(), Failure>>,
     reviews: Vec<Result<Verdict, Failure>>,
     writes: Vec<Failure>,
+    wrote_text: bool,
+    output: Option<u64>,
     setup_failure: Option<Failure>,
     /// The writer says that there is nothing to change.
     already_done: bool,
@@ -436,6 +438,7 @@ impl Workshop for &World {
             if self.stop.remaining().is_zero() {
                 return Session {
                     work: Some(work(writer, Role::Writer)),
+                    wrote: false,
                     result: Err(ours(Ours::Interrupted)),
                 };
             }
@@ -447,6 +450,7 @@ impl Workshop for &World {
             if let Some(failure) = s.setup_failure.take() {
                 return Session {
                     work: None,
+                    wrote: false,
                     result: Err(failure),
                 };
             }
@@ -462,7 +466,15 @@ impl Workshop for &World {
                     failure.detail.push_str(&format!("\n\n{before}"));
                 }
                 return Session {
-                    work: Some(work(writer, Role::Writer)),
+                    work: Some(Work {
+                        tokens: s.output.map(|output| shipru_core::Tokens {
+                            input: 10,
+                            output,
+                            cached: 0,
+                        }),
+                        ..work(writer, Role::Writer)
+                    }),
+                    wrote: s.wrote_text,
                     result: Err(failure),
                 };
             }
@@ -473,6 +485,7 @@ impl Workshop for &World {
             }
             Session {
                 work: Some(work(writer, Role::Writer)),
+                wrote: true,
                 result: Ok(Change {
                     head: format!("c{}", s.drafts),
                     files: u32::from(!s.already_done),
@@ -496,6 +509,7 @@ impl Workshop for &World {
             s.offer = s.pushed.take().or(s.offer.take());
             Session {
                 work: Some(work(reviewer, Role::Reviewer)),
+                wrote: true,
                 result: s.reviews.pop().unwrap_or(Ok(Verdict::Pass)),
             }
         })
@@ -3877,37 +3891,47 @@ fn a_cheap_agent_writes_what_is_too_hard_for_it_or_a_used_up_plan_is_used_on() {
     assert!(setup.world.state().asked[0].starts_with("two"));
 }
 
+fn writers_after(what: Ours, wrote: bool, output: Option<u64>) -> Vec<String> {
+    let mut setup = Setup::new();
+    setup.settings.repos.push("acme/lib".into());
+    let other: ItemId = "acme/lib#1".parse().unwrap();
+    {
+        let mut state = setup.world.state();
+        let issue = state.issues[&id()].clone();
+        state.issues.insert(other.clone(), issue);
+        state.writes = vec![ours(what)];
+        state.wrote_text = wrote;
+        state.output = output;
+    }
+    let engine = setup.engine();
+    engine.admit().unwrap();
+    for item in [id(), id(), other] {
+        assert_eq!(engine.step(&item).unwrap(), Next::Again);
+        setup.world.state().wrote.clear();
+    }
+    setup
+        .world
+        .state()
+        .asked
+        .iter()
+        .map(|one| one.split(' ').next().unwrap().to_owned())
+        .collect()
+}
+
 #[test]
-fn an_agent_that_can_not_start_in_one_repository_rests_for_all() {
-    let next = |what| {
-        let mut setup = Setup::new();
-        setup.settings.repos.push("acme/lib".into());
-        let other: ItemId = "acme/lib#1".parse().unwrap();
-        let issue = setup.world.state().issues[&id()].clone();
-        setup.world.state().issues.insert(other.clone(), issue);
-        setup.world.state().writes = vec![ours(what)];
-        let engine = setup.engine();
-        engine.admit().unwrap();
-        while setup.world.state().asked.is_empty() {
-            engine.step(&id()).unwrap();
-        }
-        for item in [id(), other] {
-            // Nobody wrote anything in the other repository yet.
-            setup.world.state().wrote.clear();
-            let before = setup.world.state().asked.len();
-            while setup.world.state().asked.len() == before {
-                engine.step(&item).unwrap();
-            }
-        }
-        let asked = setup.world.state().asked.clone();
-        asked
-            .iter()
-            .map(|one| one.split(' ').next().unwrap().to_owned())
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(next(Ours::AgentStopped), ["one", "two", "one"]);
+fn a_dead_service_is_tried_again_in_every_repository() {
+    for output in [None, Some(0)] {
+        assert_eq!(writers_after(Ours::AgentStopped, false, output), ["one", "two", "two"]);
+    }
     // A refused sign-in is refused everywhere.
-    assert_eq!(next(Ours::Credential), ["one", "two", "two"]);
+    assert_eq!(writers_after(Ours::Credential, false, None), ["one", "two", "two"]);
+}
+
+#[test]
+fn one_projects_fault_stops_an_agent_everywhere() {
+    assert_eq!(writers_after(Ours::AgentStopped, true, None), ["one", "two", "one"]);
+    assert_eq!(writers_after(Ours::AgentStopped, false, Some(1)), ["one", "two", "one"]);
+    assert_eq!(writers_after(Ours::OutOfTime, false, None), ["one", "two", "one"]);
 }
 
 #[test]
