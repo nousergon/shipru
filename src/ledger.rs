@@ -674,3 +674,38 @@ fn a_child_starting_git_keeps_a_closed_ledger_locked() {
     drop(ledger);
     Ledger::open(&path).unwrap();
 }
+
+#[cfg(test)]
+#[test]
+fn a_refusal_with_blank_findings_or_rule_breaks_the_metrics_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shipru.db");
+    let mut ledger = Ledger::open(&path).unwrap();
+    let id = "o/r#1".parse().unwrap();
+    for event in [
+        serde_json::json!({"kind":"offered", "label":"1", "labels":[], "head":"a", "families":[]}),
+        serde_json::json!({
+            "kind":"worked", "role":"reviewer", "instructions":"hash", "took":1,
+            "agent":{"name":"a", "program":"p", "model":"strict", "family":"f"},
+            "notes":[
+                {"file":"a.rs", "line":1, "problem":"unclear", "rule":" \t"},
+                {"file":"a.rs", "line":2, "problem":"unused", "rule":"3b"}
+            ]
+        }),
+        serde_json::json!({
+            "kind":"failed", "fault":{"whose":"draft", "what":"review_findings"}, "detail":" ", "agent":"a"
+        }),
+    ] {
+        ledger.record(&id, &serde_json::from_value(event).unwrap()).unwrap();
+    }
+    let entries = Reader::open(&path).unwrap().entries().unwrap();
+    let metrics = serde_json::to_value(crate::metrics::Metrics::of(&entries, 0, u64::MAX)).unwrap();
+    let round = &metrics["rounds"][0];
+    let review = &round["reviews"][0];
+    assert_eq!(review["writer"], "");
+    assert_eq!(review["refused"], true);
+    assert_eq!(review.get("findings"), Some(&Value::Null));
+    let notes = &round["sessions"][0]["notes"];
+    assert_eq!(notes[0].get("rule"), Some(&Value::Null));
+    assert_eq!(notes[1]["rule"], "3b");
+}

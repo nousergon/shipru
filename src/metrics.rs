@@ -349,6 +349,10 @@ fn land_the_round_of(head: &str, rounds: &mut Vec<Round>) {
     }
 }
 
+fn nonblank(text: String) -> Option<String> {
+    (!text.trim().is_empty()).then_some(text)
+}
+
 impl Round {
     fn new(entry: &Entry, labels: &[String]) -> Self {
         Self {
@@ -420,9 +424,9 @@ impl Round {
             added: draft.map(|draft| draft.added),
             first: false,
             refused: findings.is_some(),
-            findings: findings.cloned(),
+            findings: findings.cloned().and_then(nonblank),
             began: draft.and_then(|draft| draft.began),
-            answers: draft.map(|draft| draft.answers.clone()),
+            answers: draft.map(|draft| draft.answers.clone()).and_then(nonblank),
         });
     }
 
@@ -512,7 +516,11 @@ impl Round {
             }
             Event::Worked(work) => {
                 self.judge = (work.role == Role::Reviewer).then(|| work.agent.model.clone());
-                self.sessions.push(work.clone());
+                let mut session = work.clone();
+                for note in &mut session.notes {
+                    note.rule = note.rule.take().and_then(nonblank);
+                }
+                self.sessions.push(session);
             }
             Event::Offered { .. } => self.judge = None,
             Event::Approved { .. } => self.verdict(entry, None),
@@ -527,8 +535,10 @@ impl Round {
                     at: entry.at,
                     stage: before.name(),
                     fault: *fault,
-                    agent: agent.clone(),
-                    said: (*fault == Fault::Draft(Draft::Empty)).then(|| detail.clone()),
+                    agent: agent.clone().and_then(nonblank),
+                    said: (*fault == Fault::Draft(Draft::Empty))
+                        .then(|| detail.clone())
+                        .and_then(nonblank),
                 });
             }
             Event::Stopped { why } => self.why = Some(*why),
@@ -1268,6 +1278,7 @@ mod tests {
             .map(|one| one.findings.as_deref())
             .collect();
         assert_eq!(said, [Some("a.rs:1: wrong"), None]);
+        assert_eq!(metrics.rounds[0].reviews[0].answers, None);
         // Which rules a writer had depends on when it began.
         let began: Vec<_> = metrics.rounds[0].reviews.iter().map(|one| one.began).collect();
         assert_eq!(metrics.rounds[0].began, Some(1000));
@@ -1276,7 +1287,7 @@ mod tests {
 
     #[test]
     fn a_writer_that_says_why_it_changes_nothing_is_only_counted() {
-        let events = [
+        let mut events = [
             Event::Admitted {
                 label: "1".into(),
                 labels: vec![],
@@ -1295,6 +1306,15 @@ mod tests {
         ];
         let metrics = Metrics::of(&entries("o/r#1", &events), 0, 9000);
         assert_eq!(metrics.rounds[0].failures[0].said.as_deref(), Some("no access"));
+
+        events[2] = Event::Failed {
+            fault: Fault::Draft(Draft::Empty),
+            detail: " \n".into(),
+            agent: Some(String::new()),
+        };
+        let metrics = Metrics::of(&entries("o/r#1", &events), 0, 9000);
+        let failure = &metrics.rounds[0].failures[0];
+        assert_eq!((&failure.said, &failure.agent), (&None, &None));
     }
 
     #[test]
