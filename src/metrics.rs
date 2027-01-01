@@ -78,7 +78,7 @@ pub struct Round {
     pub faults: Faults,
     /// What failed and in which stage, in order.
     pub failures: Vec<Failed>,
-    pub sessions: Vec<Work>,
+    pub sessions: Vec<Session>,
     /// Every review that ended with a verdict, in order.
     pub reviews: Vec<Reviewed>,
     /// Approved heads and reviewer models, narrowed to the merged head when it lands.
@@ -99,6 +99,14 @@ pub struct Round {
     /// Somebody sent it back to work: an earlier round had stopped, or an agent had begun in it.
     #[serde(skip)]
     again: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Session {
+    /// When the session ended, in milliseconds since 1970, UTC.
+    pub at: u64,
+    #[serde(flatten)]
+    pub work: Work,
 }
 
 /// One verdict on a draft.
@@ -487,10 +495,12 @@ impl Round {
                 answers,
             } => {
                 self.drafts += 1;
-                let mut writers = self.sessions.iter().rev().filter(|work| work.role == Role::Writer);
+                let writer = self.sessions.iter().rfind(|session| session.work.role == Role::Writer);
                 self.counts(Version {
                     head: head.clone(),
-                    model: writers.next().map(|work| work.agent.model.clone()).unwrap_or_default(),
+                    model: writer
+                        .map(|session| session.work.agent.model.clone())
+                        .unwrap_or_default(),
                     began: self.draft_began,
                     answers: answers.clone(),
                     files: *files,
@@ -512,7 +522,10 @@ impl Round {
             }
             Event::Worked(work) => {
                 self.judge = (work.role == Role::Reviewer).then(|| work.agent.model.clone());
-                self.sessions.push(work.clone());
+                self.sessions.push(Session {
+                    at: entry.at,
+                    work: work.clone(),
+                });
             }
             Event::Offered { .. } => self.judge = None,
             Event::Approved { .. } => self.verdict(entry, None),
@@ -751,7 +764,7 @@ fn total(rounds: &[Round], now: u64) -> Total {
     let mut total = Total::default();
     let mut waits = vec![];
     for round in rounds {
-        round.sessions.iter().for_each(|work| total.used.add(work));
+        round.sessions.iter().for_each(|session| total.used.add(&session.work));
         total.faults.ours += round.faults.ours;
         if round.offered {
             total.reviewed += u32::from(round.stage == Stage::Reviewed);
@@ -804,7 +817,7 @@ fn total(rounds: &[Round], now: u64) -> Total {
 fn models(rounds: &[Round]) -> Vec<Model> {
     let mut models: BTreeMap<(String, bool), Model> = BTreeMap::new();
     for round in rounds {
-        for work in &round.sessions {
+        for Session { work, .. } in &round.sessions {
             let model = &work.agent.model;
             if model.is_empty() {
                 continue;
@@ -903,6 +916,30 @@ mod tests {
             removed: 3,
             answers: String::new(),
         }
+    }
+
+    #[test]
+    fn the_day_of_a_sessions_cost_cant_be_told() {
+        let events = [
+            Event::Admitted {
+                label: "1".into(),
+                labels: vec![],
+            },
+            Event::Started {
+                writer: "a".into(),
+                wishes: 0,
+                digest: None,
+                anew: false,
+            },
+            work(Role::Writer, "a", Some(5)),
+            committed("a"),
+            Event::CheckPassed { head: "a".into() },
+            work(Role::Reviewer, "b", Some(1)),
+        ];
+        let json = serde_json::to_value(Metrics::of(&entries("o/r#1", &events), 0, 9000)).unwrap();
+        let sessions = &json["rounds"][0]["sessions"];
+        assert_eq!(sessions[0]["at"], 2000);
+        assert_eq!(sessions[1]["at"], 5000);
     }
 
     #[test]
