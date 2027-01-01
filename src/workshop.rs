@@ -1295,21 +1295,20 @@ impl<S: Source> Shop<S> {
         if let Some((router, price)) = &program.pi {
             let models = router.models(&env);
             let mut router = router.clone();
-            if let Some((name, key)) = router.key(&env) {
-                let open = match Door::open(&router.url, &key) {
-                    Ok(open) => open,
-                    Err(error) => return Session::failed(refused(error).into()),
-                };
-                for (_, value) in env.iter_mut().filter(|(variable, _)| *variable == name) {
-                    value.clone_from(&open.made_up);
-                }
-                // The router is the first of Pi's.
-                let direct = program.hosts.first();
-                hosts.retain(|host| Some(host) != direct);
-                hosts.push(open.host());
-                router.url.clone_from(&open.url);
-                door = Some(open);
-            }
+            let open = match Door::open(&router.url, router.key(&env)) {
+                Ok(open) => open,
+                Err(error) => return Session::failed(refused(error).into()),
+            };
+            // Its settings name this variable. Without a key for the router, Pi still needs one for Shipru.
+            let name = router.key_env.get_or_insert("SHIPRU_KEY".into()).clone();
+            env.retain(|(variable, _)| *variable != name);
+            env.push((name, open.made_up.clone()));
+            // The router is the first of Pi's.
+            let direct = program.hosts.first();
+            hosts.retain(|host| Some(host) != direct);
+            hosts.push(open.host());
+            router.url.clone_from(&open.url);
+            door = Some(open);
             for (path, text) in pi::files(&router, &program.family, &program.model, *price, models) {
                 if let Err(error) = room.put(Path::new(path), &text) {
                     return Session::failed(error.into());

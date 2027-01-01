@@ -42,10 +42,9 @@ impl Router {
         headers
     }
 
-    /// The name of the variable with its key, and the key.
-    pub fn key(&self, env: &[(String, String)]) -> Option<(String, String)> {
-        let found = |name: &String| env.iter().rev().find(|(variable, _)| variable == name).cloned();
-        self.key_env.as_ref().and_then(found)
+    pub fn key<'a>(&self, env: &'a [(String, String)]) -> Option<&'a str> {
+        let named = env.iter().rev().find(|(name, _)| Some(name) == self.key_env.as_ref());
+        named.map(|(_, key)| key.as_str())
     }
 
     fn request(&self, env: &[(String, String)]) -> Option<ureq::RequestBuilder<ureq::typestate::WithoutBody>> {
@@ -61,7 +60,7 @@ impl Router {
             .max_redirects(0)
             .build();
         if self.key_env.is_some() {
-            request = request.header("Authorization", format!("Bearer {}", self.key(env)?.1));
+            request = request.header("Authorization", format!("Bearer {}", self.key(env)?));
         }
         for (name, value) in &self.headers() {
             let value = match value.strip_prefix('$') {
