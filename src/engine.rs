@@ -27,6 +27,7 @@ use crate::{
     git::WEEK,
     ledger::{self, Ledger, Rival, Waiting},
     log,
+    switches::{Roster, Switches},
 };
 
 /// How often one change is brought up to date and reviewed again. Few ever need three.
@@ -345,6 +346,8 @@ pub struct Settings {
     pub land: Vec<String>,
     /// Items worked on at the same time.
     pub parallel: usize,
+    /// What may be changed while it runs.
+    pub switches: Option<Switches>,
     /// Places beside those that only review what others offer: whoever waits for that shouldn't wait for a draft to end.
     pub reviews: usize,
 }
@@ -491,6 +494,8 @@ pub struct Engine<H, W> {
     /// The labels of all that waits, by place, each from the last look that worked: a new priority counts at once.
     labels: Mutex<Labels>,
     counted: Mutex<Counted>,
+    /// What the switches said last, so that only a change is told.
+    switched: Mutex<String>,
 }
 
 #[derive(Default)]
@@ -537,6 +542,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             holds: Mutex::default(),
             labels: Mutex::default(),
             counted: Mutex::default(),
+            switched: Mutex::default(),
         }
     }
 
@@ -549,12 +555,16 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         }
         let queue = Queue::default();
         std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..self.settings.reviews + self.settings.parallel.max(1))
+            let most = self
+                .settings
+                .switches
+                .as_ref()
+                .map_or(0, |switches| switches.allowed.parallel);
+            let workers: Vec<_> = (0..self.settings.reviews + self.settings.parallel.max(most).max(1))
                 .map(|place| {
                     let queue = &queue;
                     log::spawn(scope, move || {
-                        self.work(queue, place < self.settings.reviews, stop)
-                            .inspect_err(|_| stop.fail())
+                        self.work(queue, place, stop).inspect_err(|_| stop.fail())
                     })
                 })
                 .collect();
@@ -592,8 +602,13 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         })
     }
 
-    fn work(&self, queue: &Queue, only_offers: bool, stop: &Shutdown) -> Result<(), ledger::Error> {
+    fn work(&self, queue: &Queue, place: usize, stop: &Shutdown) -> Result<(), ledger::Error> {
+        let only_offers = place < self.settings.reviews;
         while !stop.stopping() {
+            if place >= self.settings.reviews + self.roster().0.parallel.max(1) {
+                queue.wait(stop, Duration::from_secs(1));
+                continue;
+            }
             let unfinished = self.ledger().unfinished()?;
             let Some((id, missing)) = queue.take(self.in_order(unfinished, only_offers), Instant::now()) else {
                 queue.wait(stop, Duration::from_secs(1));
@@ -1489,21 +1504,28 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         let wrote = self.workshop.writers(id)?;
         let before = self.barred(&wrote);
         let skips = self.skips_review(issue);
-        let usable = |writer: &&Agent| {
+        let (roster, chosen) = self.roster();
+        let usable = |roster: &Roster, writer: &Agent| {
             (labels_known || writer.not_for.is_empty())
                 && !writer.not_for.iter().any(|label| issue.labels.contains(label))
                 && (skips == Some(Unreviewed::Off)
                     || skips == Some(Unreviewed::Label) && self.excused(&wrote, Some(&writer.name))
                     || before.as_ref().is_some_and(|before| {
                         let all = [&before[..], std::slice::from_ref(&writer.family)].concat();
-                        self.reviewers(&all).next().is_some()
+                        self.reviewers(roster, &all).next().is_some()
                     }))
         };
-        let mut writers: Vec<_> = self.settings.writers.iter().filter(usable).collect();
+        let mut writers: Vec<_> = roster.write.iter().filter(|writer| usable(&roster, writer)).collect();
         if writers.is_empty() {
+            // Who is switched off for now may be back.
+            let off = self.switched_off(chosen);
+            if off.is_some_and(|all| all.write.iter().any(|writer| usable(all, writer))) {
+                return Ok(Next::Later);
+            }
             return self.stop(id, item, StopReason::NoAgent);
         }
-        if let Some(choice) = &self.settings.choice
+        // An order that a person chose stays.
+        if let Some(choice) = self.settings.choice.as_ref().filter(|_| !chosen)
             && let Err(error) = choice.sort(&mut writers, &issue.labels)
         {
             warn!(%error, "the results of shipru compare can't be read");
@@ -1635,7 +1657,8 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         let mut waiting = false;
         let mut ruled_out = false;
         let mut needs_public = false;
-        let mut left = self.reviewers(&families).filter(|agent| !judged(agent));
+        let (roster, chosen) = self.roster();
+        let mut left = self.reviewers(&roster, &families).filter(|agent| !judged(agent));
         let Some((reviewer, allowance)) = left.find_map(|agent| {
             let failure = item.no_verdict.get(&agent.name);
             if failure.is_some_and(|&(_, count)| count >= 2) {
@@ -1655,6 +1678,13 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 Err(Skip::Unavailable) => None,
             }
         }) else {
+            // A reviewer that is switched off for now may be back.
+            let off = self.switched_off(chosen).filter(|_| !waiting);
+            let fit =
+                |agent: &Agent| !judged(agent) && item.no_verdict.get(&agent.name).is_none_or(|&(_, count)| count < 2);
+            if off.is_some_and(|all| self.reviewers(all, &families).any(fit)) {
+                return Ok(Next::Later);
+            }
             // Limits alone never stop a review. Once a reviewer is ruled out, give the others a day to begin.
             if waiting && (needs_public || !ruled_out || item.last_review.is_none_or(|at| since(at) < DAY)) {
                 return Ok(Next::Later);
@@ -1870,11 +1900,48 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             .is_none_or(|allowed| wrote.iter().chain(next).all(|name| allowed.contains(name)))
     }
 
+    /// Who works at this moment, and whether a person chose that. A choice that is wrong counts as none.
+    fn roster(&self) -> (Roster, bool) {
+        let settings = Roster {
+            write: self.settings.writers.clone(),
+            review: self.settings.reviewers.clone(),
+            parallel: self.settings.parallel,
+        };
+        let Some(switches) = &self.settings.switches else {
+            return (settings, false);
+        };
+        let choice = switches.choose(&settings, SystemTime::now());
+        let said = match &choice {
+            Ok(Some(chosen)) => format!("{:?}", chosen.names()),
+            Ok(None) => String::new(),
+            Err(why) => why.clone(),
+        };
+        let mut told = lock(&self.switched);
+        if *told != said {
+            match &choice {
+                Ok(Some(chosen)) => info!(roster = ?chosen.names(), "the switches changed who works"),
+                Ok(None) => info!("no switch is set, so the settings decide who works"),
+                Err(why) => warn!(%why, "the file with the switches is wrong, so the settings decide who works"),
+            }
+            *told = said;
+        }
+        match choice {
+            Ok(Some(chosen)) => (chosen, true),
+            _ => (settings, false),
+        }
+    }
+
+    /// Everyone who could be switched on, if somebody chose who works now.
+    fn switched_off(&self, chosen: bool) -> Option<&Roster> {
+        let switches = self.settings.switches.as_ref().filter(|_| chosen)?;
+        Some(&switches.allowed)
+    }
+
     /// Who may review what models of these families wrote.
-    fn reviewers<'a>(&'a self, families: &'a [String]) -> impl Iterator<Item = &'a Agent> {
+    fn reviewers<'a>(&'a self, roster: &'a Roster, families: &'a [String]) -> impl Iterator<Item = &'a Agent> {
         let any = self.settings.review_by == ReviewBy::Any;
-        self.settings
-            .reviewers
+        roster
+            .review
             .iter()
             .filter(move |agent| any || !families.contains(&agent.family))
     }
@@ -1903,7 +1970,14 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
     }
 
     fn family(&self, name: &str) -> Option<&String> {
-        let mut agents = self.settings.writers.iter().chain(&self.settings.reviewers);
+        let others = self.settings.switches.iter().map(|switches| &switches.allowed);
+        let others = others.flat_map(|all| all.write.iter().chain(&all.review));
+        let mut agents = self
+            .settings
+            .writers
+            .iter()
+            .chain(&self.settings.reviewers)
+            .chain(others);
         agents.find(|agent| agent.name == name).map(|agent| &agent.family)
     }
 
@@ -2015,7 +2089,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 if left == 0 || left < used.dearest {
                     return Err(Skip::Unavailable);
                 }
-                let others = self.settings.parallel.saturating_sub(*sessions).max(1);
+                let others = self.roster().0.parallel.saturating_sub(*sessions).max(1);
                 let budget = (left / others as u64).max(used.dearest).max(1);
                 *sessions += 1;
                 *sum += budget;

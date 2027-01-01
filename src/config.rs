@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use serde::Deserialize;
@@ -27,6 +27,7 @@ use crate::{
     installed,
     pi::{self, Price},
     sandbox::Host,
+    switches::{self, Roster, Switches},
     workshop::{Install, Limits, Program, Project, RepeatReviews, Shop, SignInFile},
 };
 
@@ -85,7 +86,7 @@ pub struct Config {
     /// Where Shipru keeps its ledger and its copies of the code.
     /// Has to be said, because a new version that looked in another place would start with an empty record.
     pub folder: PathBuf,
-    /// A file with `router`, `agents` and `roles`, so that one short file says which models work, and in which order.
+    /// A file with `router`, `agents`, `roles` and `switches`, so that one short file says which models work, and in which order.
     /// It stands beside this one, and in a repository only a person may merge a change to it.
     models_file: Option<String>,
     /// The variable with a web address to tell when a person is needed. It can be a Slack webhook.
@@ -99,6 +100,7 @@ pub struct Config {
     router: Option<pi::Router>,
     agents: BTreeMap<String, AgentSettings>,
     roles: Roles,
+    switches: Option<SwitchSettings>,
     #[serde(default)]
     limits: LimitSettings,
     #[serde(default)]
@@ -252,6 +254,19 @@ struct Roles {
     rules_file: Option<PathBuf>,
 }
 
+/// What another program, such as a console, may change while Shipru runs.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SwitchSettings {
+    /// Where that program writes its choice. Nothing that Shipru runs may write there.
+    file: PathBuf,
+    /// Everyone it may choose to write, and to review. Without a list, those in `roles`.
+    write: Option<Vec<String>>,
+    review: Option<Vec<String>>,
+    /// The most issues at once that it may choose. Without it, `limits.parallel`.
+    parallel: Option<usize>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 struct LimitSettings {
@@ -323,7 +338,7 @@ impl AgentSettings {
 }
 
 /// What `models_file` may hold, besides tables for other programs, whose names begin with `x-`.
-const MODELS: [&str; 3] = ["router", "agents", "roles"];
+const MODELS: [&str; 4] = ["router", "agents", "roles", "switches"];
 
 /// The name of a file that decides for Shipru. It becomes a pattern for git, and what it names is what a person has to merge.
 /// `None` if it would fit something else.
@@ -426,9 +441,30 @@ impl Config {
         if config.roles.write.is_empty() {
             return Err(wrong("roles.write names no agent"));
         }
+        let allowed = config.switches.as_ref().and_then(|switches| switches.write.as_ref());
         for name in config.roles.unreviewed_writers.iter().flatten() {
-            if name == UNKNOWN || !config.roles.write.contains(name) {
+            if name == UNKNOWN || !allowed.unwrap_or(&config.roles.write).contains(name) {
                 return Err(wrong("roles.unreviewed_writers may name only agents in roles.write"));
+            }
+        }
+        if let Some(switches) = &config.switches {
+            if !switches.file.is_absolute() {
+                return Err(wrong("switches.file needs a whole path, from the root on"));
+            }
+            for (part, allowed, default) in [
+                ("write", &switches.write, &config.roles.write),
+                ("review", &switches.review, &config.roles.review),
+            ] {
+                let allowed = allowed.as_ref().unwrap_or(default);
+                for name in allowed {
+                    config.agent(name)?;
+                }
+                if !default.iter().all(|name| allowed.contains(name)) {
+                    return Err(wrong(format!("switches.{part} has to name everyone in roles.{part}")));
+                }
+            }
+            if switches.parallel.is_some_and(|most| most < config.limits.parallel) {
+                return Err(wrong("switches.parallel can't be less than limits.parallel"));
             }
         }
         if config.roles.review.is_empty() && config.roles.review_by != ReviewBy::Off {
@@ -626,6 +662,31 @@ impl Config {
         }
     }
 
+    fn switches(&self) -> Result<Option<Switches>, Error> {
+        let Some(switches) = &self.switches else {
+            return Ok(None);
+        };
+        Ok(Some(Switches {
+            file: switches.file.clone(),
+            allowed: Roster {
+                write: self.writers(switches.write.as_deref().unwrap_or_default())?,
+                review: self.with_limits(switches.review.as_ref().unwrap_or(&self.roles.review))?,
+                parallel: switches.parallel.unwrap_or(self.limits.parallel),
+            },
+        }))
+    }
+
+    /// For a console: what the switches may choose, and who works now.
+    pub fn who_works(&self) -> Result<Option<switches::Report>, Error> {
+        let settings = Roster {
+            write: self.writers(&[])?,
+            review: self.with_limits(&self.roles.review)?,
+            parallel: self.limits.parallel,
+        };
+        let report = |switches: Switches| switches.report(&settings, SystemTime::now());
+        Ok(self.switches()?.map(report))
+    }
+
     pub fn settings(&self) -> Result<Settings, Error> {
         Ok(Settings {
             priority_labels: self.priority_labels.clone(),
@@ -648,13 +709,19 @@ impl Config {
             pause_file: self.pause_file(),
             land: self.lands().map(str::to_lowercase).collect(),
             parallel: self.limits.parallel,
+            switches: self.switches()?,
             reviews: self.limits.reviews,
         })
     }
 
     /// The agents that write or review.
     pub fn with_a_role(&self) -> Vec<String> {
+        let more = self
+            .switches
+            .iter()
+            .flat_map(|switches| [&switches.write, &switches.review]);
         let mut names = [self.roles.write.as_slice(), &self.roles.review].concat();
+        names.extend(more.flatten().flatten().cloned());
         names.sort();
         names.dedup();
         names

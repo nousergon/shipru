@@ -47,6 +47,8 @@ After a refusal, the reviewer reads the whole change by default, or with `repeat
 
 More: [retries, bots, reviews, merging and Linear](docs/github.md).
 
+To change who works without a restart, name a file under `[switches]` in the settings. Another program, such as a console with its own sign-in, writes there which of the allowed agents write and review, in which order, and how many issues Shipru takes at once, until a time if you want. Nobody reviews that choice, so let only that program write there, and never Shipru or its agents. [shipru.example.toml](shipru.example.toml) shows the form.
+
 ## Commands
 
 | Command         | What it does                                                                    |
