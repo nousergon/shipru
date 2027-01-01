@@ -1335,9 +1335,35 @@ fn private(path: &Path, text: &str) -> io::Result<()> {
 /// Deletes a folder, if it is there.
 fn gone(folder: &Path) -> io::Result<()> {
     match fs::remove_dir_all(folder) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            writable(rustix::fs::CWD, folder)?;
+            fs::remove_dir_all(folder)
+        }
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }
+}
+
+/// Go leaves module folders read-only. Open each folder relative to its parent so even
+/// a link put in its place while we walk cannot change permissions outside the room.
+fn writable(parent: impl std::os::fd::AsFd, name: impl rustix::path::Arg) -> io::Result<()> {
+    use rustix::fs::{Dir, FileType, Mode, OFlags, fchmod, openat};
+
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let folder = match openat(parent, name, flags, Mode::empty()) {
+        // Some filesystems don't report the type in a directory listing.
+        Err(rustix::io::Errno::NOTDIR) => return Ok(()),
+        result => result?,
+    };
+    fchmod(&folder, Mode::RWXU)?;
+    for entry in Dir::read_from(&folder)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name != c"." && name != c".." && matches!(entry.file_type(), FileType::Directory | FileType::Unknown) {
+            writable(&folder, name)?;
+        }
+    }
+    Ok(())
 }
 
 /// The folders in a folder, without links to others. None if it isn't there.
@@ -1773,6 +1799,26 @@ fn claude_loses_the_projects_headers_or_sends_a_stale_parent() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_read_only_go_module_stops_the_next_start() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let rooms = dir.path().join("rooms");
+        let module = rooms.join("old/go/module");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&module).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(module.join("go.mod"), "").unwrap();
+        symlink(&outside, module.join("link")).unwrap();
+        for path in [&module, &outside] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        gone(&rooms).unwrap();
+        assert!(!rooms.exists());
+        assert!(outside.metadata().unwrap().permissions().readonly());
+    }
 
     #[test]
     fn the_writer_misses_what_the_reviewer_looks_for() {
