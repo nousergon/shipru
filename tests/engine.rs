@@ -1390,6 +1390,23 @@ fn a_repair_by_another_family_leaves_nobody_to_review_it() {
     }
 }
 
+#[test]
+fn another_family_repairs_what_nobody_can_read_then() {
+    let setup = Setup::new();
+    setup.world.state().reviews = vec![fail("wrong")];
+    setup.until_drafted();
+    setup.world.state().resting = vec!["one".into(), "three".into()];
+    setup.drive();
+    assert_eq!(setup.world.state().wrote, ["one"]);
+    assert_eq!(setup.item().stage, Stage::Ready);
+
+    setup.world.state().resting = vec!["one".into()];
+    setup.drive();
+    let state = setup.world.state();
+    assert_eq!(state.wrote, ["one", "two"]);
+    assert!(state.asked[3].starts_with("three reviews"), "{:?}", state.asked);
+}
+
 fn fail(problem: &str) -> Result<Verdict, Failure> {
     Ok(Verdict::Fail {
         findings: vec![Finding {
