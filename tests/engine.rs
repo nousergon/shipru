@@ -10,6 +10,7 @@ use std::{
 
 use shipru::{
     alert::Alerts,
+    compare::Choice,
     engine::{
         Agent, Blocked, Change, Delivery, Engine, Failure, Hub, Issue, Next, Offer, Pull, PullState, ReviewBy, Session,
         Settings, Shutdown, Told, Trouble, Visibility, Workshop,
@@ -17,6 +18,7 @@ use shipru::{
     git::{Remote, Repo},
     ledger::{Ledger, Reader},
     metrics::Metrics,
+    switches::{Roster, Switches},
 };
 use shipru_core::{
     Cancelled, Draft, Event, Fault, Finding, Item, ItemId, MergedBy, Ours, Role, Seconds, Stage, StopReason, Verdict,
@@ -33,6 +35,9 @@ struct World {
 
 #[derive(Default)]
 struct State {
+    /// Drafts begun, and how many of them may end, if not all.
+    drafting: usize,
+    drafts_held: Option<usize>,
     history: Option<PathBuf>,
     issues: BTreeMap<ItemId, Issue>,
     public: BTreeMap<String, bool>,
@@ -431,6 +436,11 @@ impl Workshop for &World {
         budget: Option<u64>,
     ) -> Session<Change> {
         self.state().budgets.push(budget);
+        self.state().drafting += 1;
+        let before = self.state().drafting - 1;
+        while self.state().drafts_held.is_some_and(|free| before >= free) {
+            std::thread::yield_now();
+        }
         let left = self.state().left_at_shutdown;
         if let Some(left) = left {
             self.stop.request();
@@ -567,6 +577,7 @@ fn settings() -> Settings {
         pause_file: PathBuf::new(),
         land: vec!["acme/app".into()],
         parallel: 2,
+        switches: None,
         reviews: 1,
     }
 }
@@ -655,6 +666,15 @@ impl Setup {
         let engine = self.engine();
         engine.admit().unwrap();
         while !engine.waits_to_land(&id()).unwrap() {
+            assert_eq!(engine.step(&id()).unwrap(), Next::Again);
+        }
+    }
+
+    fn until_drafted(&self) {
+        let engine = self.engine();
+        engine.admit().unwrap();
+        // The draft and its check.
+        for _ in 0..2 {
             assert_eq!(engine.step(&id()).unwrap(), Next::Again);
         }
     }
@@ -3892,6 +3912,133 @@ fn a_cheap_agent_writes_what_is_too_hard_for_it_or_a_used_up_plan_is_used_on() {
     setup.world.state().resting = vec!["one".into()];
     setup.drive();
     assert!(setup.world.state().asked[0].starts_with("two"));
+}
+
+/// Somebody writes this into the file with the switches. Everyone may be chosen, and up to three issues at once.
+fn switched(choice: &str) -> Setup {
+    let mut setup = Setup::new();
+    let file = setup.dir.path().join("switches.json");
+    std::fs::write(&file, choice).unwrap();
+    let allowed = Roster {
+        write: setup.settings.reviewers.clone(),
+        review: setup.settings.reviewers.clone(),
+        parallel: 3,
+    };
+    setup.settings.switches = Some(Switches { file, allowed });
+    setup
+}
+
+#[test]
+fn a_switch_does_nothing_or_lets_in_whom_the_settings_forbid() {
+    for (choice, writer, reviewer) in [
+        (r#"{"write": ["three", "one"], "review": ["two"]}"#, "three", "two"),
+        (
+            r#"{"write": ["two"], "until": "2999-01-01T00:00:00Z", "by": "me"}"#,
+            "two",
+            "one",
+        ),
+        (r#"{"write": ["two"], "until": "2001-01-01T00:00:00Z"}"#, "one", "two"),
+        (r#"{"write": ["two", "stranger"]}"#, "one", "two"),
+        (r#"{"write": ["two"], "parallel": 4}"#, "one", "two"),
+        (r#"{"write": []}"#, "one", "two"),
+        (r#"[["two"], null, null, null, null, null]"#, "one", "two"),
+        (r#"{"parallel": 9, "write": ["one"], "write": ["two"]}"#, "one", "two"),
+        (r#"{"write": ["one"], "write": ["two"]}"#, "one", "two"),
+        ("half a fi", "one", "two"),
+    ] {
+        let setup = switched(choice);
+        setup.drive();
+        assert_eq!(setup.item().stage, Stage::Landed, "{choice}");
+        let asked = setup.world.state().asked.clone();
+        assert!(asked[0].starts_with(writer), "{choice}: {asked:?}");
+        assert!(asked[1].starts_with(reviewer), "{choice}: {asked:?}");
+    }
+}
+
+#[test]
+fn more_issues_run_at_once_than_a_person_chose() {
+    let setup = switched(r#"{"parallel": 3}"#);
+    let issue = setup.world.state().issues[&id()].clone();
+    for number in 2..=6 {
+        let id = format!("acme/app#{number}").parse().unwrap();
+        setup.world.state().issues.insert(id, issue.clone());
+    }
+    setup.world.state().drafts_held = Some(0);
+    let (engine, stop) = (setup.engine(), &setup.world.stop);
+    let drafting = |begun: usize| {
+        while setup.world.state().drafting < begun {
+            std::thread::yield_now();
+        }
+        // Time for one too many.
+        std::thread::sleep(Duration::from_millis(1500));
+        setup.world.state().drafting
+    };
+    let (first, second) = std::thread::scope(|scope| {
+        scope.spawn(|| engine.run(stop).unwrap());
+        let first = drafting(3);
+        std::fs::write(setup.dir.path().join("switches.json"), r#"{"parallel": 1}"#).unwrap();
+        // One ends. The two that go on are more than one already.
+        setup.world.state().drafts_held = Some(1);
+        let second = drafting(3);
+        stop.request();
+        setup.world.state().drafts_held = None;
+        (first, second)
+    });
+    assert_eq!((first, second), (3, 3));
+}
+
+#[test]
+fn an_issue_is_given_up_because_an_agent_is_switched_off() {
+    // Nobody else may review what the only writer writes.
+    let setup = switched(r#"{"write": ["one"], "review": ["one"]}"#);
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Ready);
+
+    let setup = switched("{}");
+    setup.until_drafted();
+    std::fs::write(setup.dir.path().join("switches.json"), r#"{"review": ["one"]}"#).unwrap();
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Reviewing);
+    std::fs::write(setup.dir.path().join("switches.json"), "{}").unwrap();
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Landed);
+
+    // The only default reviewer is of the writer's family, and the other one's time is over before the review.
+    let mut setup = switched(r#"{"review": ["two"]}"#);
+    setup.settings.reviewers.truncate(1);
+    setup.until_drafted();
+    std::fs::remove_file(setup.dir.path().join("switches.json")).unwrap();
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Reviewing);
+}
+
+#[test]
+fn another_model_writes_because_a_person_changed_the_number_of_places() {
+    for (choice, writer) in [(r#"{"parallel": 1}"#, "two"), (r#"{"write": ["one", "two"]}"#, "one")] {
+        let mut setup = switched(choice);
+        // Ten tasks that two solved and one didn't.
+        let result = |task: usize, name: &str| {
+            let work = Work {
+                cost: Some(1),
+                ..work(name, Role::Writer)
+            };
+            let (issue, solved) = (format!("o/r#{task}"), name == "two");
+            serde_json::json!({
+                "at": 0, "issue": issue, "commit": "c", "labels": [],
+                "kind": "tried", "work": work, "solved": solved, "fault": null,
+            })
+            .to_string()
+        };
+        let lines: Vec<_> = (0..10)
+            .flat_map(|task| [result(task, "one"), result(task, "two")])
+            .collect();
+        std::fs::write(setup.dir.path().join("compare.jsonl"), lines.join("\n") + "\n").unwrap();
+        let models = ["one", "two"].map(|name| (name.to_owned(), "fake".to_owned()));
+        setup.settings.choice = Some(Choice::new(setup.dir.path().into(), vec![], models.into()));
+        setup.drive();
+        let asked = setup.world.state().asked[0].clone();
+        assert!(asked.starts_with(writer), "{choice}: {asked}");
+    }
 }
 
 fn writers_after(what: Ours, wrote: bool, output: Option<u64>) -> Vec<String> {
