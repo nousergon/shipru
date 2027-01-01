@@ -39,6 +39,8 @@ An issue label in `unreviewed_labels` lets Shipru skip review unless `hold_comma
 
 To limit that exception, set `unreviewed_writers = ["codex"]` under `[roles]`. Each name must be in `write`. Every writer of the current change, including repairs, must be on the list. A person's contribution or an unknown writer rules out the exception. An empty list excuses nobody. Omit the setting to keep the label alone sufficient. Pull requests offered for review are unaffected.
 
+After a refusal, the reviewer reads the whole change by default, or with `repeat_reviews = "repair"` checks only earlier findings and edits since the last review unless findings or the last commit are missing, the code is unchanged or the default branch changed a file in the patch.
+
 More: [retries, bots, reviews, merging and Linear](docs/github.md).
 
 ## Commands
@@ -46,7 +48,7 @@ More: [retries, bots, reviews, merging and Linear](docs/github.md).
 | Command         | What it does                                                                    |
 | --------------- | ------------------------------------------------------------------------------- |
 | `shipru init` | Write the first settings and an example issue for the repository you are in |
-| `shipru try`    | Work from an issue file without GitHub, or use `--review BRANCH` to review an existing revision against the default branch |
+| `shipru try`    | Work from an issue file without GitHub, or use `--review BRANCH` to review an existing revision against the default branch and add `--earlier REVISION --findings FILE` to replay a repeat review |
 | `shipru doctor` | Check that everything is there and safe, and say how to fix what isn't |
 | `shipru check` | Run each repository's own check in the sandbox, on its newest code, before any issue depends on it |
 | `shipru app` | Make the GitHub App that Shipru works as, with one click in your browser |

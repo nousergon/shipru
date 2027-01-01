@@ -136,6 +136,77 @@ fn a_try_that_diffs_against_the_checked_out_review_branch() {
 }
 
 #[test]
+fn a_past_repeat_cant_be_tried() {
+    let (dir, _) = attempt("fake.sh", Some("more"), PASS, None);
+    let code = dir.path().join("code");
+    // The earlier version is on a separate branch, unreachable from the revision under review.
+    git(&code, &["switch", "-qc", "first", "main"]);
+    fs::write(code.join("a.txt"), "a\nless\n").unwrap();
+    git(&code, &["commit", "-qam", "less"]);
+    fs::write(dir.path().join("findings"), "wrong word").unwrap();
+    let settings = dir.path().join("shipru.toml");
+    let original = fs::read_to_string(&settings).unwrap();
+    let run = |args: &[&str], act: &str| {
+        Command::new(env!("CARGO_BIN_EXE_shipru"))
+            .current_dir(dir.path())
+            .args(["try", "issue.md", "--code", "code"])
+            .args(args)
+            .env("ACT", act)
+            .env("SAY", PASS)
+            .output()
+            .unwrap()
+    };
+    let repeat = ["--review", "more", "--earlier", "first", "--findings", "findings"];
+    for (mode, check) in [
+        ("whole", r#"grep -q '# The change' "$HOME/prompt""#),
+        (
+            "repair",
+            r#"grep -qF "$HOME/change.diff" "$HOME/prompt" && test -s "$HOME/change.diff""#,
+        ),
+    ] {
+        fs::write(&settings, format!("{original}\n[limits]\nrepeat_reviews = {mode:?}")).unwrap();
+        let act = format!(
+            r#"grep -q 'wrong word' "$HOME/prompt" && grep -qF '\n-less\n+more' "$HOME/prompt" && {check} || exit 1"#
+        );
+        let output = run(&repeat, &act);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+    let mut missing = repeat;
+    missing[3] = "absent";
+    for args in [
+        &repeat[..4],
+        &repeat[2..],
+        &missing,
+        &["--review", "more", "--findings", "findings"],
+    ] {
+        let output = run(args, "");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success() && error.contains("--earlier"), "{error}");
+        assert!(!error.contains("a review begins"), "{error}");
+    }
+    fs::write(dir.path().join("findings"), [0xff]).unwrap();
+    let output = run(&repeat, "");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && error.contains("could not read --findings"),
+        "{error}"
+    );
+    assert!(!error.contains("a review begins"), "{error}");
+    fs::write(
+        &settings,
+        format!("{original}\n[limits]\nrepeat_reviews = 'private-value'"),
+    )
+    .unwrap();
+    let output = run(&repeat, "");
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("repeat_reviews") && !error.contains("private-value"),
+        "{error}"
+    );
+}
+
+#[test]
 fn a_try_that_succeeds_despite_the_reviewers_finding() {
     let fail = r#"{\"verdict\":\"fail\",\"findings\":[{\"file\":\"a.txt\",\"line\":2,\"problem\":\"wrong word\"}]}"#;
     let (_dir, output) = attempt("fake.sh", Some(":/^more"), fail, None);
