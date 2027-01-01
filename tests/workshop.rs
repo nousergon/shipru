@@ -9,11 +9,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use serde_json::json;
 use shipru::{
     alone,
     compare::{self, Book, Comparison, Past},
     engine::{Agent, Change, Failure, Issue, Session, Trouble, Visibility, Workshop},
     git::{Remote, Repo},
+    sandbox::Host,
     workshop::{Install, Limits, Program, Project, RepeatReviews, Shop, Source},
 };
 use shipru_core::{Draft, Fault, Finding, ItemId, Ours, Tokens, TurnedDown, Verdict};
@@ -380,6 +382,25 @@ fn a_command_of_the_model_sees_the_agents_key() {
     );
     setup.agent().env.push(("KEY".into(), "made-up-key-123456".into()));
     setup.shop.projects.get_mut("o/r").unwrap().env = vec![("TOOLS".into(), "here".into())];
+    setup.written();
+}
+
+#[test]
+fn a_model_that_looks_for_the_routers_key_finds_it() {
+    // Everything it may read: its variables, its home and the code.
+    let mut setup = Setup::new(
+        r#"grep -q "http://127.0.0.1:.*/v1" "$HOME/.pi/agent/models.json" || exit 1
+        [ -n "$KEY" ] && env > "$HOME/all" && ! grep -rq "the-real-""key" "$HOME" . && echo three >> kept.txt"#,
+        "Done",
+    );
+    let agent = setup.agent();
+    agent.env.push(("KEY".into(), "the-real-key-of-the-router".into()));
+    agent.hosts.push(Host {
+        name: "localhost".into(),
+        port: 1,
+    });
+    let router = json!({ "url": "http://localhost:1/v1", "key_env": "KEY" });
+    agent.pi = Some((serde_json::from_value(router).unwrap(), None));
     setup.written();
 }
 

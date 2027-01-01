@@ -25,10 +25,11 @@ use uuid::Uuid;
 use crate::{
     agent::{self, Ask, Further, Heard},
     alone,
+    door::Door,
     engine::{Change, Failure, Issue, Session, Shutdown, Trouble, Workshop},
     git::{Extra, Remote, Repo, WORKFLOWS},
     pi, report,
-    sandbox::{Host, Net, Output, Sandbox, room_left},
+    sandbox::{Host, Net, Output, Sandbox, refused, room_left},
     trace,
 };
 
@@ -1288,9 +1289,27 @@ impl<S: Source> Shop<S> {
         };
         let mut env = self.env(id);
         program.add_env(&mut env, self.agent_job(id, role), room.context.parent());
+        let mut hosts = program.hosts.clone();
+        // Open until the session ends.
+        let mut door = None;
         if let Some((router, price)) = &program.pi {
             let models = router.models(&env);
-            for (path, text) in pi::files(router, &program.family, &program.model, *price, models) {
+            let mut router = router.clone();
+            let open = match Door::open(&router.url, router.key(&env)) {
+                Ok(open) => open,
+                Err(error) => return Session::failed(refused(error).into()),
+            };
+            // Its settings name this variable. Without a key for the router, Pi still needs one for Shipru.
+            let name = router.key_env.get_or_insert("SHIPRU_KEY".into()).clone();
+            env.retain(|(variable, _)| *variable != name);
+            env.push((name, open.made_up.clone()));
+            // The router is the first of Pi's.
+            let direct = program.hosts.first();
+            hosts.retain(|host| Some(host) != direct);
+            hosts.push(open.host());
+            router.url.clone_from(&open.url);
+            door = Some(open);
+            for (path, text) in pi::files(&router, &program.family, &program.model, *price, models) {
                 if let Err(error) = room.put(Path::new(path), &text) {
                     return Session::failed(error.into());
                 }
@@ -1318,7 +1337,7 @@ impl<S: Source> Shop<S> {
             may_write: writes,
             home: &room.home,
             tools: &tools,
-            net: Net::Hosts(&program.hosts),
+            net: Net::Hosts(&hosts),
             // With the project's own, so that it can run the tests.
             env: &env,
         };
@@ -1346,6 +1365,7 @@ impl<S: Source> Shop<S> {
         };
         let began = Instant::now();
         let (heard, result) = agent::ask(&sandbox, &ask);
+        drop(door);
         if let (Some(sign_in), Some(before)) = (&program.sign_in, signed_in) {
             sign_in.take_back(room, &before);
         }

@@ -101,6 +101,8 @@ tools = ["/home/me/.cargo", "/home/me/.rustup"]
 [router]
 url = "http://localhost:4000/v1"
 key_env = "ROUTER_KEY"
+# Pi never holds this key. Shipru puts it in on the way, and refuses an answer that says neither its length nor that it comes
+# in chunks, because one that breaks off would look whole.
 # To tell the router which job made each call, Pi can send headers whose values may name an agent environment variable.
 # headers = { "krepis-call-site" = "$SHIPRU_JOB" }
 
