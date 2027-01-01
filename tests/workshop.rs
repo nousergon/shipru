@@ -1376,6 +1376,33 @@ fn a_draft_blamed_for_code_that_was_already_broken() {
 }
 
 #[test]
+fn a_failed_check_names_no_test() {
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let mut setup = Setup::new("", "Done");
+    let head = git(&setup.dir.path().join("origin"), &["rev-parse", "HEAD"]);
+    let log = setup.dir.path().join("check.log");
+    let report =
+        r#"echo '<testsuite><testcase classname="suite" name="bad"><failure/></testcase></testsuite>' > "$REPORT""#;
+    for (command, tests) in [(report, "suite bad"), (r#"echo broken > "$REPORT""#, ""), (":", "")] {
+        setup.shop.projects.get_mut("o/r").unwrap().check = format!("{command}; echo diagnostic; exit 1");
+        tracing::subscriber::with_default(shipru::log::json(fs::File::create(&log).unwrap()), || {
+            setup.shop.check(&setup.id, head.trim(), "").unwrap_err();
+        });
+        let text = fs::read_to_string(&log).unwrap();
+        assert!(!text.contains("diagnostic"));
+        let mut failures = text
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|line| line["message"] == "the check failed");
+        let failure = failures.next().unwrap();
+        assert_eq!(failure["level"], "WARN");
+        assert_eq!(failure["item"], setup.id.to_string());
+        assert_eq!(failure["tests"], tests);
+        assert!(failures.next().is_none());
+    }
+}
+
+#[test]
 fn a_failed_check_that_does_not_say_why_or_shows_a_key() {
     let mut setup = Setup::new(": > kept.txt", "Done");
     let head = setup.written().head;

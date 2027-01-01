@@ -546,6 +546,7 @@ impl<S: Source> Workshop for Shop<S> {
                 return passed.map_err(|output| blame(&report::failed(&report), &output));
             }
         }
+        warn!(item = %id, tests = named(failed.keys().collect()), "the check failed");
         Err(blame(&failed, &output))
     }
 
