@@ -17,7 +17,7 @@ use shipru::{
     config::Config,
     dashboard::Dashboard,
     engine::{Engine, Hub, Next, ReviewBy, Shutdown},
-    git::{branch, free_number},
+    git::{Repo, branch, free_number},
     github::{self, Registration},
     init,
     ledger::{Ledger, Reader, Waiting},
@@ -146,6 +146,14 @@ enum Command {
     ///
     /// Each row gives the code repository, commit and writer family for reviewer eligibility.
     CompareManifest { sample: PathBuf },
+    /// Print whether the candidate edits lines still credited to the original on the default branch
+    RepairOverlap {
+        bare_repo: PathBuf,
+        /// Full SHA of the earlier commit
+        original: String,
+        /// Full SHA of the later commit
+        candidate: String,
+    },
     /// Prove that no item was lost, and count the items in each stage
     Verify,
     /// How Shipru calls itself, to run a check in a network of its own
@@ -177,6 +185,16 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
             .map_err(|_| "can't write manifest")?;
         return Ok(());
     }
+    if let Command::RepairOverlap {
+        bare_repo,
+        original,
+        candidate,
+    } = &cli.command
+    {
+        let overlaps = Repo::repair_overlap(bare_repo, original, candidate).map_err(|trouble| trouble.detail)?;
+        writeln!(io::stdout().lock(), "{overlaps}").map_err(|_| "can't write repair overlap")?;
+        return Ok(());
+    }
     let config = Config::open(&cli.config)?;
     let ledger = config.folder.join("ledger.db");
     match &cli.command {
@@ -184,7 +202,11 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
         Command::Doctor => doctor(&config)?,
         Command::Check { repos } => check(&config, repos)?,
         Command::App => app(&config)?,
-        Command::Inside | Command::Init { .. } | Command::CompareSample { .. } | Command::CompareManifest { .. } => {}
+        Command::Inside
+        | Command::Init { .. }
+        | Command::CompareSample { .. }
+        | Command::CompareManifest { .. }
+        | Command::RepairOverlap { .. } => {}
         Command::Scan => scan(&config)?,
         Command::Run => work(&config, &ledger)?,
         Command::Status => status(&ledger, &config.pause_file())?,

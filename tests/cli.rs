@@ -454,3 +454,124 @@ fn compare_manifest_rejects_duplicates_wrong_counts_and_missing_evidence_before_
     sample[29]["commit"] = json!(REVISION.to_uppercase());
     reject(&sample, "duplicate revision at row 30");
 }
+
+#[test]
+fn repair_overlap_loses_merge_credit_or_counts_a_replacement() {
+    let dir = TempDir::new().unwrap();
+    let code = dir.path();
+    let empty = TempDir::new().unwrap();
+    git(code, &["init", "-q", "-b", "main"]);
+    let head = || git(code, &["rev-parse", "HEAD"]).trim().to_owned();
+    let commit = |message: &str| {
+        git(code, &["add", "."]);
+        git(code, &["commit", "--allow-empty", "-qm", message]);
+        head()
+    };
+    let merge = |branch: &str| {
+        git(code, &["switch", "-q", "main"]);
+        git(code, &["merge", "--no-ff", "-qm", branch, branch]);
+        head()
+    };
+    let file = code.join("host deploy.py");
+    let field = "    release_url_template: str = GITHUB_RELEASE_URL_TEMPLATE\n";
+    let validation = r#"    lock_path: Path | None = None
+
+    @model_validator(mode="after")
+    def _one_lock(self) -> Self:
+        if bool(self.lock_asset) == (self.lock_path is not None):
+            raise ValueError("takes exactly one lock source: lock_asset or lock_path")
+        return self
+"#;
+    fs::write(&file, "class Deploy:\n").unwrap();
+    commit("base");
+    fs::write(&file, format!("class Deploy:\n{field}")).unwrap();
+    let squash = commit("add field");
+    git(code, &["switch", "-qc", "validate"]);
+    let text = format!("class Deploy:\n{field}{validation}");
+    fs::write(&file, &text).unwrap();
+    fs::write(code.join("binary"), b"a\0b").unwrap();
+    let side = commit("validate");
+    let original = merge("validate");
+    let text = format!("# deploy\n{text}");
+    fs::write(&file, &text).unwrap();
+    let insertion = commit("insert above");
+    let renamed = code.join("new\tname.py");
+    fs::rename(&file, &renamed).unwrap();
+    let text = text.replace(field, "");
+    fs::write(&renamed, &text).unwrap();
+    let delete = commit("rename and remove field");
+    git(code, &["switch", "-qc", "fix"]);
+    let text = text.replace("takes exactly", "requires exactly");
+    fs::write(&renamed, &text).unwrap();
+    let fix = commit("change validation");
+    let changed = merge("fix");
+    fs::write(&renamed, text.replace("requires exactly", "needs exactly")).unwrap();
+    let replacement = commit("change replacement");
+    fs::rename(&renamed, &file).unwrap();
+    let moved = commit("move only");
+    fs::write(code.join("binary"), b"c\0d").unwrap();
+    let binary = commit("binary only");
+    fs::write(code.join("extra"), field).unwrap();
+    let added = commit("new file");
+    let unchanged = commit("no changes");
+    fs::write(code.join("extra"), "replacement").unwrap();
+    fs::remove_file(&file).unwrap();
+    let removed = commit("remove file");
+
+    let bare = dir.path().join("bare");
+    let run = |from: &str, to: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_shipru"));
+        command
+            .current_dir(empty.path())
+            .arg("repair-overlap")
+            .arg(&bare)
+            .args([from, to]);
+        command
+    };
+    let reject = |from: &str, to: &str| {
+        let out = run(from, to).output().unwrap();
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+    };
+    reject(&original, &changed);
+    assert!(!bare.exists());
+    git(code, &["clone", "-q", "--bare", ".", "bare"]);
+    reject(&original, &changed);
+    git(&bare, &["update-ref", "refs/shipru/default", "HEAD"]);
+    reject(&original, &fix);
+    reject(&side, &changed);
+    reject(&changed, &original);
+    reject(&original, &original);
+    reject(&original[..7], &changed);
+    reject(&original, &"0".repeat(40));
+
+    let check = |from: &str, to: &str, expected: bool| {
+        let out = run(from, to).output().unwrap();
+        assert!(out.status.success(), "{to}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout, format!("{expected}\n").as_bytes(), "{to}");
+    };
+    for _ in 0..2 {
+        check(&squash, &delete, true);
+        check(&original, &changed, true);
+    }
+    check(&original, &removed, true);
+    for candidate in [&insertion, &delete, &replacement, &moved, &binary, &added, &unchanged] {
+        check(&original, candidate, false);
+    }
+    assert!(empty.path().read_dir().unwrap().next().is_none());
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    assert!(
+        !run(&original, &changed)
+            .stdout(writer)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    // At a shallow boundary Git credits even inherited lines to the oldest visible commit.
+    fs::write(bare.join("shallow"), format!("{original}\n")).unwrap();
+    reject(&original, &delete);
+    fs::write(bare.join("shallow"), format!("{squash}\n")).unwrap();
+    check(&original, &delete, false);
+}

@@ -528,7 +528,6 @@ impl Repo {
             detail: "incomplete history or window in Repo::explicit_revert_within_week".to_owned(),
         };
         let cutoff = merged_at.checked_add(604_800_000).ok_or_else(unknown)?;
-        let full = |sha: &str| matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit());
         if as_of < cutoff || !full(merge) {
             return Err(unknown());
         }
@@ -581,6 +580,186 @@ impl Repo {
             return Err(unknown());
         }
         Ok(found)
+    }
+
+    /// Whether a later change took out any lines still credited to the earlier one.
+    pub fn repair_overlap(dir: &Path, original: &str, candidate: &str) -> Result<bool, Trouble> {
+        let repo = Self { dir: dir.to_owned() };
+        if !full(original) || !full(candidate) {
+            return Err(incomplete());
+        }
+        let original = original.to_ascii_lowercase();
+        let candidate = candidate.to_ascii_lowercase();
+        let kind = repo.read(["rev-parse", "--is-bare-repository", "--is-shallow-repository"], None)?;
+        match kind.as_slice() {
+            b"true\nfalse\n" => {}
+            b"true\ntrue\n" => {
+                // Blame credits inherited lines to the shallow boundary. We need to see past the original.
+                repo.read(["rev-parse", "--verify", &format!("{original}^1")], None)?;
+            }
+            _ => return Err(incomplete()),
+        }
+        let parent = repo.repair_parent(&original, &candidate)?;
+        let diff = repo.read(
+            [
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--find-renames",
+                "--diff-filter=DMR",
+                "--numstat",
+                "-z",
+                "--unified=0",
+                "--inter-hunk-context=0",
+                "--submodule=short",
+                &parent,
+                &candidate,
+                "--",
+            ],
+            None,
+        )?;
+        if diff.is_empty() {
+            return Ok(false);
+        }
+
+        // Only the NUL-delimited stats give unquoted paths, including both sides of a rename.
+        let end = diff
+            .windows(2)
+            .position(|pair| pair == b"\0\0")
+            .ok_or_else(incomplete)?;
+        let patch = String::from_utf8_lossy(&diff[end + 2..]);
+        let mut patches = patch
+            .strip_prefix("diff --git ")
+            .filter(|text| text.ends_with('\n'))
+            .ok_or_else(incomplete)?
+            .split("\ndiff --git ");
+        let mut parts = diff[..end].split(|&b| b == 0);
+        let mut found = false;
+        while let Some(stat) = parts.next() {
+            let mut fields = stat.splitn(3, |&b| b == b'\t');
+            let added = fields.next().ok_or_else(incomplete)?;
+            let removed = fields.next().ok_or_else(incomplete)?;
+            let mut path = fields.next().ok_or_else(incomplete)?;
+            if path.is_empty() {
+                path = parts.next().ok_or_else(incomplete)?;
+                parts.next().filter(|p| !p.is_empty()).ok_or_else(incomplete)?;
+            }
+            if path.is_empty() {
+                return Err(incomplete());
+            }
+            let counts = if added == b"-" && removed == b"-" {
+                None
+            } else {
+                Some((number(added)?, number(removed)?))
+            };
+            let path = OsStr::from_bytes(path);
+            let patch = patches.next().ok_or_else(incomplete)?;
+            for (start, count) in old_ranges(patch, counts)? {
+                found |= repo.blamed_on(&parent, path, start, count, &original)?;
+            }
+        }
+        if patches.next().is_some() {
+            return Err(incomplete());
+        }
+        Ok(found)
+    }
+
+    fn repair_parent(&self, original: &str, candidate: &str) -> Result<String, Trouble> {
+        let tip = self.read(["show-ref", "--verify", "--hash", "refs/shipru/default"], None)?;
+        let tip = std::str::from_utf8(&tip)
+            .ok()
+            .and_then(|s| s.strip_suffix('\n'))
+            .ok_or_else(incomplete)?;
+        if !full(tip) || tip.len() != original.len() || tip.len() != candidate.len() {
+            return Err(incomplete());
+        }
+
+        // The range excludes the original. Check that following first parents actually reaches it.
+        let range = format!("{original}..{tip}");
+        let history = self.read(["rev-list", "--first-parent", "--parents", &range, "--"], None)?;
+        let mut expected = tip;
+        let mut parent = None;
+        for line in std::str::from_utf8(&history).map_err(|_| incomplete())?.lines() {
+            let mut fields = line.split(' ');
+            if fields.next() != Some(expected) {
+                return Err(incomplete());
+            }
+            let first = fields.next().ok_or_else(incomplete)?;
+            if !full(first) || fields.any(|sha| !full(sha)) {
+                return Err(incomplete());
+            }
+            if expected == candidate {
+                parent = Some(first);
+            }
+            expected = first;
+        }
+        if expected != original {
+            return Err(incomplete());
+        }
+        parent.map(str::to_owned).ok_or_else(incomplete)
+    }
+
+    fn blamed_on(
+        &self,
+        parent: &str,
+        path: &OsStr,
+        start: usize,
+        count: usize,
+        original: &str,
+    ) -> Result<bool, Trouble> {
+        let range = format!("{start},+{count}");
+        let blame = self.read(
+            [
+                "blame",
+                "--first-parent",
+                "--no-textconv",
+                "--porcelain",
+                "-L",
+                &range,
+                parent,
+                "--",
+            ],
+            Some(path),
+        )?;
+        let blame = String::from_utf8_lossy(&blame);
+        let mut lines = blame.lines();
+        let mut found = false;
+        for offset in 0..count {
+            let mut fields = lines.next().ok_or_else(incomplete)?.split(' ');
+            let sha = fields.next().ok_or_else(incomplete)?;
+            let from = fields.next().ok_or_else(incomplete)?;
+            let at = fields.next().ok_or_else(incomplete)?;
+            if !full(sha)
+                || sha.len() != original.len()
+                || number(from)? == 0
+                || number(at)? != start.checked_add(offset).ok_or_else(incomplete)?
+                || !lines.any(|line| line.starts_with('\t'))
+            {
+                return Err(incomplete());
+            }
+            found |= sha == original;
+        }
+        if lines.next().is_some() {
+            return Err(incomplete());
+        }
+        Ok(found)
+    }
+
+    fn read<const N: usize>(&self, args: [&str; N], path: Option<&OsStr>) -> Result<Vec<u8>, Trouble> {
+        let result = self
+            .command(args)
+            .args(path)
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", "")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .output()
+            .map_err(|_| incomplete())?;
+        if !result.status.success() || !result.stderr.is_empty() {
+            return Err(incomplete());
+        }
+        Ok(result.stdout)
     }
 
     /// How many lines a landed change added, and how many of those the default branch still had at `then`, in
@@ -734,6 +913,64 @@ impl Repo {
         command.env("GIT_DIR", &self.dir).args(args);
         command
     }
+}
+
+fn full(sha: &str) -> bool {
+    matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn incomplete() -> Trouble {
+    Trouble {
+        what: Ours::Git,
+        detail: "incomplete Git data in Repo::repair_overlap".to_owned(),
+    }
+}
+
+fn number(value: impl AsRef<[u8]>) -> Result<usize, Trouble> {
+    std::str::from_utf8(value.as_ref())
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(incomplete)
+}
+
+fn hunk_range(value: &str) -> Result<(usize, usize), Trouble> {
+    let (start, count) = value.split_once(',').unwrap_or((value, "1"));
+    Ok((number(start)?, number(count)?))
+}
+
+/// Check both sides against Git's line totals so a missing hunk can't look like no overlap.
+fn old_ranges(patch: &str, counts: Option<(usize, usize)>) -> Result<Vec<(usize, usize)>, Trouble> {
+    let mut ranges = Vec::new();
+    let mut totals = (0usize, 0usize);
+    let mut binary = false;
+    for line in patch.lines() {
+        if line.starts_with("Binary files ") && line.ends_with(" differ") {
+            binary = true;
+        }
+        if !line.starts_with("@@") {
+            continue;
+        }
+        let header = line
+            .strip_prefix("@@ -")
+            .and_then(|s| s.split_once(" @@"))
+            .ok_or_else(incomplete)?
+            .0;
+        let (old, new) = header.split_once(" +").ok_or_else(incomplete)?;
+        let (start, removed) = hunk_range(old)?;
+        let (_, added) = hunk_range(new)?;
+        totals.0 = totals.0.checked_add(added).ok_or_else(incomplete)?;
+        totals.1 = totals.1.checked_add(removed).ok_or_else(incomplete)?;
+        if removed > 0 {
+            if start == 0 {
+                return Err(incomplete());
+            }
+            ranges.push((start, removed));
+        }
+    }
+    if binary != counts.is_none() || totals != counts.unwrap_or_default() {
+        return Err(incomplete());
+    }
+    Ok(ranges)
 }
 
 /// Tells one state of a file from another. What a folder holds is not looked at.
