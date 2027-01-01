@@ -400,7 +400,7 @@ fn a_model_that_looks_for_the_routers_key_finds_it() {
     agent.env.push(("ADDRESS".into(), "{router}/other".into()));
     agent.router = Some(Router {
         address: "http://localhost:1/v1".parse().unwrap(),
-        key: "the-real-key-of-the-router".into(),
+        key: Some("the-real-key-of-the-router".into()),
         fields: vec![],
     });
     let router = json!({ "url": "http://localhost:1/v1", "key_env": "KEY" });

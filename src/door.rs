@@ -8,6 +8,7 @@ use std::{
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender},
     },
     thread,
     time::{Duration, Instant},
@@ -41,11 +42,11 @@ const OWN: [HeaderName; 9] = [
     header::PROXY_AUTHORIZATION,
 ];
 
-/// A router, its key, and the fields of a request that carry it.
+/// A router, its key if it has one, and the fields of a request that carry it.
 #[derive(Debug, Clone)]
 pub struct Router {
     pub address: Uri,
-    pub key: String,
+    pub key: Option<String>,
     pub fields: Vec<HeaderName>,
 }
 
@@ -97,7 +98,7 @@ impl Door {
                 };
                 let desk = inside.clone();
                 let begun = thread::Builder::new().spawn(move || {
-                    desk.serve(number, stream, &agent);
+                    desk.serve(stream, &agent);
                     desk.running().remove(&number);
                 });
                 // Without a thread for it, this one request fails, and the agent asks again.
@@ -169,20 +170,19 @@ impl Desk {
     }
 
     /// One request and its answer. Then the connection ends.
-    fn serve(self: &Arc<Self>, number: u64, mut stream: TcpStream, agent: &Agent) {
+    fn serve(&self, mut stream: TcpStream, agent: &Agent) {
+        let (all, sent) = mpsc::channel();
         let answer = stream
             .try_clone()
             .map_err(|_| StatusCode::BAD_REQUEST)
             .and_then(|stream| {
-                self.read(Sent {
-                    stream,
-                    until: Instant::now() + SLOW,
-                })
+                let until = Instant::now() + SLOW;
+                self.read(Sent { stream, until }, all)
             })
             .and_then(|request| {
-                let (desk, pi, router) = (self.clone(), stream.try_clone(), agent.clone());
-                let pi = pi.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-                let watch = thread::Builder::new().spawn(move || desk.end_with(number, &pi, router));
+                let router = agent.clone();
+                let pi = stream.try_clone().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                let watch = thread::Builder::new().spawn(move || end_with(pi, &sent, router));
                 watch.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
                 agent.run(request).map_err(|error| {
                     // Without the address, which may hold a secret.
@@ -192,9 +192,12 @@ impl Desk {
                 })
             })
             .and_then(|answer| {
-                let sized = [header::CONTENT_LENGTH, header::TRANSFER_ENCODING];
-                let empty = [StatusCode::NO_CONTENT, StatusCode::NOT_MODIFIED].contains(&answer.status());
-                if empty || sized.iter().any(|name| answer.headers().contains_key(name)) {
+                let field = |name| answer.headers().get(name).and_then(|value| value.to_str().ok());
+                let sized = match field(header::TRANSFER_ENCODING) {
+                    Some(how) => how.eq_ignore_ascii_case("chunked"),
+                    None => field(header::CONTENT_LENGTH).is_some_and(|length| length.parse::<u64>().is_ok()),
+                };
+                if sized || [StatusCode::NO_CONTENT, StatusCode::NOT_MODIFIED].contains(&answer.status()) {
                     return Ok(answer);
                 }
                 // Such an answer ends when its connection does, so nobody could tell half of it from all of it.
@@ -210,19 +213,8 @@ impl Desk {
         let _ = stream.shutdown(Shutdown::Both);
     }
 
-    /// Ends a request at the router when Pi is gone, as web servers do. Else an answer that nobody reads is still paid for.
-    fn end_with(&self, number: u64, pi: &TcpStream, router: Agent) {
-        while self.running().contains_key(&number) {
-            match pi.peek(&mut [0]) {
-                // More of the request, which another thread reads.
-                Ok(1..) => thread::sleep(Duration::from_secs(1)),
-                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
-                Ok(0) | Err(_) => return router.shutdown(),
-            }
-        }
-    }
-
-    fn read(&self, mut sent: Sent) -> Result<Request<SendBody<'static>>, StatusCode> {
+    /// Drops `all` once the whole request is here.
+    fn read(&self, mut sent: Sent, all: Sender<()>) -> Result<Request<SendBody<'static>>, StatusCode> {
         let bad = StatusCode::BAD_REQUEST;
         let mut text = Vec::new();
         let (method, path, mut headers, start) = loop {
@@ -277,7 +269,12 @@ impl Desk {
         let has_body = method != Method::GET && method != Method::HEAD;
         let body = if has_body {
             // It goes on as it comes, so nothing large is kept here.
-            SendBody::from_owned_reader(io::Cursor::new(text.split_off(start)).chain(sent).take(length))
+            SendBody::from_owned_reader(Text {
+                begun: io::Cursor::new(text.split_off(start)),
+                sent,
+                left: length,
+                all: (length > 0).then_some(all),
+            })
         } else {
             SendBody::none()
         };
@@ -298,12 +295,15 @@ impl Desk {
         let mut shown = false;
         for field in &self.router.fields {
             let sent = headers.get(field).and_then(|value| value.to_str().ok());
-            let sent = sent.filter(|text| text.contains(&self.made_up));
-            let real = sent.and_then(|text| text.replace(&self.made_up, &self.router.key).parse().ok());
-            if let Some(real) = real {
+            let Some(sent) = sent.filter(|text| text.contains(&self.made_up)) else {
+                continue;
+            };
+            let real = self.router.key.as_ref().map(|key| sent.replace(&self.made_up, key));
+            headers.remove(field);
+            if let Some(real) = real.and_then(|real| real.parse().ok()) {
                 headers.insert(field, real);
-                shown = true;
             }
+            shown = true;
         }
         shown
     }
@@ -339,6 +339,42 @@ fn pass_on(stream: &mut TcpStream, answer: Response<Body>) -> io::Result<()> {
     }
 }
 
+/// Ends a request at the router when Pi is gone, as web servers do. Else an answer that nobody reads is still paid for.
+fn end_with(mut pi: TcpStream, sent: &Receiver<()>, router: Agent) {
+    // Until then, the request itself ends without Pi.
+    let _ = sent.recv();
+    // Nothing more belongs to this request. The end of the answer ends this too.
+    if pi.set_read_timeout(None).is_ok() {
+        let _ = io::copy(&mut pi, &mut io::sink());
+    }
+    router.shutdown();
+}
+
+/// The text of a request: what came with its head, and then the rest.
+struct Text {
+    begun: io::Cursor<Vec<u8>>,
+    sent: Sent,
+    left: u64,
+    /// Here until the last of it is read.
+    all: Option<Sender<()>>,
+}
+
+impl Read for Text {
+    fn read(&mut self, part: &mut [u8]) -> io::Result<usize> {
+        let most = part.len().min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        let part = &mut part[..most];
+        let read = match self.begun.read(part)? {
+            0 => self.sent.read(part)?,
+            read => read,
+        };
+        self.left -= read as u64;
+        if self.left == 0 {
+            self.all = None;
+        }
+        Ok(read)
+    }
+}
+
 /// What an agent sends. All of it has to be here in time, so an end of it that comes too early is an error.
 struct Sent {
     stream: TcpStream,
@@ -369,11 +405,7 @@ fn refuse(stream: &mut TcpStream, status: StatusCode) {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        io::{BufRead, BufReader},
-        sync::mpsc,
-        time::Instant,
-    };
+    use std::io::{BufRead, BufReader};
 
     use super::*;
 
@@ -402,7 +434,7 @@ mod tests {
         });
         let door = Door::open(&Router {
             address: format!("http://localhost:{port}/v1").parse().unwrap(),
-            key: KEY.into(),
+            key: Some(KEY.into()),
             fields: vec![header::AUTHORIZATION, HeaderName::from_static("x-key")],
         });
         (door.unwrap(), heard)
@@ -518,12 +550,18 @@ mod tests {
 
     #[test]
     fn an_answer_without_a_length_looks_whole() {
-        let (door, _heard) = router(|stream| {
-            write!(stream, "HTTP/1.1 200 OK\r\n\r\none\n").unwrap();
-        });
-        let mut text = String::new();
-        ask(&door, &door.made_up).read_to_string(&mut text).unwrap();
-        assert!(text.starts_with("HTTP/1.1 502") && !text.contains("one"), "{text}");
+        for field in [
+            "",
+            "Transfer-Encoding: gzip\r\n",
+            "Transfer-Encoding: chunked, gzip\r\n",
+        ] {
+            let (door, _heard) = router(move |stream| {
+                write!(stream, "HTTP/1.1 200 OK\r\n{field}\r\none\n").unwrap();
+            });
+            let mut text = String::new();
+            ask(&door, &door.made_up).read_to_string(&mut text).unwrap();
+            assert!(text.starts_with("HTTP/1.1 502") && !text.contains("one"), "{text}");
+        }
     }
 
     #[test]
@@ -533,8 +571,10 @@ mod tests {
             stream.set_read_timeout(Some(SLOW)).unwrap();
             send.send(more(stream, &mut vec![])).unwrap();
         });
-        let (waits, began) = (ask(&door, &door.made_up), Instant::now());
+        let (mut waits, began) = (ask(&door, &door.made_up), Instant::now());
         heard.recv().unwrap();
+        // What comes after the request hides no end.
+        waits.get_mut().write_all(b"GET /v1 HTTP/1.1\r\n").unwrap();
         drop(waits);
         assert_eq!(ended.recv().unwrap().unwrap(), 0);
         assert!(began.elapsed() < SLOW / 2);

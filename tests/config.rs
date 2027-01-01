@@ -203,7 +203,7 @@ fn a_model_that_can_reach_more_than_its_router() {
     };
     assert_eq!(*hosts, [], "{router:?} is reached without Shipru");
     assert_eq!(*env, [("ROUTER_KEY".into(), "{router_key}".into())]);
-    assert_eq!(behind.as_ref().unwrap().key, "the ROUTER_KEY");
+    assert_eq!(behind.as_ref().unwrap().key.as_deref(), Some("the ROUTER_KEY"));
     let (router, price) = pi.as_ref().unwrap();
     let files = shipru::pi::files(router, "deepseek", "m", *price, None);
     assert!(files.iter().all(|(_, text)| !text.contains("the ROUTER_KEY")));
@@ -246,10 +246,8 @@ fn an_agent_that_goes_through_shipru_reaches_the_router_itself() {
     assert!(!codex.hosts.iter().any(|host| host.port == 4000));
     assert!(codex.env.iter().all(|(_, value)| value != "the ROUTER_KEY"));
     let router = codex.router.as_ref().unwrap();
-    assert_eq!(router.key, "the ROUTER_KEY");
+    assert_eq!(router.key.as_deref(), Some("the ROUTER_KEY"));
     assert_eq!(router.fields, ["authorization", "x-api-key"]);
-    let keyless = named.replace("key_env = \"ROUTER_KEY\"", "");
-    assert!(refusal(&keyless).contains("needs a key_env"));
     let wrong = named.replace("# key_headers = [\"x-api-key\"]", "key_headers = [\"x y\"]");
     assert!(refusal(&wrong).contains("name of a header"));
 }

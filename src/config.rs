@@ -914,10 +914,12 @@ impl Config {
                 also = Some("pi".to_owned());
                 program.hosts = vec![self.router_host()?];
                 program.knows_cost = agent.price.is_some();
-                program.pi = Some((router.clone(), agent.price));
-                // Its settings name this variable, and the key itself stays outside the sandbox.
-                let key = router.key_env.iter().map(|name| (name.clone(), ROUTER_KEY.into()));
-                program.env.extend(key);
+                // Its settings name this variable, and the key itself stays outside the sandbox. Without a key for the router,
+                // Pi still needs one for Shipru.
+                let mut router = router.clone();
+                let key = router.key_env.get_or_insert("SHIPRU_KEY".into()).clone();
+                program.env.push((key, ROUTER_KEY.into()));
+                program.pi = Some((router, agent.price));
             }
             _ if agent.command.is_some() => {}
             _ => {
@@ -971,15 +973,12 @@ impl Config {
 
     /// The router and its key, for an agent that reaches it without holding the key.
     fn behind(&self, name: &str, variable: &impl Fn(&str) -> Option<String>) -> Result<door::Router, Error> {
-        let named = self
-            .router
+        let router = self.router.as_ref();
+        let router = router.ok_or_else(|| wrong(format!("{name} goes to the router, but there is no [router]")))?;
+        let key = router
+            .key_env
             .as_ref()
-            .and_then(|router| Some((router, router.key_env.as_ref()?)));
-        let (router, key) = named.ok_or_else(|| {
-            wrong(format!(
-                "{name} goes to the router without its key, so [router] needs a key_env"
-            ))
-        })?;
+            .map(|key| variable(key).ok_or_else(|| wrong(format!("{name} needs the variable {key}"))));
         let further = router.key_headers.iter().map(|field| {
             field
                 .parse()
@@ -991,7 +990,7 @@ impl Config {
                 .url
                 .parse()
                 .map_err(|_| wrong("the url of [router] can't be read"))?,
-            key: variable(key).ok_or_else(|| wrong(format!("{name} needs the variable {key}")))?,
+            key: key.transpose()?,
             fields: once(Ok(AUTHORIZATION)).chain(further).collect::<Result<_, _>>()?,
         })
     }
