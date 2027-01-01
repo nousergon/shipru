@@ -35,6 +35,8 @@ In a shared GitHub tracker or Linear, put `Repo: owner/name` on its own line, si
 
 An issue label in `unreviewed_labels` lets Shipru skip review unless `hold_command` or a file rule leaves the merge to a person. For these labels, Shipru runs the configured hold command after checks pass. If the command holds the change or fails to run, Shipru reviews the change before pushing it. With `review_by = "off"`, it skips review even then.
 
+After a refusal, the reviewer checks earlier findings and edits since the last review, but reads the whole change again if findings or the last commit are missing, the code is unchanged or the default branch changed a file in the patch.
+
 More: [retries, bots, reviews, merging and Linear](docs/github.md).
 
 ## Commands

@@ -436,8 +436,26 @@ impl Repo {
         self.shown(&format!("{earlier}..{head}"))
     }
 
+    /// Has the default branch changed any file of this change since the earlier draft branched off?
+    pub(crate) fn default_changed(&self, earlier: &str, default: &str, head: &str) -> Result<bool, Trouble> {
+        let files = |base: &str, tip: &str| {
+            let range = format!("{base}...{tip}");
+            self.draft_git(["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", &range])
+        };
+        let upstream = files(earlier, default)?;
+        if upstream.is_empty() {
+            return Ok(false);
+        }
+        let names: HashSet<_> = upstream.split_terminator('\0').collect();
+        Ok(files(default, head)?
+            .split_terminator('\0')
+            .any(|name| names.contains(name)))
+    }
+
     fn shown(&self, range: &str) -> Result<String, Trouble> {
-        self.git(["diff", "--no-ext-diff", "--no-textconv", "--no-color", range])
+        let mut patch = self.draft_git(["diff", "--no-ext-diff", "--no-textconv", "--no-color", range])?;
+        patch.truncate(patch.trim_end().len());
+        Ok(patch)
     }
 
     /// The size of that same change, for the record.
