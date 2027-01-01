@@ -10,14 +10,12 @@ use std::{
     collections::{BTreeMap, HashMap},
     fmt::Write as _,
     io::{Read, Seek},
-    ops::RangeInclusive,
     path::PathBuf,
     process::{Command, Stdio},
     sync::{Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
-use chrono::DateTime;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use shipru_core::{Draft, ItemId, LINEAR, Ours, spec};
@@ -63,10 +61,6 @@ const LINEAR_USER: &str = "Linear";
 
 /// How long an answer about someone's access is believed.
 const BELIEVED: Duration = Duration::from_secs(600);
-
-/// How many seconds after somebody turned a pull request into a draft GitHub stops its merge. It may note the stop first.
-/// A person who stops the merge alone and then makes a draft takes longer.
-const DRAFT_STOPS: RangeInclusive<i64> = -1..=10;
 
 /// How much of a failed check's log the next writer sees.
 const LOG: usize = 6_000;
@@ -139,10 +133,7 @@ query($owner: String!, $name: String!, $trackerOwner: String!, $tracker: String!
     ref(qualifiedName: $ref) { target { oid } }
     pullRequests(headRefName: $branch, last: 20) { nodes {
       id number state headRefOid closedAt isCrossRepository
-      mergeCommit { oid } mergedBy { login } autoMergeRequest { enabledAt } mergeQueueEntry { id } isDraft
-      drafted: timelineItems(last: 1, itemTypes: [CONVERT_TO_DRAFT_EVENT]) { nodes {
-        ... on ConvertToDraftEvent { id }
-      } }
+      mergeCommit { oid } mergedBy { login } autoMergeRequest { enabledAt } mergeQueueEntry { id }
     } }
   }
 }";
@@ -168,11 +159,8 @@ query($pull: ID!, $after: String) {
       ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT
     ]) { nodes {
       __typename
-      ... on AutoMergeDisabledEvent { createdAt actor { login } }
-      ... on RemovedFromMergeQueueEvent { createdAt actor { login } reason }
-    } }
-    drafted: timelineItems(last: 20, itemTypes: [CONVERT_TO_DRAFT_EVENT]) { nodes {
-      ... on ConvertToDraftEvent { createdAt }
+      ... on AutoMergeDisabledEvent { actor { login } }
+      ... on RemovedFromMergeQueueEvent { actor { login } reason }
     } }
     commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100, after: $after) {
       pageInfo { hasNextPage endCursor }
@@ -906,10 +894,6 @@ impl Hub for &Github {
             number: pull_number(Some(pull.number))?,
             head: pull.head_ref_oid.clone(),
             state,
-            draft: (pull.is_draft == Some(true)).then(|| {
-                let time = pull.drafted.as_ref().and_then(|all| all["nodes"][0]["id"].as_str());
-                time.unwrap_or(&pull.id).to_owned()
-            }),
         }))
     }
 
@@ -1130,7 +1114,6 @@ impl Hub for &Github {
         let by = |login: &str| last["actor"]["login"].as_str().map(plain) == Some(plain(login));
         let us = answer["viewer"]["login"].as_str().unwrap_or_default();
         match last["__typename"].as_str() {
-            _ if stopped_by_draft(pull, last) => {}
             Some("RemovedFromMergeQueueEvent") if by(QUEUE_BOT) => {
                 let reason = last["reason"].as_str().unwrap_or("no reason given");
                 let detail = format!(
@@ -1397,8 +1380,6 @@ struct PullNode {
     merged_by: Option<Login>,
     auto_merge_request: Option<Value>,
     merge_queue_entry: Option<Value>,
-    is_draft: Option<bool>,
-    drafted: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -1550,18 +1531,6 @@ fn last_labelling<'a>(name: &str, happened: &'a Nodes<Happened>) -> Option<&'a H
     let on = |label: &Name| label.name.eq_ignore_ascii_case(name);
     let mut events = happened.nodes.iter().rev();
     events.find(|event| event.is("LabeledEvent") && event.label.as_ref().is_some_and(on))
-}
-
-/// Whether GitHub stopped the merge because somebody turned the pull request into a draft.
-fn stopped_by_draft(pull: &Value, stop: &Value) -> bool {
-    let time = |event: &Value| DateTime::parse_from_rfc3339(event["createdAt"].as_str()?).ok();
-    let Some(stopped) = time(stop) else { return false };
-    let mut drafted = pull["drafted"]["nodes"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(time);
-    drafted.any(|drafted| DRAFT_STOPS.contains(&(stopped - drafted).num_seconds()))
 }
 
 /// What people who may change the repository want otherwise in this commit.

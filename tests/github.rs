@@ -165,7 +165,6 @@ fn reviewed(number: u64) -> Pull {
         number,
         head: "c9".into(),
         state: PullState::Open,
-        draft: None,
     }
 }
 
@@ -716,45 +715,6 @@ fn a_person_who_stops_a_merge_is_overruled_or_a_merge_queue_that_refuses_is_aske
     assert_eq!(after("AutoMergeDisabledEvent", "owner"), Some(Blocked::TakenOver));
     assert_eq!(after("AutoMergeDisabledEvent", "shipru"), None);
     assert_eq!(after("AddedToMergeQueueEvent", "shipru"), None);
-}
-
-#[test]
-fn a_pull_request_looks_like_a_draft_when_it_is_none_or_the_other_way_round() {
-    let found = |draft: Value, drafted: Value| {
-        let mut open = pull(9, "OPEN", None, false);
-        open["isDraft"] = draft;
-        open["drafted"] = drafted;
-        let setup = Setup::with(issue(user("owner"), json!([]), &[]), json!([open]));
-        (&setup.github).pull(&id()).unwrap().unwrap().draft
-    };
-    let drafted = json!({ "nodes": [{ "id": "D1" }] });
-    assert_eq!(found(json!(true), drafted.clone()).as_deref(), Some("D1"));
-    assert_eq!(found(json!(true), json!({ "nodes": [] })).as_deref(), Some("P9"));
-    assert_eq!(found(json!(false), drafted.clone()), None);
-    assert_eq!(found(Value::Null, drafted), None);
-}
-
-#[test]
-fn a_merge_that_a_draft_stopped_ends_the_work_or_a_draft_hides_who_stopped_it_before() {
-    let after = |event: &str, by: &str, at: &str| {
-        let stop = json!({ "__typename": event, "createdAt": at, "actor": { "login": by } });
-        let drafted = json!([{ "createdAt": "2026-01-01T10:00:00Z" }, { "createdAt": "2026-01-01T12:00:00Z" }]);
-        let node = json!({
-            "mergeable": "MERGEABLE", "timelineItems": { "nodes": [stop] }, "drafted": { "nodes": drafted },
-        });
-        with_checks(node, vec![("c9", json!([]))], ["SUCCESS"; 2], json!([])).unwrap()
-    };
-    let queue = "github-merge-queue";
-    for at in ["2026-01-01T09:59:59Z", "2026-01-01T12:00:02Z"] {
-        assert_eq!(after("AutoMergeDisabledEvent", "owner", at), None);
-        assert_eq!(after("RemovedFromMergeQueueEvent", queue, at), None);
-    }
-    let before = "2026-01-01T11:59:30Z";
-    for event in ["AutoMergeDisabledEvent", "RemovedFromMergeQueueEvent"] {
-        assert_eq!(after(event, "owner", before), Some(Blocked::TakenOver));
-    }
-    let refused = after("RemovedFromMergeQueueEvent", queue, before);
-    assert!(matches!(refused, Some(Blocked::Draft(Draft::CheckFailed, _))));
 }
 
 #[test]

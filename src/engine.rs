@@ -124,8 +124,6 @@ pub struct Pull {
     pub number: u64,
     pub head: String,
     pub state: PullState,
-    /// It is a draft. This names the time it became one, and no other.
-    pub draft: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -382,8 +380,6 @@ struct FailedAgent {
 enum Interrupted {
     Failed(Failure, Option<FailedAgent>),
     Ledger(ledger::Error),
-    /// Somebody turned the pull request into a draft during the step. The next one says so and waits.
-    Drafted,
 }
 
 impl From<ledger::Error> for Interrupted {
@@ -716,7 +712,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 Some(item) if wants_round(&item, &label) => {
                     if self.same_words(&item, &issue.title, &issue.body) && !self.used_up(&item) {
                         match self.decline_label(&id, &item, label, &issue.title, &issue.body) {
-                            Ok(()) | Err(Interrupted::Drafted) => {}
+                            Ok(()) => {}
                             Err(Interrupted::Ledger(error)) => return Err(error),
                             Err(Interrupted::Failed(failure, _)) => {
                                 if let Fault::Ours(what) = failure.fault {
@@ -874,7 +870,6 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 Ok(next)
             }
             Err(Interrupted::Ledger(error)) => Err(error),
-            Err(Interrupted::Drafted) => Ok(Next::Again),
             Err(Interrupted::Failed(failure, agent)) => {
                 // No other agent has more room.
                 let agent = agent.filter(|_| failure.fault != Fault::Ours(Ours::Disk));
@@ -1230,17 +1225,6 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             ));
         }
 
-        if matches!(item.stage, Stage::Reviewing | Stage::Landing) {
-            let head = item.head.as_deref().unwrap_or_default();
-            if let Some(time) = self.draft_pull(id, item, pull.as_ref())? {
-                return self.wait_for_ready(id, item, head, time);
-            }
-            // Landing decides this itself, for every other reason too.
-            if item.stage == Stage::Reviewing && item.waits_for_person {
-                self.record_wait(id, head, false)?;
-            }
-        }
-
         let resolved;
         let item = if item.stage == Stage::Ready
             && !issue.blocked
@@ -1388,7 +1372,13 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 if let Some(waits_for_person) = wait
                     && waits_for_person != item.waits_for_person
                 {
-                    self.record_wait(id, head, waits_for_person)?;
+                    self.record(
+                        id,
+                        &Event::MergeWait {
+                            head: head.to_owned(),
+                            waits_for_person,
+                        },
+                    )?;
                 }
                 let reviewed = matches!(item.review, Some(Review::By(_)));
                 if let Some(reason) = item.refusal(head, pull.number) {
@@ -1459,10 +1449,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                         id,
                         Action::Merge,
                         || self.hub.merge_requested(id, head),
-                        || {
-                            self.still_ready(id)?;
-                            Ok::<_, Interrupted>(self.hub.request_merge(id, &pull).map(|()| true)?)
-                        },
+                        || self.hub.request_merge(id, &pull).map(|()| true),
                     )?;
                 }
                 Ok(Next::Later)
@@ -1471,46 +1458,6 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 Ok(Next::Finished)
             }
         }
-    }
-
-    /// When the pull request became a draft, if it is one that holds this item.
-    fn draft_pull<'a>(&self, id: &ItemId, item: &Item, pull: Option<&'a Pull>) -> Result<Option<&'a str>, Interrupted> {
-        let Some(pull) = pull.filter(|pull| pull.state == PullState::Open) else {
-            return Ok(None);
-        };
-        let Some(time) = &pull.draft else { return Ok(None) };
-        // Somebody else's commit ends the landing of a draft too, unless ours could still be pushed on top of it.
-        let holds = item.stage == Stage::Reviewing
-            || self.ledger().has_head(id, &pull.head)?
-            || self.changes_workflows(id, item.head.as_deref().unwrap_or_default())?;
-        Ok(holds.then_some(time))
-    }
-
-    /// Many projects run no checks on a draft. So a person who turned the pull request into one has to end that.
-    fn wait_for_ready(&self, id: &ItemId, item: &Item, head: &str, time: &str) -> Result<Next, Interrupted> {
-        if !self.let_go(id, item)? {
-            return Ok(Next::Again);
-        }
-        if !item.waits_for_person {
-            self.record_wait(id, head, true)?;
-        }
-        let text = "Shipru waits because its pull request is a draft. It goes on when somebody marks the pull request as \
-                    ready for review.";
-        self.comment_once(id, &format!("draft-{time}"), text)?;
-        Ok(Next::Later)
-    }
-
-    /// Asks again just before a review, a push or a merge, since a step can take long.
-    fn still_ready(&self, id: &ItemId) -> Result<(), Interrupted> {
-        match self.hub.pull(id)? {
-            Some(pull) if pull.state == PullState::Open && pull.draft.is_some() => Err(Interrupted::Drafted),
-            _ => Ok(()),
-        }
-    }
-
-    fn record_wait(&self, id: &ItemId, head: &str, waits_for_person: bool) -> Result<(), ledger::Error> {
-        let head = head.to_owned();
-        self.record(id, &Event::MergeWait { head, waits_for_person }).map(drop)
     }
 
     fn blocked(&self, id: &ItemId, head: &str) -> Result<Option<Blocked>, Trouble> {
@@ -1758,9 +1705,6 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             return self.stop(id, item, why);
         };
 
-        if item.offered.is_none() {
-            self.still_ready(id)?;
-        }
         info!(item = %id, agent = reviewer.name, "a review begins");
         let mut issue = issue.clone();
         issue.heard.extend_from_slice(&item.turned_down);
@@ -1892,10 +1836,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             id,
             Action::Push,
             || Ok(self.hub.pushed(id)?.as_deref() == Some(head)),
-            || {
-                self.still_ready(id)?;
-                Ok::<_, Interrupted>(self.hub.push(id, head, workflows)?)
-            },
+            || self.hub.push(id, head, workflows),
         )?;
         if !pushed {
             return Ok(None);
@@ -2291,12 +2232,12 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
 
     /// Changes GitHub at most once. It asks first, and writes down what it is
     /// about to do before doing it. Returns whether it is done now.
-    fn once<E: Into<Interrupted>>(
+    fn once(
         &self,
         id: &ItemId,
         action: Action,
         done: impl Fn() -> Result<bool, Trouble>,
-        act: impl Fn() -> Result<bool, E>,
+        act: impl Fn() -> Result<bool, Trouble>,
     ) -> Result<bool, Interrupted> {
         let already = done()?;
         if let Some(pending) = self.item(id)?.and_then(|item| item.pending) {
@@ -2306,7 +2247,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             return Ok(true);
         }
         self.record(id, &Event::Intended { action })?;
-        let done = act().map_err(Into::into)?;
+        let done = act()?;
         self.settle(id, action, done, None)?;
         Ok(done)
     }
