@@ -127,9 +127,11 @@ enum Row {
     Invalid(serde::de::IgnoredAny),
 }
 
+const PER_KIND: usize = 10;
+type Revisions = BTreeMap<(String, String), Candidate>;
+
 /// Validate even the revisions beyond the cut before returning the answer key.
-pub fn sample(path: &Path) -> Result<Vec<u8>, String> {
-    const PER_KIND: usize = 10;
+fn candidates(path: &Path) -> Result<Revisions, String> {
     let input = fs::read(path).map_err(|_| "can't read candidates")?;
     let rows: Vec<Row> = serde_json::from_slice(&input).map_err(|_| "expected a JSON array of candidates")?;
     let mut revisions = BTreeMap::new();
@@ -145,28 +147,67 @@ pub fn sample(path: &Path) -> Result<Vec<u8>, String> {
         }
     }
 
+    Ok(revisions)
+}
+
+fn groups(revisions: &Revisions) -> [(&'static str, Vec<&Candidate>); 3] {
     let mut found = Vec::new();
     let mut repaired = Vec::new();
     let mut clean = Vec::new();
-    for candidate in revisions.into_values() {
+    for candidate in revisions.values() {
         match candidate.answer {
             Answer::FoundInReview { .. } => found.push(candidate),
             Answer::RepairedAfterMerge { .. } => repaired.push(candidate),
             Answer::Clean { .. } => clean.push(candidate),
         }
     }
-    let mut selected = Vec::new();
-    for (kind, group) in [
+    [
         ("found_in_review", found),
         ("repaired_after_merge", repaired),
         ("clean", clean),
-    ] {
+    ]
+}
+
+pub fn sample(path: &Path) -> Result<Vec<u8>, String> {
+    let revisions = candidates(path)?;
+    let mut selected = Vec::new();
+    for (kind, group) in groups(&revisions) {
         if group.len() < PER_KIND {
             return Err(format!("{kind} has {} candidates, needs {PER_KIND}", group.len()));
         }
         selected.extend(group.into_iter().take(PER_KIND));
     }
-    let mut json = serde_json::to_vec(&selected).map_err(|_| "can't encode sample")?;
+    json_line(&selected)
+}
+
+#[derive(Serialize)]
+struct Revision {
+    repo: String,
+    commit: String,
+    writer_family: String,
+}
+
+pub fn manifest(path: &Path) -> Result<Vec<u8>, String> {
+    let revisions = candidates(path)?;
+    for (kind, group) in groups(&revisions) {
+        if group.len() != PER_KIND {
+            return Err(format!("{kind} has {} candidates, needs {PER_KIND}", group.len()));
+        }
+    }
+    // Use the map's repository and commit order so the groups give nothing away.
+    let rows: Vec<_> = revisions
+        .into_iter()
+        .map(|((repo, commit), candidate)| Revision {
+            repo,
+            commit,
+            writer_family: candidate.writer_family,
+        })
+        .collect();
+    json_line(&rows)
+}
+
+fn json_line(rows: &[impl Serialize]) -> Result<Vec<u8>, String> {
+    let mut json = serde_json::to_vec(rows).map_err(|_| "can't encode sample")?;
     json.push(b'\n');
     Ok(json)
 }

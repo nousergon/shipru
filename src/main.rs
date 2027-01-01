@@ -142,6 +142,10 @@ enum Command {
     /// different full SHA for repair_commit and name the test that fails on commit
     /// and passes on the repair. Shipru checks the fields only.
     CompareSample { candidates: PathBuf },
+    /// Export controller input from compare-sample without the answer key.
+    ///
+    /// Each row gives the code repository, commit and writer family for reviewer eligibility.
+    CompareManifest { sample: PathBuf },
     /// Prove that no item was lost, and count the items in each stage
     Verify,
     /// How Shipru calls itself, to run a check in a network of its own
@@ -165,6 +169,14 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
             .map_err(|_| "can't write sample")?;
         return Ok(());
     }
+    if let Command::CompareManifest { sample } = &cli.command {
+        let manifest = compare::manifest(sample)?;
+        io::stdout()
+            .lock()
+            .write_all(&manifest)
+            .map_err(|_| "can't write manifest")?;
+        return Ok(());
+    }
     let config = Config::open(&cli.config)?;
     let ledger = config.folder.join("ledger.db");
     match &cli.command {
@@ -172,7 +184,7 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
         Command::Doctor => doctor(&config)?,
         Command::Check { repos } => check(&config, repos)?,
         Command::App => app(&config)?,
-        Command::Inside | Command::Init { .. } | Command::CompareSample { .. } => {}
+        Command::Inside | Command::Init { .. } | Command::CompareSample { .. } | Command::CompareManifest { .. } => {}
         Command::Scan => scan(&config)?,
         Command::Run => work(&config, &ledger)?,
         Command::Status => status(&ledger, &config.pause_file())?,
