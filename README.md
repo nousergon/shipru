@@ -39,7 +39,7 @@ To count labels from the issue text in every repository, set `label_command = ["
 
 Shipru remembers the result for each issue text until restart. If the program fails, takes over five seconds, prints more than 64 KiB or gives empty or malformed output, Shipru logs the failure and sends one configured alert for that text. No label excuses review and only writers without `not_for` may begin it.
 
-An issue label in `unreviewed_labels` lets Shipru skip review unless `hold_command` or a file rule leaves the merge to a person. For these labels, Shipru runs the configured hold command after checks pass. If the command holds the change or fails to run, Shipru reviews the change before pushing it. With `review_by = "off"`, it skips review even then.
+An issue label in `unreviewed_labels` lets Shipru skip review unless `hold_command` or a file rule leaves the merge to a person. For these labels, Shipru runs the configured hold command after checks pass. If the command holds the change or fails to run, Shipru reviews the change before pushing it. Once a review has refused work on an issue, no label excuses it any more, also after a rewrite. With `review_by = "off"`, it skips review even then.
 
 To limit that exception, set `unreviewed_writers = ["codex"]` under `[roles]`. Each name must be in `write`. Every writer of the current change, including repairs, must be on the list. A person's contribution or an unknown writer rules out the exception. An empty list excuses nobody. Omit the setting to keep the label alone sufficient. With this setting, a pull request offered for review is reviewed whatever its label.
 
