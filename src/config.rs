@@ -683,7 +683,7 @@ impl Config {
             review: self.with_limits(&self.roles.review)?,
             parallel: self.limits.parallel,
         };
-        let report = |switches: Switches| switches.report(&settings, SystemTime::now());
+        let report = |switches: Switches| switches.report(&settings, self.roles.best_first, SystemTime::now());
         Ok(self.switches()?.map(report))
     }
 

@@ -13,6 +13,16 @@ Timestamps use milliseconds since 1970 UTC. A null means unavailable or inapplic
 
 For each UTC start date, `saved` and `failed` count trace saves from agent sessions recorded in the period. Sessions without a configured store are excluded.
 
+## `switches`
+
+Who works now, from the settings and the file that `[switches]` names. Missing without `[switches]`.
+
+- `allowed` lists everyone the file may choose to `write` and to `review`, and the highest `parallel`.
+- `settings` and `now` show the same three, as the settings have them and as they hold at this moment.
+- `chosen` is true while a choice from the file counts.
+- `best_first` is true while the results of `shipru compare` order the writers instead of the lists. A choice that names writers ends that.
+- `wrong` says why the file doesn't count, or is null.
+
 ## `total`
 
 Counts cover issue rounds. Outside pull requests contribute only to `reviewed`, `faults.ours` and `used`.

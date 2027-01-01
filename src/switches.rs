@@ -54,6 +54,8 @@ pub struct Report {
     pub settings: Names,
     pub now: Names,
     pub chosen: bool,
+    /// The results of `shipru compare` order the writers, and not the lists here.
+    pub best_first: bool,
     /// Why the file's choice doesn't count.
     pub wrong: Option<&'static str>,
 }
@@ -97,7 +99,7 @@ impl Switches {
         Ok(Some(Chosen { roster, names_writers }))
     }
 
-    pub fn report(&self, settings: &Roster, now: SystemTime) -> Report {
+    pub fn report(&self, settings: &Roster, best_first: bool, now: SystemTime) -> Report {
         let (chosen, wrong) = match self.choose(settings, now) {
             Ok(chosen) => (chosen, None),
             Err(why) => (None, Some(why)),
@@ -107,6 +109,7 @@ impl Switches {
             settings: settings.names(),
             now: chosen.as_ref().map_or(settings, |chosen| &chosen.roster).names(),
             chosen: chosen.is_some(),
+            best_first: best_first && !chosen.as_ref().is_some_and(|chosen| chosen.names_writers),
             wrong,
         }
     }

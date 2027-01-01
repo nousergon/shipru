@@ -649,11 +649,12 @@ fn attempt(
     let mut settings = config.settings()?;
     // They are for the service. This tries what the settings say.
     settings.switches = None;
-    let agents = if review.is_some() {
+    let agents: Vec<_> = if review.is_some() {
         settings.review_by = ReviewBy::Any;
         settings.reviewers.iter().map(|agent| agent.name.clone()).collect()
     } else {
-        config.with_a_role()
+        let agents = settings.writers.iter().chain(&settings.reviewers);
+        agents.map(|agent| agent.name.clone()).collect()
     };
     let local = &local;
     let mut shop = config.shop(&agents, local, Arc::default(), variable)?;
