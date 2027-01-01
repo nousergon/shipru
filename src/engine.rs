@@ -328,6 +328,7 @@ pub struct Settings {
     pub reviewers: Vec<Agent>,
     pub review_by: ReviewBy,
     pub unreviewed_labels: Vec<String>,
+    pub unreviewed_writers: Option<Vec<String>>,
     /// Failed drafts before the item stops.
     pub attempts: u32,
     /// Reviews in a row that may turn one version down.
@@ -1441,9 +1442,11 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         // A draft that nobody may review can't land, so it isn't written. It builds on what others wrote before it.
         let wrote = self.workshop.writers(id)?;
         let before = self.barred(&wrote);
+        let skips = self.skips_review(issue);
         let usable = |writer: &&Agent| {
             !writer.not_for.iter().any(|label| issue.labels.contains(label))
-                && (self.skips_review(issue).is_some()
+                && (skips == Some(Unreviewed::Off)
+                    || skips == Some(Unreviewed::Label) && self.excused(&wrote, Some(&writer.name))
                     || before.as_ref().is_some_and(|before| {
                         let all = [&before[..], std::slice::from_ref(&writer.family)].concat();
                         self.reviewers(&all).next().is_some()
@@ -1531,7 +1534,16 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         if item.refused_by.len() >= 2 {
             return self.stop(id, item, StopReason::ContentRefused);
         }
-        let skips = self.skips_review(issue).filter(|_| before.is_none());
+        let mut skips = self.skips_review(issue).filter(|_| before.is_none());
+        let mut writers = None;
+        if skips == Some(Unreviewed::Label) && !issue.offered && self.settings.unreviewed_writers.is_some() {
+            let wrote = self.workshop.writers(id)?;
+            // The branch history must account for the writer recorded for this version.
+            if item.writer.as_ref().is_none_or(|last| !wrote.contains(last)) || !self.excused(&wrote, None) {
+                skips = None;
+            }
+            writers = Some(Self::with_last(wrote, item));
+        }
         let unready = match skips {
             Some(Unreviewed::Label) if issue.offered => {
                 Some("A change with this label needs no review. To ask for one, give it another complexity.".into())
@@ -1558,9 +1570,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             let text = explain(self.retry(id, item), why, &format!(" {lacks}"));
             return self.say_stop(id, item, why, &mark, &text);
         }
-        let families = match &item.offered {
-            Some(families) => Some(families.clone()),
-            None => self.barred(&self.writers(id, item)?),
+        let families = match (&item.offered, writers) {
+            (Some(families), _) => Some(families.clone()),
+            (None, Some(wrote)) => self.barred(&wrote),
+            (None, None) => self.barred(&self.writers(id, item)?),
         };
         let Some(families) = families else {
             return self.stop(id, item, StopReason::NoAgent);
@@ -1799,6 +1812,14 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         excused.then_some(Unreviewed::Label)
     }
 
+    /// A proposed writer counts alongside everyone who already wrote into the branch.
+    fn excused(&self, wrote: &[String], next: Option<&String>) -> bool {
+        self.settings
+            .unreviewed_writers
+            .as_ref()
+            .is_none_or(|allowed| wrote.iter().chain(next).all(|name| allowed.contains(name)))
+    }
+
     /// Who may review what models of these families wrote.
     fn reviewers<'a>(&'a self, families: &'a [String]) -> impl Iterator<Item = &'a Agent> {
         let any = self.settings.review_by == ReviewBy::Any;
@@ -1810,9 +1831,12 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
 
     /// Everyone who wrote what is under review. Who says that nothing has to change has no commit.
     fn writers(&self, id: &ItemId, item: &Item) -> Result<Vec<String>, Trouble> {
-        let mut writers = self.workshop.writers(id)?;
+        Ok(Self::with_last(self.workshop.writers(id)?, item))
+    }
+
+    fn with_last(mut writers: Vec<String>, item: &Item) -> Vec<String> {
         writers.extend(item.writer.clone().filter(|last| !writers.contains(last)));
-        Ok(writers)
+        writers
     }
 
     /// The families that may not review what these agents wrote. `None` if nobody can say.

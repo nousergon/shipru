@@ -141,6 +141,8 @@ review = ["codex", "deepseek"]
 # For these labels, Shipru runs the configured hold_command after checks pass. If it holds the change or
 # fails to run, Shipru reviews the change before pushing it unless review_by = "off".
 # unreviewed_labels = ["easy"]
+# Limit that exception to changes written entirely by these agents from write. An empty list excuses nobody.
+# unreviewed_writers = ["codex"]
 # Once `shipru compare` has graded every writer on at least ten of the same tasks, the cheapest one that solves at least
 # half of them goes first. `kinds` are labels that tell easy issues from hard ones, and each kind has its own best.
 best_first = true

@@ -35,6 +35,8 @@ In a shared GitHub tracker or Linear, put `Repo: owner/name` on its own line, si
 
 An issue label in `unreviewed_labels` lets Shipru skip review unless `hold_command` or a file rule leaves the merge to a person. For these labels, Shipru runs the configured hold command after checks pass. If the command holds the change or fails to run, Shipru reviews the change before pushing it. With `review_by = "off"`, it skips review even then.
 
+To limit that exception, set `unreviewed_writers = ["codex"]` under `[roles]`. Each name must be in `write`. Every writer of the current change, including repairs, must be on the list. A person's contribution or an unknown writer rules out the exception. An empty list excuses nobody. Omit the setting to keep the label alone sufficient. Pull requests offered for review are unaffected.
+
 More: [retries, bots, reviews, merging and Linear](docs/github.md).
 
 ## Commands
