@@ -521,7 +521,11 @@ impl Github {
     /// Use the tracker address only for the reply. Never admit it as a fallback repository.
     fn stop_unknown(&self, place: &str, issue: &IssueNode) -> Result<(), Trouble> {
         let ready = &self.labels.ready;
-        if issue.state != "OPEN" || !has_label(ready, &issue.labels) || self.named(place, issue).is_none() {
+        if issue.state != "OPEN" || !has_label(ready, &issue.labels) {
+            return Ok(());
+        }
+        if self.named(place, issue).is_none() {
+            issue.warn_unknown_repo(place);
             return Ok(());
         }
         let label = issue.labelling(ready)?;
@@ -823,9 +827,7 @@ impl Hub for &Github {
     }
 
     fn ready(&self, place: &str) -> Result<Vec<(ItemId, Issue)>, Trouble> {
-        self.list_ready(place, |issue| {
-            warn!(place, issue = issue.number, "names no repository in the settings")
-        })
+        self.list_ready(place, |issue| issue.warn_unknown_repo(place))
     }
 
     fn ready_for_work(&self, place: &str, fault: &dyn Fn(Ours)) -> Result<Vec<(ItemId, Issue)>, Trouble> {
@@ -1489,6 +1491,10 @@ impl Happened {
 }
 
 impl IssueNode {
+    fn warn_unknown_repo(&self, place: &str) {
+        warn!(place, issue = self.number, "names no repository in the settings");
+    }
+
     // Removing a label leaves its event in the timeline.
     fn labelling(&self, name: &str) -> Result<&Happened, Trouble> {
         last_labelling(name, &self.timeline_items)
@@ -1616,6 +1622,33 @@ mod tests {
         let contexts = json!({ "nodes": [], "pageInfo": { "hasNextPage": true, "endCursor": null } });
         let commit = json!({ "statusCheckRollup": { "contexts": contexts } });
         assert!(check_page(&commit, &mut None).is_err());
+    }
+
+    #[test]
+    fn a_tracker_with_no_default_silently_skips_an_issue_without_a_repo_line() {
+        let example = include_str!("../../shipru.example.toml");
+        let place = "owner/tracker";
+        let github = crate::config::Config::read(&format!("{example}\n[github]\ntracker = '{place}'"))
+            .unwrap()
+            .github(|_| Some("unused".into()))
+            .unwrap();
+        let issue: IssueNode = serde_json::from_value(json!({
+            "number": 7, "title": "Fix it", "body": "Fix it", "state": "OPEN",
+            "issueDependenciesSummary": {"blockedBy": 0},
+            "labels": {"nodes": [{"name": "ready"}]},
+            "userContentEdits": {"nodes": []}, "timelineItems": {"nodes": []}
+        }))
+        .unwrap();
+        assert!(github.id(place, &issue).is_none());
+        let log = tempfile::NamedTempFile::new().unwrap();
+        tracing::subscriber::with_default(crate::log::json(log.reopen().unwrap()), || {
+            for _ in 0..2 {
+                github.stop_unknown(place, &issue).unwrap();
+            }
+        });
+        let log = std::fs::read_to_string(log.path()).unwrap();
+        assert_eq!(log.matches("names no repository in the settings").count(), 2);
+        assert_eq!(log.matches(r#""issue":7"#).count(), 2);
     }
 
     #[test]

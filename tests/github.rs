@@ -1081,8 +1081,17 @@ fn a_bad_repo_line_waits_in_silence_or_is_told_twice_after_a_failed_delete() {
         assert!(poll().is_empty());
     });
     assert_eq!(faults.get(), 1);
-    assert_eq!(setup.requests(delete).len(), 2);
     assert_eq!(current.lock().unwrap()["labels"]["nodes"], json!([]));
+
+    let mut fixed = issue(user("owner"), json!([]), &[]);
+    fixed["timelineItems"]["nodes"][0]["id"] = json!("L2");
+    fixed["body"] = json!("Repo: o/other\nParent: o/plan#1.");
+    *current.lock().unwrap() = fixed;
+    assert_eq!(poll()[0].0.repo(), "o/other");
+    current.lock().unwrap()["body"] = json!("Fix it");
+    assert_eq!(poll()[0].0, id());
+
+    assert_eq!(setup.requests(delete).len(), 2);
     let comments = setup.requests(post);
     assert_eq!(comments.len(), 1);
     let text = comments[0]["body"].as_str().unwrap();
@@ -1094,14 +1103,6 @@ fn a_bad_repo_line_waits_in_silence_or_is_told_twice_after_a_failed_delete() {
     assert_eq!(log.matches("names no repository").count(), 1);
     assert!(log.contains(r#""issue":7"#));
     assert!(!log.contains("Parent") && !text.contains("Parent"));
-
-    let mut fixed = issue(user("owner"), json!([]), &[]);
-    fixed["timelineItems"]["nodes"][0]["id"] = json!("L2");
-    fixed["body"] = json!("Repo: o/other\nParent: o/plan#1.");
-    *current.lock().unwrap() = fixed;
-    assert_eq!(poll()[0].0.repo(), "o/other");
-    current.lock().unwrap()["body"] = json!("Fix it");
-    assert_eq!(poll()[0].0, id());
 }
 
 #[test]

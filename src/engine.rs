@@ -176,7 +176,7 @@ pub trait Hub: Sync + Visibility {
     }
     /// Every open issue with the ready label in one of them.
     fn ready(&self, place: &str) -> Result<Vec<(ItemId, Issue)>, Trouble>;
-    /// Unlike a scan, admission can stop requests that name no repository.
+    /// Only admission can stop a request with an unrecognized `Repo:` line.
     fn ready_for_work(&self, place: &str, _fault: &dyn Fn(Ours)) -> Result<Vec<(ItemId, Issue)>, Trouble> {
         self.ready(place)
     }
