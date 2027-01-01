@@ -49,7 +49,7 @@ END
 # With the settings in a file of that name.
 attempt() {
     : > "$work/calls"
-    HOME=$work/home CODEX_CONFIG=$config ANTHROPIC_API_KEY=made-up ROUTER_KEY=made-up PATH=$work/node_modules/.bin:$PATH \
+    HOME=$work/home CODEX_CONFIG=$config ANTHROPIC_API_KEY=made-up ROUTER_KEY=made-up-for-the-router PATH=$work/node_modules/.bin:$PATH \
         "$shipru" --config "$work/$1.toml" try "$work/issue.md" --code "$3" > "$work/said" 2>&1 || true
     if grep -q "$2" "$work/said"; then
         echo "$1: works"

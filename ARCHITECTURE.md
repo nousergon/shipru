@@ -18,6 +18,7 @@ One row per module. A new module adds its row.
 | `src/workshop.rs`                 | Where a step happens: a fresh folder, a sandbox around it, an agent or the check in it |
 | `src/trace.rs`                   | One agent run as redacted OpenTelemetry GenAI OTLP JSON Lines, and where to save them |
 | `src/agent.rs`                    | One session with any agent, over the Agent Client Protocol |
+| `src/door.rs` | The way from an agent to the router, where the real key takes the place of a made-up one |
 | `src/pi.rs` | What only Pi needs: its settings files and its token count |
 | `src/config.rs` | The settings file, and what each known agent needs |
 | `src/dashboard.rs`, `.html`, `.js` | A page that shows the metrics, and computes none of its own |
