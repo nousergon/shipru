@@ -138,6 +138,14 @@ query($owner: String!, $name: String!, $trackerOwner: String!, $tracker: String!
   }
 }";
 
+/// Apart from `ITEM`, so that labels GitHub can't show never hide what there is to call off.
+const LABELS: &str = "
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+    headRefOid labels(first: 100) { nodes { name } pageInfo { hasNextPage } }
+  } }
+}";
+
 /// A request that its author dismissed is not among them.
 const WISHES: &str = "
 query($pull: ID!) {
@@ -309,19 +317,24 @@ impl Github {
 
     /// Everything about an item, in one question.
     fn look(&self, id: &ItemId) -> Result<Repository, Trouble> {
-        let (owner, name) = id.repo().split_once('/').unwrap_or_default();
-        let (tracker_owner, tracker) = id.tracker().split_once('/').unwrap_or_default();
-        let branch = git::branch(&id.key());
         let linear = self.linear(id)?;
-        let variables = json!({
-            "owner": owner, "name": name, "trackerOwner": tracker_owner, "tracker": tracker,
-            "number": id.number(), "here": linear.is_none(), "ref": format!("refs/heads/{branch}"), "branch": branch,
-        });
-        let mut at = self.ask(id.repo(), &format!("{ITEM}{ISSUE}"), &variables)?;
+        let mut at = self.look_at(id, linear.is_none())?;
         if let Some(linear) = linear {
             at.issue = linear.issue(id)?;
         }
         Ok(at)
+    }
+
+    /// `here` asks for the issue too.
+    fn look_at(&self, id: &ItemId, here: bool) -> Result<Repository, Trouble> {
+        let (owner, name) = id.repo().split_once('/').unwrap_or_default();
+        let (tracker_owner, tracker) = id.tracker().split_once('/').unwrap_or_default();
+        let branch = git::branch(&id.key());
+        let variables = json!({
+            "owner": owner, "name": name, "trackerOwner": tracker_owner, "tracker": tracker,
+            "number": id.number(), "here": here, "ref": format!("refs/heads/{branch}"), "branch": branch,
+        });
+        self.ask(id.repo(), &format!("{ITEM}{ISSUE}"), &variables)
     }
 
     fn ask(&self, repo: &str, query: &str, variables: &Value) -> Result<Repository, Trouble> {
@@ -1010,20 +1023,44 @@ impl Hub for &Github {
         Ok(pull.head_ref_oid == head && (pull.auto_merge_request.is_some() || pull.merge_queue_entry.is_some()))
     }
 
+    fn review_asked(&self, id: &ItemId, pull: &Pull) -> Result<bool, Trouble> {
+        let Some(label) = &self.labels.review else {
+            return Ok(false);
+        };
+        let (owner, name) = id.repo().split_once('/').unwrap_or_default();
+        let variables = json!({ "owner": owner, "name": name, "number": pull.number });
+        let token = self.token(id.repo(), Purpose::Read)?;
+        let answer = self
+            .http
+            .graphql(&token, LABELS, &variables)
+            .map_err(|error| trouble(error.what, "GitHub could not read the pull request's labels".into()))?;
+        let found = &answer["repository"]["pullRequest"];
+        let page = Page::<Name>::deserialize(&found["labels"])
+            .ok()
+            .filter(|page| !page.page_info.has_next_page && found["headRefOid"] == pull.head.as_str());
+        let missing = "GitHub did not return all labels of the pull request at this commit";
+        let page = page.ok_or_else(|| trouble(Ours::Unreachable, missing.into()))?;
+        Ok(has_label(label, &Nodes { nodes: page.nodes }))
+    }
+
     /// GitHub merges once everything it requires has passed. If nothing is
     /// left to wait for it refuses to wait, so then it is asked to merge now.
-    fn request_merge(&self, id: &ItemId, wanted: &Pull) -> Result<(), Trouble> {
+    fn request_merge(&self, id: &ItemId, looked: &Pull, unreviewed: bool) -> Result<bool, Trouble> {
         let (at, pull) = self.open(id)?;
-        if pull.number != wanted.number {
-            let detail = format!("pull request {} took the place of {}", pull.number, wanted.number);
+        if pull.number != looked.number {
+            let detail = format!("pull request {} took the place of {}", pull.number, looked.number);
             return Err(trouble(Ours::Refused, detail));
         }
-        let head = &wanted.head;
+        let head = &looked.head;
         let token = self.token(id.repo(), Purpose::Merge)?;
         let mut wanted = json!({ "pull": pull.id, "head": head });
+        let queue = self.rules(id.repo())?.1.queue;
+        if unreviewed && self.review_asked(id, looked)? {
+            return Ok(false);
+        }
         // A merge queue has a method of its own, and there is no way past it.
-        if self.rules(id.repo())?.1.queue {
-            return self.http.graphql(&token, MERGE, &wanted).map(drop);
+        if queue {
+            return self.http.graphql(&token, MERGE, &wanted).map(|_| true);
         }
         let method = match at {
             Repository {
@@ -1038,17 +1075,21 @@ impl Hub for &Github {
         };
         wanted["method"] = method.to_uppercase().into();
         if self.http.graphql(&token, MERGE, &wanted).is_ok() {
-            return Ok(());
+            return Ok(true);
         }
         let path = format!("/repos/{}/pulls/{}/merge", id.repo(), pull.number);
         self.http
             .put(&token, &path, &json!({ "sha": head, "merge_method": method }))
-            .map(drop)
+            .map(|_| true)
     }
 
     fn call_off(&self, id: &ItemId) -> Result<(), Trouble> {
-        let at = self.look(id)?;
-        let Some(pull) = self.current(&at).filter(|pull| pull.state == "OPEN") else {
+        // Without the issue, which an open pull request doesn't need, and whose labels may be unreadable too.
+        let pulls = self.look_at(id, false)?.pull_requests;
+        let unknown = || trouble(Ours::Unreachable, "GitHub did not return the pull requests".into());
+        let pulls = pulls.ok_or_else(unknown)?.nodes;
+        let open = |pull: &&PullNode| !pull.is_cross_repository && pull.state == "OPEN";
+        let Some(pull) = pulls.iter().rev().find(open) else {
             return Ok(());
         };
         let asked = [
@@ -1765,6 +1806,9 @@ mod tests {
         let base = json!({ "owner": owner, "name": name, "base": variable("GITHUB_SHA") });
         let base = github.http.graphql(&token, BASE, &base).unwrap();
         assert!(base["repository"]["now"]["target"].is_object());
+
+        let labels = json!({ "owner": owner, "name": name, "number": 999_999 });
+        github.http.graphql(&token, LABELS, &labels).unwrap();
 
         // These need a pull request. GitHub checks the words first, so a made-up one will do.
         let wanted = json!({ "pull": "PR_none", "head": variable("GITHUB_SHA"), "method": "SQUASH" });

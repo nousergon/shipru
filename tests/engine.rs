@@ -21,8 +21,8 @@ use shipru::{
     switches::{Roster, Switches},
 };
 use shipru_core::{
-    Cancelled, Draft, Event, Fault, Finding, Item, ItemId, MergedBy, Ours, Role, Seconds, Stage, StopReason, Verdict,
-    Work,
+    Action, Cancelled, Draft, Event, Fault, Finding, Item, ItemId, MergedBy, Ours, Role, Seconds, Stage, StopReason,
+    Verdict, Work,
 };
 use tempfile::TempDir;
 
@@ -93,6 +93,13 @@ struct State {
     clicked: bool,
     /// GitHub merges while it is being asked not to.
     faster: bool,
+    /// Our pull request has the review label, or its labels can't be read.
+    review_label: bool,
+    labels_lost: bool,
+    /// The call that the label comes with.
+    label_with: Option<&'static str>,
+    /// GitHub refuses to take back a request to merge.
+    stuck: bool,
     /// The issue is public and the code isn't.
     leaks: bool,
     /// Someone else pushed to the branch.
@@ -316,17 +323,41 @@ impl Hub for &World {
     fn write_verdict(&self, _: &ItemId, head: &str, text: &str, _: &[String]) -> Result<(), Trouble> {
         self.change(format!("verdict {head}"), |s| {
             s.verdicts.insert(head.into(), text.into());
+            s.review_label |= s.label_with == Some("verdict");
         })
     }
     fn merge_requested(&self, _: &ItemId, head: &str) -> Result<bool, Trouble> {
-        Ok(self.call(|s| s.merging.contains(head)))
+        Ok(self.call(|s| {
+            s.review_label |= s.label_with == Some("look");
+            s.merging.contains(head)
+        }))
     }
-    fn request_merge(&self, _: &ItemId, Pull { head, .. }: &Pull) -> Result<(), Trouble> {
-        self.change(format!("merge {head}"), |s| {
-            s.merging.insert(head.clone());
+    fn review_asked(&self, _: &ItemId, _: &Pull) -> Result<bool, Trouble> {
+        self.call(|s| {
+            if s.labels_lost {
+                Err(REFUSED)
+            } else {
+                Ok(s.review_label)
+            }
         })
     }
+    fn request_merge(&self, _: &ItemId, Pull { head, .. }: &Pull, unreviewed: bool) -> Result<bool, Trouble> {
+        {
+            let mut state = self.state();
+            state.review_label |= state.label_with == Some("merge");
+            if unreviewed && state.review_label {
+                return Ok(false);
+            }
+        }
+        self.change(format!("merge {head}"), |s| {
+            s.merging.insert(head.clone());
+        })?;
+        Ok(true)
+    }
     fn call_off(&self, id: &ItemId) -> Result<(), Trouble> {
+        if self.state().stuck {
+            return Err(REFUSED);
+        }
         self.call(|s| {
             let asked = !s.merging.is_empty() && s.pulls.get(id).is_some_and(|pull| pull.state == PullState::Open);
             if asked && s.faster {
@@ -4568,4 +4599,114 @@ fn a_change_that_needs_no_review_waits_for_one_or_says_that_it_had_one() {
     assert_eq!(state.asked.len(), 1, "{:?}", state.asked);
     assert!(state.verdicts["c1"].contains("Not reviewed"), "{:?}", state.verdicts);
     assert!(state.merging.contains("c1"));
+}
+
+fn labelled_small() -> Setup {
+    let setup = Setup::new();
+    setup.world.state().issues.get_mut(&id()).unwrap().labels = vec!["small".into()];
+    setup
+}
+
+#[test]
+fn a_small_change_merges_although_its_review_label_came_with_the_verdict_or_later() {
+    for with in ["verdict", "look", "merge"] {
+        let setup = labelled_small();
+        setup.world.state().label_with = Some(with);
+        setup.drive();
+        // The newest code is not taken in either, which would end in giving the item up.
+        for blocked in [Blocked::Behind, Blocked::TakenOver] {
+            setup.world.state().blocked = vec![blocked];
+            setup.drive();
+        }
+        assert_eq!(setup.changes(), ["push c1", "open pull", "verdict c1"], "{with}");
+        assert_eq!(setup.item().stage, Stage::Landing, "{with}");
+        setup.world.state().label_with = None;
+        setup.world.state().review_label = false;
+        setup.drive();
+        assert_eq!(setup.item().stage, Stage::Landed, "{with}");
+    }
+}
+
+#[test]
+fn a_review_label_on_a_reviewed_change_holds_its_merge() {
+    let setup = Setup::new();
+    setup.world.state().review_label = true;
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Landed);
+}
+
+#[test]
+fn a_merge_goes_ahead_although_a_review_was_asked_for_since() {
+    for change in ["label", "late label", "lost", "mute"] {
+        let setup = labelled_small();
+        let engine = setup.engine();
+        engine.admit().unwrap();
+        while engine.step(&id()).unwrap() == Next::Again {}
+        assert!(setup.world.state().merging.contains("c1"));
+        {
+            let mut state = setup.world.state();
+            state.review_label = matches!(change, "label" | "mute");
+            state.label_with = (change == "late label").then_some("look");
+            state.labels_lost = change == "lost";
+            // Nothing that fails on the way may keep the merge we asked for.
+            state.mute = change == "mute";
+            state.stuck = change != "late label";
+        }
+        if setup.world.state().stuck {
+            engine.step(&id()).unwrap();
+            assert!(setup.world.state().merging.contains("c1"), "{change}");
+            setup.world.state().stuck = false;
+        }
+        for _ in 0..2 {
+            engine.step(&id()).unwrap();
+            let state = setup.world.state();
+            assert!(state.merging.is_empty(), "{change}");
+            assert_eq!(state.changes[3..], ["merge c1", "call off"], "{change}");
+        }
+        drop(engine);
+        assert_eq!(setup.item().stage, Stage::Landing, "{change}");
+    }
+}
+
+#[test]
+fn a_restart_forgets_that_a_review_was_asked_for() {
+    for (before, lost) in [(true, false), (false, false), (true, true), (false, true)] {
+        // Crash at each call until it is the request to merge.
+        let setup = (5..50)
+            .find_map(|calls| {
+                let setup = labelled_small();
+                setup.world.state().fuse = Some((calls, before));
+                catch_unwind(AssertUnwindSafe(|| setup.drive())).err()?;
+                setup.world.state().fuse = None;
+                (setup.item().pending == Some(Action::Merge)).then_some(setup)
+            })
+            .unwrap();
+        let sent = setup.changes().len();
+        setup.world.state().review_label = !lost;
+        setup.world.state().labels_lost = lost;
+        setup.world.state().stuck = true;
+        setup.engine().step(&id()).unwrap();
+        assert_eq!(setup.item().pending, Some(Action::Merge), "it was not called off yet");
+        setup.world.state().stuck = false;
+        setup.drive();
+        setup.drive();
+        let changes = setup.changes();
+        let expected: &[&str] = if before { &[] } else { &["call off"] };
+        assert_eq!(changes[sent..], *expected, "before: {before}, lost: {lost}");
+        assert_eq!(setup.item().pending, None);
+        assert_eq!(setup.item().stage, Stage::Landing);
+    }
+}
+
+#[test]
+fn a_merge_that_was_faster_than_the_review_label_is_lost() {
+    let setup = labelled_small();
+    let engine = setup.engine();
+    engine.admit().unwrap();
+    while engine.step(&id()).unwrap() == Next::Again {}
+    setup.world.state().review_label = true;
+    setup.world.state().faster = true;
+    assert_eq!(engine.step(&id()).unwrap(), Next::Again);
+    assert_eq!(engine.step(&id()).unwrap(), Next::Finished);
+    assert_eq!(setup.merged_by(), MergedBy::Shipru);
 }
