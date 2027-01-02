@@ -95,7 +95,7 @@ tools = ["/home/me/.cargo", "/home/me/.rustup"]
 
 # What follows, up to [limits], can also stand in a file of its own. Name it at the top, as models_file = "models.toml".
 
-# For each agent with a `model`. Any address that speaks the OpenAI-compatible interface.
+# For each agent with a `model` that runs in Pi. Any address that speaks the OpenAI-compatible interface.
 # An agent of the family openai is called at its /responses, any other at its /chat/completions. So a host of an open
 # model of OpenAI has to offer /responses too.
 [router]
@@ -108,7 +108,8 @@ key_env = "ROUTER_KEY"
 # configured through CODEX_CONFIG. Other adapters must forward TRACEPARENT themselves.
 # For any agent, list environment variable names in env; Shipru replaces every {job} in their values with the session's SHIPRU_JOB.
 
-# Uses your own Codex sign-in.
+# Uses your own Codex sign-in. To choose Codex's model, set both runs = "codex" and model.
+# Without model, Codex chooses its own.
 [agents.codex]
 family = "openai"
 # Set public_only = true to require public GitHub repositories for both the code and the issue before each session.

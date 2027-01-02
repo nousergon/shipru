@@ -196,7 +196,7 @@ struct InstallSettings {
 struct AgentSettings {
     /// Which agent program. Without it, an agent with a model runs in Pi and any other is named after its program.
     runs: Option<String>,
-    /// A name the router knows.
+    /// A name the router or Codex knows.
     model: Option<String>,
     family: String,
     /// When to stop it, by what it says it used in 24 hours.
@@ -895,6 +895,17 @@ impl Config {
                 })?);
             }
             "codex" => {
+                const CONFIG: &str = "CODEX_CONFIG";
+                let listed = variables.iter().any(|name| name == CONFIG);
+                if listed || agent.model.is_some() {
+                    variables.retain(|name| name != CONFIG);
+                    let value = if listed { variable(CONFIG) } else { None };
+                    if value.is_none() && agent.model.is_none() {
+                        return Err(wrong(format!("{name} needs the variable {CONFIG}")));
+                    }
+                    let config = codex_config(value.as_deref().unwrap_or("{}"), agent.model.as_deref())?;
+                    program.env.push((CONFIG.into(), config));
+                }
                 program.command = vec!["codex-acp".into()];
                 from = Some("@agentclientprotocol/codex-acp");
                 // Its own sandbox can't start inside ours on Linux, and ours holds it to the same limits.
@@ -955,21 +966,26 @@ impl Config {
             });
         }
         for wanted in variables {
-            let mut value = variable(&wanted).ok_or_else(|| wrong(format!("{name} needs the variable {wanted}")))?;
-            if runs == "codex" && wanted == "CODEX_CONFIG" {
-                value = codex_headers(&value)?;
-            }
+            let value = variable(&wanted).ok_or_else(|| wrong(format!("{name} needs the variable {wanted}")))?;
             program.env.push((wanted, value));
         }
         Ok(program)
     }
 }
 
-fn codex_headers(value: &str) -> Result<String, Error> {
-    let invalid = || wrong("invalid provider headers in CODEX_CONFIG");
+fn codex_config(value: &str, model: Option<&str>) -> Result<String, Error> {
+    let invalid = || wrong("invalid CODEX_CONFIG");
     let mut config: serde_json::Value = serde_json::from_str(value).map_err(|_| invalid())?;
-    let Some(providers) = config.get_mut("model_providers") else {
-        return Ok(value.into());
+    let fields = config.as_object_mut().ok_or_else(invalid)?;
+    if let Some(model) = model {
+        fields.insert("model".into(), model.into());
+    }
+    let Some(providers) = fields.get_mut("model_providers") else {
+        return Ok(if model.is_some() {
+            config.to_string()
+        } else {
+            value.into()
+        });
     };
     for provider in providers.as_object_mut().ok_or_else(invalid)?.values_mut() {
         let fields = provider.as_object_mut().ok_or_else(invalid)?;
