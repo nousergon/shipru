@@ -14,7 +14,7 @@ use shipru::{
     compare::{self, Book, Comparison, Past},
     engine::{Agent, Change, Failure, Issue, Session, Trouble, Visibility, Workshop},
     git::{Remote, Repo},
-    workshop::{Install, Limits, Program, Project, RepeatReviews, Shop, Source},
+    workshop::{Install, Limits, Program, Project, Shop, Source},
 };
 use shipru_core::{Draft, Fault, Finding, ItemId, Ours, Tokens, TurnedDown, Verdict};
 use tempfile::TempDir;
@@ -98,7 +98,6 @@ impl Setup {
                 check: minute,
                 free: 0,
                 kept_free: 0,
-                repeat_reviews: RepeatReviews::default(),
                 review_lines: None,
                 uncounted: vec![],
                 rules_answered: false,
@@ -1221,23 +1220,19 @@ fn a_pull_request_from_a_fork_that_the_reviewer_never_sees() {
     assert_eq!(session.result.unwrap(), Verdict::Pass);
 }
 
-fn turned_down(head: &str, findings: &str) -> TurnedDown {
-    TurnedDown {
-        head: head.into(),
-        by: None,
-        findings: findings.into(),
-    }
-}
-
 #[test]
-fn the_setting_alone_decides_how_a_repeat_is_read() {
+fn a_repeat_omits_the_whole_change_or_the_earlier_findings() {
     let mut setup = Setup::new("echo three >> kept.txt", r#"{\"verdict\":\"pass\"}"#);
     let first = setup.written().head;
     setup.shop.projects.get_mut("o/r").unwrap().workflows = true;
     setup.act("echo four >> kept.txt; mkdir -p .github/workflows; echo x > .github/workflows/a.yml");
     let head = setup.written().head;
     let again = Issue {
-        heard: vec![turned_down(&first, "missing four")],
+        heard: vec![TurnedDown {
+            head: first,
+            by: None,
+            findings: "missing four".into(),
+        }],
         ..issue()
     };
     setup.act(
@@ -1248,125 +1243,8 @@ fn the_setting_alone_decides_how_a_repeat_is_read() {
            grep -qF 'missing four' "$HOME/prompt" &&
            grep -qF '\n three\n+four' "$HOME/prompt" || SAY='{}'"#,
     );
-    let review = |setup: &Setup| {
-        setup
-            .shop
-            .review(&setup.id, &again, &head, "fake", None)
-            .result
-            .unwrap()
-    };
-    assert_eq!(review(&setup), Verdict::Pass);
-    setup.shop.limits.repeat_reviews = RepeatReviews::Repair;
-    setup.act(r#"grep -q 'This changes GitHub workflows.*Review the repair' "$HOME/prompt" || SAY='{}'"#);
-    assert_eq!(review(&setup), Verdict::Pass);
-}
-
-#[test]
-fn a_repaired_change_is_read_from_the_start_again() {
-    let mut setup = Setup::new("echo three >> kept.txt", r#"{\"verdict\":\"pass\"}"#);
-    setup.shop.limits.repeat_reviews = RepeatReviews::Repair;
-    let first = setup.written().head;
-    setup.act("echo four >> kept.txt");
-    let second = setup.written().head;
-    setup.act("echo five >> kept.txt");
-    let head = setup.written().head;
-    setup.publish("other.txt", "unrelated");
-    setup.act(
-        r#"grep -q 'missing four' "$HOME/prompt" &&
-           grep -q 'missing five' "$HOME/prompt" &&
-           grep -qF '\n four\n+five' "$HOME/prompt" &&
-           grep -qF "$HOME/change.diff" "$HOME/prompt" &&
-           grep -q '^+three' "$HOME/change.diff" &&
-           ! grep -qF '\n+three' "$HOME/prompt" &&
-           ! grep -q 'look through the whole change' "$HOME/prompt" || SAY='{}'"#,
-    );
-    for offered in [false, true] {
-        let again = Issue {
-            heard: vec![
-                turned_down(&first, "missing four"),
-                turned_down(&second, "missing five"),
-            ],
-            offered,
-            ..issue()
-        };
-        let session = setup.shop.review(&setup.id, &again, &head, "fake", None);
-        assert_eq!(session.result.unwrap(), Verdict::Pass);
-    }
-}
-
-#[test]
-fn a_change_of_the_default_branch_in_the_same_file_is_overlooked() {
-    let mut setup = Setup::new("echo three >> kept.txt", r#"{\"verdict\":\"pass\"}"#);
-    setup.shop.limits.repeat_reviews = RepeatReviews::Repair;
-    let first = setup.written().head;
-    setup.act("echo four >> kept.txt");
-    let head = setup.written().head;
-    setup.publish("kept.txt", "new first line\ntwo\n");
-    let again = Issue {
-        heard: vec![turned_down(&first, "missing four")],
-        ..issue()
-    };
-    setup.act(r#"grep -qF '\n+three\n+four' "$HOME/prompt" && grep -q 'look through the whole change' "$HOME/prompt" || SAY='{}'"#);
     let session = setup.shop.review(&setup.id, &again, &head, "fake", None);
     assert_eq!(session.result.unwrap(), Verdict::Pass);
-}
-
-#[test]
-fn a_failed_git_comparison_still_allows_a_repair_review() {
-    let mut setup = Setup::new("echo three >> kept.txt", r#"{\"verdict\":\"pass\"}"#);
-    setup.shop.limits.repeat_reviews = RepeatReviews::Repair;
-    let head = setup.written().head;
-    let repo = Repo::open(&setup.shop.dir, setup.id.repo()).unwrap();
-    // The earlier commit is readable, but has no common ancestor with the default branch.
-    let tree = format!("{head}^^{{tree}}");
-    let earlier = git(repo.folder(), &["commit-tree", &tree, "-m", "unrelated"]);
-    let again = Issue {
-        heard: vec![turned_down(earlier.trim(), "missing four")],
-        ..issue()
-    };
-    let (fault, detail) = fault(setup.shop.review(&setup.id, &again, &head, "fake", None));
-    assert_eq!(fault, Fault::Ours(Ours::Git));
-    assert!(!detail.contains(earlier.trim()));
-}
-
-#[test]
-fn a_repeat_without_an_earlier_commit_gets_the_small_task() {
-    let mut setup = Setup::new("echo three >> kept.txt", r#"{\"verdict\":\"pass\"}"#);
-    setup.shop.limits.repeat_reviews = RepeatReviews::Repair;
-    let head = setup.written().head;
-    let repo = Repo::open(&setup.shop.dir, setup.id.repo()).unwrap();
-    let same = git(
-        repo.folder(),
-        &["commit-tree", &format!("{head}^{{tree}}"), "-p", &head, "-m", "same"],
-    );
-    for (last, check) in [
-        (
-            turned_down(same.trim(), "missing four"),
-            r#"grep -q "look through the whole change" "$HOME/prompt""#,
-        ),
-        (
-            turned_down(&repo.parent(&head).unwrap(), " "),
-            r#"! grep -q "earlier reviews found" "$HOME/prompt""#,
-        ),
-        (
-            turned_down(&"0".repeat(40), "missing four"),
-            r#"! grep -q "missing four" "$HOME/prompt""#,
-        ),
-        (
-            turned_down(&head, "missing four"),
-            r#"grep -q "the same as in the last" "$HOME/prompt""#,
-        ),
-    ] {
-        let again = Issue {
-            heard: vec![last],
-            ..issue()
-        };
-        setup.act(&format!(
-            r#"{check} && grep -qF '\n+three' "$HOME/prompt" || SAY='{{}}'"#
-        ));
-        let session = setup.shop.review(&setup.id, &again, &head, "fake", None);
-        assert_eq!(session.result.unwrap(), Verdict::Pass);
-    }
 }
 
 #[test]

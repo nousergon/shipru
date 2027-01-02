@@ -28,7 +28,7 @@ use crate::{
     pi::{self, Price},
     sandbox::Host,
     switches::{self, Roster, Switches},
-    workshop::{Install, Limits, Program, Project, RepeatReviews, Shop, SignInFile},
+    workshop::{Install, Limits, Program, Project, Shop, SignInFile},
 };
 
 /// Files that decide what may merge, so no agent's change to them merges by itself. The same goes for `.github`.
@@ -305,7 +305,6 @@ struct LimitSettings {
     attempts: u32,
     /// This many reviews in a row may turn one version of a change down. Then its author thinks it through first.
     review_rounds: u32,
-    repeat_reviews: RepeatReviews,
     life_refusals: u32,
     life_sessions: u32,
     /// A change that adds more lines gets no review, unless its issue or pull request says why it has to.
@@ -329,7 +328,6 @@ impl Default for LimitSettings {
             one_check: false,
             attempts: 3,
             review_rounds: 2,
-            repeat_reviews: RepeatReviews::default(),
             life_refusals: 4,
             life_sessions: 40,
             review_lines: None,
@@ -446,7 +444,11 @@ impl Config {
     }
 
     pub fn read(text: &str) -> Result<Self, Error> {
-        let config: Self = toml::from_str(text)?;
+        // An unknown setting's line can contain a secret. Keep the error and key without the line.
+        let config: Self = toml::from_str(text).map_err(|mut error: toml::de::Error| {
+            error.set_input(None);
+            error
+        })?;
         if config.models_file.is_some() {
             return Err(wrong(
                 "models_file names a second file, so these settings have to come from a file too",
@@ -456,9 +458,6 @@ impl Config {
     }
 
     fn checked(self) -> Result<Self, Error> {
-        if matches!(self.limits.repeat_reviews, RepeatReviews::Invalid(_)) {
-            return Err(wrong("limits.repeat_reviews must be whole or repair"));
-        }
         if self.trace_store.as_ref().is_some_and(|store| !store.valid()) {
             return Err(wrong("trace_store needs a command and its arguments or an S3 prefix"));
         }
@@ -861,7 +860,6 @@ impl Config {
                 check: minutes(self.limits.check_minutes),
                 free: u64::from(self.limits.free_gb) << 30,
                 kept_free: u64::from(self.limits.free_gb) << 29,
-                repeat_reviews: self.limits.repeat_reviews,
                 review_lines: self.limits.review_lines,
                 uncounted: self.limits.uncounted.clone(),
                 rules_answered: self.limits.rules_answered,

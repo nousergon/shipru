@@ -43,7 +43,7 @@ An issue label in `unreviewed_labels` lets Shipru skip review unless `hold_comma
 
 To limit that exception, set `unreviewed_writers = ["codex"]` under `[roles]`. Each name must be in `write`. Every writer of the current change, including repairs, must be on the list. A person's contribution or an unknown writer rules out the exception. An empty list excuses nobody. Omit the setting to keep the label alone sufficient. With this setting, a pull request offered for review is reviewed whatever its label.
 
-After a refusal, the reviewer reads the whole change by default, or with `repeat_reviews = "repair"` checks only earlier findings and edits since the last review unless findings or the last commit are missing, the code is unchanged or the default branch changed a file in the patch.
+After a refusal, the reviewer reads the whole change again.
 
 More: [retries, bots, reviews, merging and Linear](docs/github.md).
 

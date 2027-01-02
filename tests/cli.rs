@@ -144,6 +144,28 @@ fn a_try_that_diffs_against_the_checked_out_review_branch() {
 }
 
 #[test]
+fn an_unknown_limit_is_accepted_or_its_value_is_logged() {
+    let dir = TempDir::new().unwrap();
+    let example = include_str!("../shipru.example.toml");
+    fs::write(
+        dir.path().join("shipru.toml"),
+        format!("{example}\n[limits]\nunknown = 'private-value'"),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_shipru"))
+        .current_dir(dir.path())
+        .arg("status")
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        error.contains("unknown field `unknown`") && !error.contains("private-value"),
+        "{error}"
+    );
+}
+
+#[test]
 fn a_past_repeat_cant_be_tried() {
     let (dir, _) = attempt("fake.sh", Some("more"), PASS, None);
     let code = dir.path().join("code");
@@ -152,8 +174,6 @@ fn a_past_repeat_cant_be_tried() {
     fs::write(code.join("a.txt"), "a\nless\n").unwrap();
     git(&code, &["commit", "-qam", "less"]);
     fs::write(dir.path().join("findings"), "wrong word").unwrap();
-    let settings = dir.path().join("shipru.toml");
-    let original = fs::read_to_string(&settings).unwrap();
     let run = |args: &[&str], act: &str| {
         Command::new(env!("CARGO_BIN_EXE_shipru"))
             .current_dir(dir.path())
@@ -165,20 +185,11 @@ fn a_past_repeat_cant_be_tried() {
             .unwrap()
     };
     let repeat = ["--review", "more", "--earlier", "first", "--findings", "findings"];
-    for (mode, check) in [
-        ("whole", r#"grep -q '# The change' "$HOME/prompt""#),
-        (
-            "repair",
-            r#"grep -qF "$HOME/change.diff" "$HOME/prompt" && test -s "$HOME/change.diff""#,
-        ),
-    ] {
-        fs::write(&settings, format!("{original}\n[limits]\nrepeat_reviews = {mode:?}")).unwrap();
-        let act = format!(
-            r#"grep -q 'wrong word' "$HOME/prompt" && grep -qF '\n-less\n+more' "$HOME/prompt" && {check} || exit 1"#
-        );
-        let output = run(&repeat, &act);
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    }
+    let act = r#"grep -q 'wrong word' "$HOME/prompt" &&
+                 grep -qF '\n-less\n+more' "$HOME/prompt" &&
+                 grep -q '# The change' "$HOME/prompt" || exit 1"#;
+    let output = run(&repeat, act);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let mut missing = repeat;
     missing[3] = "absent";
     for args in [
@@ -200,18 +211,6 @@ fn a_past_repeat_cant_be_tried() {
         "{error}"
     );
     assert!(!error.contains("a review begins"), "{error}");
-    fs::write(
-        &settings,
-        format!("{original}\n[limits]\nrepeat_reviews = 'private-value'"),
-    )
-    .unwrap();
-    let output = run(&repeat, "");
-    assert!(!output.status.success());
-    let error = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        error.contains("repeat_reviews") && !error.contains("private-value"),
-        "{error}"
-    );
 }
 
 #[test]
