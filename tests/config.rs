@@ -18,14 +18,17 @@ fn shop_with(text: &str, has: impl Fn(&str) -> bool) -> Result<Shop<()>, Error> 
 }
 
 fn shop_of(config: &Config, has: impl Fn(&str) -> bool) -> Result<Shop<()>, Error> {
+    shop_with_env(config, |name| has(name).then(|| format!("the {name}")))
+}
+
+fn shop_with_env(config: &Config, value: impl Fn(&str) -> Option<String>) -> Result<Shop<()>, Error> {
     let bin = TempDir::new().unwrap();
     for program in ["codex-acp", "pi", "pi-acp"] {
         std::fs::write(bin.path().join(program), "").unwrap();
     }
     let variable = |name: &str| match name {
         "PATH" => Some(bin.path().display().to_string()),
-        _ if !has(name) => None,
-        _ => Some(format!("the {name}")),
+        _ => value(name),
     };
     config.shop(&config.with_a_role(), (), Arc::default(), variable)
 }
@@ -263,6 +266,53 @@ fn a_host_in_a_list_that_opens_another_one() {
             let said = refusal(&text);
             assert!(said.contains("a list of hosts") && !said.contains("secret"), "{said}");
         }
+    }
+}
+
+fn codex_config(settings: &str, value: Option<&str>) -> Result<String, Error> {
+    let text = WHOLE.replace("[agents.codex]", &format!("[agents.codex]\nruns = 'codex'\n{settings}"));
+    let shop = shop_with_env(&Config::read(&text)?, |name| match name {
+        "CODEX_CONFIG" => value.map(str::to_owned),
+        _ => Some(format!("the {name}")),
+    })?;
+    let env = &shop.programs["codex"].env;
+    assert_eq!(env.len(), 1);
+    assert_eq!(env[0].0, "CODEX_CONFIG");
+    Ok(env[0].1.clone())
+}
+
+#[test]
+fn codex_ignores_the_model_or_loses_its_provider() {
+    let settings = "model = 'chosen'\nenv = ['CODEX_CONFIG']";
+    let value = r#"{"model":"old","model_provider":"local","model_providers":{"local":{}}}"#;
+    let config = codex_config(settings, Some(value)).unwrap();
+    let config: serde_json::Value = serde_json::from_str(&config).unwrap();
+    assert_eq!(config["model"], "chosen");
+    assert_eq!(config["model_provider"], "local");
+    let provider = &config["model_providers"]["local"];
+    assert_eq!(provider["env_http_headers"]["traceparent"], "TRACEPARENT");
+    for text in [settings, "model = 'chosen'"] {
+        let config = codex_config(text, None).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&config).unwrap(),
+            serde_json::json!({"model": "chosen"})
+        );
+    }
+}
+
+#[test]
+fn codex_gets_a_model_when_it_should_choose_its_own() {
+    let value = "{\n  \"model_provider\": \"local\"\n}";
+    let config = codex_config("env = ['CODEX_CONFIG']", Some(value)).unwrap();
+    assert_eq!(config, value);
+}
+
+#[test]
+fn a_model_hides_a_broken_codex_config() {
+    for value in ["private-value", "[]"] {
+        let error = codex_config("model = 'chosen'\nenv = ['CODEX_CONFIG']", Some(value)).unwrap_err();
+        assert!(error.to_string().contains("invalid CODEX_CONFIG"));
+        assert!(!error.to_string().contains(value));
     }
 }
 
