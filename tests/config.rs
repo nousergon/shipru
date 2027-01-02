@@ -282,6 +282,40 @@ fn codex_config(settings: &str, value: Option<&str>) -> Result<String, Error> {
 }
 
 #[test]
+fn an_agent_with_its_own_command_loses_its_session_modes() {
+    let text = WHOLE.replace(
+        "[agents.codex]",
+        "[agents.codex]\nruns = 'custom'\ncommand = ['pi']\nwrite_mode = 'edit'\nreview_mode = 'read-only'",
+    );
+    let shop = shop(&text).unwrap();
+    let agent = &shop.programs["codex"];
+    assert_eq!(agent.write_mode.as_deref(), Some("edit"));
+    assert_eq!(agent.review_mode.as_deref(), Some("read-only"));
+}
+
+#[test]
+fn setting_one_session_mode_loses_the_other_or_keeps_both_defaults() {
+    let text = WHOLE.replace("[agents.codex]", "[agents.codex]\nreview_mode = 'read-only'");
+    let shop = shop(&text).unwrap();
+    let agent = &shop.programs["codex"];
+    assert_eq!(agent.write_mode.as_deref(), Some("agent-full-access"));
+    assert_eq!(agent.review_mode.as_deref(), Some("read-only"));
+}
+
+#[test]
+fn a_bad_session_mode_is_accepted_or_shown_at_startup() {
+    for setting in [
+        "write_mode = ''",
+        "review_mode = '  '",
+        "write_mode = ['private-value']",
+    ] {
+        let text = format!("{WHOLE}\n[agents.spare]\nfamily = 'x'\n{setting}");
+        let error = Config::read(&text).err().unwrap().to_string();
+        assert!(error.contains("needs a mode name") && !error.contains("private-value"));
+    }
+}
+
+#[test]
 fn codex_ignores_the_model_or_loses_its_provider() {
     let settings = "model = 'chosen'\nenv = ['CODEX_CONFIG']";
     let value = r#"{"model":"old","model_provider":"local","model_providers":{"local":{}}}"#;

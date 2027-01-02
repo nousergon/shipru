@@ -215,6 +215,9 @@ struct AgentSettings {
     price: Option<Price>,
     /// Replaces the program's usual command, such as `["npx", "pi-acp"]`.
     command: Option<Vec<String>>,
+    /// The program's own session modes, in place of any Shipru would choose.
+    write_mode: Option<SessionMode>,
+    review_mode: Option<SessionMode>,
     /// Variables it needs, by name. Their values come from Shipru's own environment.
     #[serde(default)]
     env: Vec<String>,
@@ -223,7 +226,14 @@ struct AgentSettings {
     hosts: Vec<String>,
 }
 
-// Keep a rejected command out of TOML's error excerpt.
+// Keep rejected modes and commands out of TOML's error excerpt.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum SessionMode {
+    Name(String),
+    Invalid(serde::de::IgnoredAny),
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum LabelCommand {
@@ -435,6 +445,15 @@ impl Config {
         }
         self.label_command()?;
         let config = self;
+        for (name, agent) in &config.agents {
+            for (key, mode) in [("write_mode", &agent.write_mode), ("review_mode", &agent.review_mode)] {
+                if let Some(mode) = mode
+                    && !matches!(mode, SessionMode::Name(id) if !id.trim().is_empty())
+                {
+                    return Err(wrong(format!("agents.{name}.{key} needs a mode name")));
+                }
+            }
+        }
         for name in config.roles.write.iter().chain(&config.roles.review) {
             config.agent(name)?;
         }
@@ -946,6 +965,12 @@ impl Config {
         }
         if let Some(command) = &agent.command {
             program.command.clone_from(command);
+        }
+        if let Some(SessionMode::Name(mode)) = &agent.write_mode {
+            program.write_mode = Some(mode.clone());
+        }
+        if let Some(SessionMode::Name(mode)) = &agent.review_mode {
+            program.review_mode = Some(mode.clone());
         }
         let path = variable("PATH").unwrap_or_default();
         for needed in program.command.first().into_iter().chain(&also) {

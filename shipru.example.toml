@@ -108,6 +108,14 @@ key_env = "ROUTER_KEY"
 # configured through CODEX_CONFIG. Other adapters must forward TRACEPARENT themselves.
 # For any agent, list environment variable names in env; Shipru replaces every {job} in their values with the session's SHIPRU_JOB.
 
+# For a program of your own, give its command. Either mode can override a built-in choice too.
+# Use the program's ACP mode IDs. If it refuses a mode, the session ends.
+# [agents.custom]
+# family = "example"
+# command = ["my-acp"]
+# write_mode = "edit"
+# review_mode = "read-only"
+
 # Uses your own Codex sign-in. To choose Codex's model, set both runs = "codex" and model.
 # Without model, Codex chooses its own.
 [agents.codex]
