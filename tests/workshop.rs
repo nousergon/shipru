@@ -197,6 +197,23 @@ fn fault<T>(session: Session<T>) -> (Fault, String) {
     }
 }
 
+fn write_traced(setup: &mut Setup) -> (Session<Change>, String) {
+    setup.shop.trace_store = Some(shipru::trace::Store::Command(vec![
+        "sh".into(),
+        "-c".into(),
+        r#"cd "$0" && mkdir -p "$(dirname "$1")" && cat > "$1""#.into(),
+        path(&setup.dir, "."),
+    ]));
+    let session = setup.write();
+    let trace = session.work.as_ref().unwrap().trace.as_ref().unwrap();
+    assert!(trace.saved);
+    assert!(!setup.shop.dir.join("rooms/o/r/7-write").exists());
+    let key = format!("date={}/{}.jsonl.gz", trace.date, trace.id);
+    let gzip = flate2::read::GzDecoder::new(fs::File::open(setup.dir.path().join(key)).unwrap());
+    let text = std::io::read_to_string(gzip).unwrap();
+    (session, text)
+}
+
 fn traced() -> (String, String) {
     let mut setup = Setup::new(
         r#"
@@ -215,20 +232,8 @@ fn traced() -> (String, String) {
         ("CODEX_CONFIG".into(), r#"{"key":"nested-secret-value"}"#.into()),
         ("ANTHROPIC_CUSTOM_HEADERS".into(), "krepis-call-site: {job}".into()),
     ]);
-    setup.shop.trace_store = Some(shipru::trace::Store::Command(vec![
-        "sh".into(),
-        "-c".into(),
-        r#"cd "$0" && mkdir -p "$(dirname "$1")" && cat > "$1""#.into(),
-        path(&setup.dir, "."),
-    ]));
-    let session = setup.write();
+    let (session, text) = write_traced(&mut setup);
     let head = session.result.unwrap().head;
-    let trace = session.work.unwrap().trace.unwrap();
-    assert!(trace.saved);
-    assert!(!setup.shop.dir.join("rooms/o/r/7-write").exists());
-    let key = format!("date={}/{}.jsonl.gz", trace.date, trace.id);
-    let gzip = flate2::read::GzDecoder::new(fs::File::open(setup.dir.path().join(key)).unwrap());
-    let text = std::io::read_to_string(gzip).unwrap();
     assert!(text.contains(&head));
     (text, value)
 }
@@ -265,6 +270,54 @@ fn deleting_the_room_loses_the_trace_of_messages_and_tools() {
     for word in ["Say more", "looking", "Done", "kept.txt", "found"] {
         assert!(text.contains(word), "{word}");
     }
+}
+
+fn failed_trace(error: &str, expected: Ours) -> String {
+    let mut setup = Setup::new(
+        r#"
+        update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"looking"}}' >&3
+        update '{"sessionUpdate":"tool_call","toolCallId":"one","name":"read","title":"first title","rawOutput":"earlier result"}' >&3
+        update '{"sessionUpdate":"tool_call","toolCallId":"two","title":"last title","rawInput":"argument text"}' >&3
+        update '{"sessionUpdate":"tool_call_update","toolCallId":"two","status":"completed","rawOutput":"last result","content":[{"type":"content","content":{"type":"text","text":"last content"}}]}' >&3
+        update '{"sessionUpdate":"tool_call_update","toolCallId":"one","status":"completed"}' >&3
+        reply '"error":{"code":-32603,"message":"Internal error: '"$SAY"'"}' >&3
+        continue
+        "#,
+        error,
+    );
+    let (session, text) = write_traced(&mut setup);
+    assert_eq!(fault(session).0, Fault::Ours(expected));
+    for word in [
+        "Say more",
+        "looking",
+        "first title",
+        "earlier result",
+        "last title",
+        "argument text",
+    ] {
+        assert_eq!(text.contains(word), expected != Ours::ContentRefused, "{word}");
+    }
+    assert!(!text.contains("last result") && !text.contains("last content"));
+    text
+}
+
+#[test]
+fn a_refused_trace_leaks_messages_or_tool_text() {
+    let text = failed_trace("400: conversation too long", Ours::ContentRefused);
+    assert_eq!(text.lines().count(), 4);
+    for line in text.lines() {
+        assert!(line.contains("startTimeUnixNano") && line.contains("endTimeUnixNano"));
+    }
+    let root = text.lines().next().unwrap();
+    for key in ["shipru.text_left_out", "ContentRefused", "o/r#7", "made-up-1"] {
+        assert!(root.contains(key), "{key}");
+    }
+    assert!(text.contains("execute_tool read"));
+}
+
+#[test]
+fn a_stopped_trace_keeps_an_unscanned_result_or_loses_the_call() {
+    failed_trace("agent stopped", Ours::AgentStopped);
 }
 
 #[test]
