@@ -711,7 +711,7 @@ impl<S: Source> Workshop for Shop<S> {
         if let Some(rules) = self
             .rules
             .as_deref()
-            .filter(|_| issue.offered && self.limits.rules_answered)
+            .filter(|_| issue.offered && !issue.dependabot && self.limits.rules_answered)
         {
             let own = issue.body.split(spec::CLOSES).next().unwrap_or_default();
             let left = spec::unanswered(rules, own);

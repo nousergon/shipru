@@ -646,6 +646,7 @@ impl Setup {
             label: Some("1".into()),
             problem: None,
             offered: false,
+            dependabot: false,
             linked: vec![],
             pull: None,
             wishes: vec![],
