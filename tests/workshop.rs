@@ -559,14 +559,11 @@ fn a_full_disk_stops_every_step_until_a_restart_though_old_downloads_fill_it() {
 
 #[test]
 fn downloads_are_deleted_while_a_step_uses_them() {
-    let mut setup = Setup::new("echo three >> kept.txt; touch ../home/began; sleep 2", "Done");
-    setup.shop.projects.get_mut("o/r").unwrap().install = Some(Install {
-        command: "echo x > ~/package".into(),
-        add: None,
-        lists: vec![],
-        hosts: vec![],
-    });
+    let setup = Setup::new("echo three >> kept.txt; touch ../home/began; sleep 2", "Done");
+    // From an install command that the project has no more. Everything that runs may still read them.
     let kept = setup.shop.installed.join("o/r");
+    fs::create_dir_all(&kept).unwrap();
+    fs::write(kept.join("package"), "x").unwrap();
     let began = setup.shop.dir.join("rooms/o/r/7-write/home/began");
     std::thread::scope(|scope| {
         let step = scope.spawn(|| setup.write().result.unwrap());

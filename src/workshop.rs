@@ -1092,7 +1092,11 @@ impl<S: Source> Shop<S> {
     pub fn drop_downloads(&self, above: u64) -> io::Result<()> {
         let mut sum = 0;
         for kept in self.all_downloads()?.iter().rev() {
-            let bytes = size(kept)?;
+            let bytes = match size(kept) {
+                // A step that had no room deletes them, or one that runs has files come and go there.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                bytes => bytes?,
+            };
             let ours = |name: &String| self.installed.join(name) == *kept;
             let wanted = self.projects.keys().any(ours) && sum + bytes <= above;
             let stays = wanted || !self.drop_idle(kept)?;
@@ -1166,13 +1170,9 @@ impl<S: Source> Shop<S> {
         if let Some(trouble) = self.full() {
             return Err(trouble);
         }
-        let mut room = Room::new(&self.dir, id, step)?;
-        if self.project(id)?.install.is_some() {
-            let lock = downloads_lock(&self.downloads(id)).map_err(no_room)?;
-            lock.lock_shared().map_err(no_room)?;
-            room.downloads = Some(lock);
-        }
-        Ok(room)
+        let downloads = downloads_lock(&self.downloads(id)).map_err(no_room)?;
+        downloads.lock_shared().map_err(no_room)?;
+        Room::new(&self.dir, id, step, downloads)
     }
 
     /// Where a project's downloads are kept. Only its install command may write there.
@@ -1607,7 +1607,7 @@ fn size(folder: &Path) -> io::Result<u64> {
 /// Two folders for one step, deleted when it ends.
 struct Room {
     /// Held open, so that nobody deletes the downloads that this step uses.
-    downloads: Option<fs::File>,
+    _downloads: fs::File,
     context: trace::Context,
     recording: RefCell<Option<trace::Recording>>,
     root: PathBuf,
@@ -1616,7 +1616,7 @@ struct Room {
 }
 
 impl Room {
-    fn new(dir: &Path, id: &ItemId, step: &str) -> Result<Self, Trouble> {
+    fn new(dir: &Path, id: &ItemId, step: &str, downloads: fs::File) -> Result<Self, Trouble> {
         let root = dir
             .join("rooms")
             .join(id.repo())
@@ -1624,7 +1624,7 @@ impl Room {
         // One may be left from before a crash.
         gone(&root).map_err(no_room)?;
         let room = Self {
-            downloads: None,
+            _downloads: downloads,
             context: trace::Context::new(),
             recording: RefCell::default(),
             code: root.join("code"),
