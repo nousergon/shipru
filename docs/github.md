@@ -19,6 +19,12 @@ To let a GitHub App start work by labelling issues, put `trusted = ["name[bot]"]
 With `review_label` set, that label on anyone else's pull request asks for a review, and new commits for another one, except in a draft or from a fork. If the pull request has a label in `unreviewed_labels` and `unreviewed_writers` isn't set, Shipru says once that it needs no review. To ask for one, change the complexity and remove and reapply the review label. A review comes as a comment, or through a program of yours (`verdict_command`). A review after a repair also gets what earlier ones found and what changed since. Your `rules_file` can say how much a later review looks at.
 Review notes worth fixing later stay in the local ledger and appear with the session in `shipru metrics --json`, without going to GitHub or later agents.
 
+## Filter text before posting
+
+In `shipru.toml`, set `text_command` to a trusted program and its arguments, as shown beside `verdict_command` in [the example](../shipru.example.toml). It runs outside the sandbox. Shipru sends each pull request body, GitHub or Linear comment and verdict on standard input and uses standard output in its place. This includes `TEXT` for `verdict_command`. Shipru still applies length limits and adds the hidden comment mark afterwards. Omit the setting to leave the text alone.
+
+Write UTF-8 and exit with zero within ten minutes, the same time as for `verdict_command`. If the program fails, times out or returns only whitespace for text with words, Shipru posts nothing and retries the step. It discards standard error and logs the failure without the text. The program may see the same text again after a crash.
+
 ## Refused text
 
 If a router or provider refuses two drafts, the final allowed draft, or the last available review, Shipru stops with `content_refused`. The comment quotes up to 200 characters of the reason when readers may see the code. Change the text or correct the rule. For a GitHub issue, add the ready label again once it has come off. For a Linear issue or a pull request offered for review, remove the label and add it again.

@@ -76,6 +76,7 @@ pub struct Config {
     /// own. For a pull request of somebody else it takes the place of the comment. It is the operator's own.
     #[serde(default)]
     verdict_command: Vec<String>,
+    text_command: Option<CommandSetting>,
     /// Whose models wrote such a pull request: a text in its branch's name, its own text or a commit message, and the
     /// family. Without a match, a person wrote it.
     #[serde(default)]
@@ -226,9 +227,19 @@ struct AgentSettings {
 // Keep a rejected command out of TOML's error excerpt.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
-enum LabelCommand {
+enum CommandSetting {
     Program(Vec<String>),
     Invalid(serde::de::IgnoredAny),
+}
+
+fn command<'a>(setting: &'a Option<CommandSetting>, name: &str) -> Result<Option<&'a Vec<String>>, Error> {
+    match setting {
+        None => Ok(None),
+        Some(CommandSetting::Program(args)) if args.first().is_some_and(|name| !name.trim().is_empty()) => {
+            Ok(Some(args))
+        }
+        Some(_) => Err(wrong(format!("{name} needs a program and its arguments"))),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -247,7 +258,7 @@ struct Roles {
     review_by: ReviewBy,
     #[serde(default)]
     unreviewed_labels: Vec<String>,
-    label_command: Option<LabelCommand>,
+    label_command: Option<CommandSetting>,
     unreviewed_writers: Option<Vec<String>>,
     /// A file with the project's own rules for a change. Every writer and every reviewer goes by them. In a repository only a
     /// person may merge a change to it.
@@ -433,7 +444,8 @@ impl Config {
         if self.trace_store.as_ref().is_some_and(|store| !store.valid()) {
             return Err(wrong("trace_store needs a command and its arguments or an S3 prefix"));
         }
-        self.label_command()?;
+        command(&self.roles.label_command, "label_command")?;
+        command(&self.text_command, "text_command")?;
         let config = self;
         for name in config.roles.write.iter().chain(&config.roles.review) {
             config.agent(name)?;
@@ -557,6 +569,9 @@ impl Config {
         );
         github.require_sections(self.sections.clone());
         github.tell_verdicts_to(self.verdict_command.clone());
+        if let Some(args) = command(&self.text_command, "text_command")? {
+            github.filter_text_with(args.clone());
+        }
         if let Some(linear) = &self.linear {
             let key = variable(&linear.key_env).filter(|key| !key.is_empty());
             let key = key.ok_or_else(|| wrong(format!("Linear needs the variable {}", linear.key_env)))?;
@@ -657,16 +672,6 @@ impl Config {
         Duration::from_secs(u64::from(self.limits.drain_minutes) * 60)
     }
 
-    fn label_command(&self) -> Result<Option<&Vec<String>>, Error> {
-        match &self.roles.label_command {
-            None => Ok(None),
-            Some(LabelCommand::Program(args)) if args.first().is_some_and(|name| !name.trim().is_empty()) => {
-                Ok(Some(args))
-            }
-            Some(_) => Err(wrong("label_command needs a program and its arguments")),
-        }
-    }
-
     fn switches(&self) -> Result<Option<Switches>, Error> {
         let Some(switches) = &self.switches else {
             return Ok(None);
@@ -705,7 +710,7 @@ impl Config {
                 .then(|| Choice::new(self.comparisons(), self.roles.kinds.clone(), self.models())),
             review_by: self.roles.review_by,
             unreviewed_labels: self.roles.unreviewed_labels.clone(),
-            label_command: self.label_command()?.cloned(),
+            label_command: command(&self.roles.label_command, "label_command")?.cloned(),
             unreviewed_writers: self.roles.unreviewed_writers.clone(),
             attempts: self.limits.attempts,
             review_rounds: self.limits.review_rounds.max(1) as usize,

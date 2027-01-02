@@ -877,7 +877,7 @@ fn a_repository_where_github_would_not_stop_a_bad_merge() {
 
 #[test]
 fn a_verdict_that_someone_else_can_write_or_a_token_that_can_do_too_much() {
-    let setup = Setup::new(
+    let mut setup = Setup::new(
         SignIn::App(app()),
         Box::new(|what, _| match what {
             "GET /repos/o/r/installation" => (200, json!({ "id": 5 })),
@@ -894,8 +894,10 @@ fn a_verdict_that_someone_else_can_write_or_a_token_that_can_do_too_much() {
     );
     assert!(!(&setup.github).has_verdict(&id(), "fake").unwrap());
     assert!((&setup.github).has_verdict(&id(), "real").unwrap());
+    setup.github.filter_text_with(shell("sed s/Good/Filtered/"));
     (&setup.github).write_verdict(&id(), "real", "Good", &[]).unwrap();
     let written = &setup.requests("POST /repos/o/r/check-runs")[0];
+    assert_eq!(written["output"]["summary"], "Filtered");
     assert_eq!(
         (&written["name"], &written["head_sha"]),
         (&json!(VERDICT), &json!("real"))
@@ -922,6 +924,74 @@ fn verdict() -> Told {
 
 fn shell(script: &str) -> Vec<String> {
     ["/bin/sh", "-c", script].map(str::to_owned).to_vec()
+}
+
+#[test]
+fn private_words_reach_a_pull_comment_or_verdict() {
+    let mut setup = opening_pull(false);
+    setup.github.filter_text_with(shell("sed s/private/public/g"));
+    let github = &setup.github;
+    github.open_pull(&id(), "Title", "private body", &[]).unwrap();
+    github.comment(&id(), "private", "private comment").unwrap();
+    github.write_verdict(&id(), "c9", "private verdict", &[]).unwrap();
+    assert_eq!(setup.requests("POST /repos/o/r/pulls")[0]["body"], "public body");
+    assert_eq!(
+        setup.requests("POST /repos/o/r/issues/7/comments")[0]["body"],
+        "public comment\n\n<!-- shipru private -->"
+    );
+    assert_eq!(
+        setup.requests("POST /repos/o/r/statuses/c9")[0]["description"],
+        "public verdict"
+    );
+}
+
+#[test]
+fn a_failed_text_command_still_sends_a_request() {
+    let mut setup = opening_pull(false);
+    setup.github.filter_text_with(shell("cat; exit 1"));
+    let github = &setup.github;
+    github.open_pull(&id(), "Title", "private", &[]).unwrap_err();
+    github.comment(&id(), "mark", "private").unwrap_err();
+    github
+        .write_verdict(&id(), "c9", "private", &["easy".into()])
+        .unwrap_err();
+    assert!(setup.asked.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_bad_text_command_silently_disables_filtering() {
+    let example = include_str!("../shipru.example.toml");
+    for bad in ["[]", "[' ']", "['private', 1]"] {
+        let error = shipru::config::Config::read(&format!("text_command = {bad}\n{example}")).unwrap_err();
+        assert!(error.to_string().contains("text_command") && !error.to_string().contains("private"));
+    }
+}
+
+#[test]
+fn a_text_command_failure_leaks_words_or_permanently_refuses_a_verdict() {
+    let example = include_str!("../shipru.example.toml");
+    let config = shipru::config::Config::read(&format!(
+        r#"text_command = ["sed", "s/wrong/right/"]
+verdict_command = ["/bin/sh", "-c", 'test "$TEXT" = "a:3: right"']
+{example}"#
+    ))
+    .unwrap();
+    let mut github = config.github(|_| Some("t".into())).unwrap();
+    assert!((&github).tells());
+    let folder = TempDir::new().unwrap();
+    let log = folder.path().join("log");
+    tracing::subscriber::with_default(shipru::log::json(fs::File::create(&log).unwrap()), || {
+        for script in ["cat; echo private >&2; exit 65", "printf '  '", r"printf '\377'"] {
+            github.filter_text_with(shell(script));
+            let error = (&github).tell(&id(), &verdict()).unwrap_err();
+            assert_eq!(error.what, Ours::Refused);
+            assert!(error.detail.contains("text_command") && !error.detail.contains("wrong"));
+        }
+    });
+    let log = fs::read_to_string(log).unwrap();
+    assert!(log.contains("text_command: exit status: 65") && !log.contains("private") && !log.contains("wrong"));
+    let github = config.github(|_| Some("t".into())).unwrap();
+    assert_eq!((&github).tell(&id(), &verdict()).unwrap(), Delivery::Delivered);
 }
 
 #[test]
@@ -1037,7 +1107,7 @@ fn a_bad_repo_line_waits_in_silence_or_is_told_twice_after_a_failed_delete() {
     let comments = Mutex::new(Vec::<Value>::new());
     let failed = Cell::new(false);
     let delete = "DELETE /repos/o/r/issues/7/labels/ready";
-    let setup = Setup::new(
+    let mut setup = Setup::new(
         SignIn::Token("t".into()),
         Box::new(move |what, body| match what {
             "POST /graphql" => {
@@ -1061,6 +1131,11 @@ fn a_bad_repo_line_waits_in_silence_or_is_told_twice_after_a_failed_delete() {
             _ => (404, json!({})),
         }),
     );
+    let retry = setup._folder.path().join("retry");
+    setup.github.filter_text_with(shell(&format!(
+        "if ! test -f '{0}'; then touch '{0}'; exit 1; fi; sed s/shipru/public/g",
+        retry.display()
+    )));
     let github = &setup.github;
     let post = "POST /repos/o/r/issues/7/comments";
     assert!(github.ready("o/r").unwrap().is_empty());
@@ -1077,10 +1152,13 @@ fn a_bad_repo_line_waits_in_silence_or_is_told_twice_after_a_failed_delete() {
     let log = setup._folder.path().join("log");
     tracing::subscriber::with_default(shipru::log::json(fs::File::create(&log).unwrap()), || {
         assert!(poll().is_empty());
-        assert_eq!(faults.get(), 1);
+        assert!(setup.requests(post).is_empty());
+        assert!(setup.requests(delete).is_empty());
+        assert!(poll().is_empty());
+        assert_eq!(faults.get(), 2);
         assert!(poll().is_empty());
     });
-    assert_eq!(faults.get(), 1);
+    assert_eq!(faults.get(), 2);
     assert_eq!(current.lock().unwrap()["labels"]["nodes"], json!([]));
 
     let mut fixed = issue(user("owner"), json!([]), &[]);
@@ -1258,7 +1336,8 @@ fn an_issue_in_linear_by_a_stranger_or_that_waits_or_is_told_twice() {
     let issue = (&setup.github).issue(&id).unwrap();
     assert_eq!((issue.open, issue.blocked), (false, true));
 
-    let (setup, linear) = in_linear(json!([]), "started", "completed");
+    let (mut setup, linear) = in_linear(json!([]), "started", "completed");
+    setup.github.filter_text_with(shell("sed s/Why/Filtered/"));
     let github = &setup.github;
     assert_eq!(github.places(), ["o/r", "o/other", "linear.app/eng", "linear.app/ops"]);
     assert_eq!(github.ready("linear.app/eng").unwrap()[0].0, id);
@@ -1280,6 +1359,7 @@ fn an_issue_in_linear_by_a_stranger_or_that_waits_or_is_told_twice() {
         panic!()
     };
     assert_eq!(first["comment"]["issueId"], "ENG-7");
+    assert_eq!(first["comment"]["body"], "Filtered");
     assert_eq!(looked["filter"]["id"]["eq"], first["comment"]["id"]);
     assert_ne!(first["comment"]["id"], second["comment"]["id"]);
 }
