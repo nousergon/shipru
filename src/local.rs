@@ -250,7 +250,7 @@ impl Hub for &Local {
     fn merge_requested(&self, _: &ItemId, _: &str) -> Result<bool, Trouble> {
         Ok(true)
     }
-    fn review_asked(&self, _: &ItemId, _: &Pull) -> Result<bool, Trouble> {
+    fn review_asked(&self, _: &ItemId, _: &str) -> Result<bool, Trouble> {
         Ok(false)
     }
     fn request_merge(&self, _: &ItemId, _: &Pull, _: bool) -> Result<bool, Trouble> {
