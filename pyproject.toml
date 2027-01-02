@@ -19,6 +19,7 @@ urls = { Source = "https://github.com/nousergon/shipru" }
 include = [
     { path = "agents/*.json", format = "wheel" },
     { path = "tools/install-rust.sh", format = "wheel" },
+    { path = "tools/publish-verdict.sh", format = "wheel" },
 ]
 bindings = "bin"
 strip = true

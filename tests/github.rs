@@ -60,8 +60,19 @@ impl Setup {
             }
         });
         let folder = TempDir::new().unwrap();
-        let github = Github::new(
-            &format!("http://{}", server.server_addr()),
+        let github = Self::github(&format!("http://{}", server.server_addr()), sign_in, ready, &folder);
+        Self {
+            github,
+            asked,
+            server,
+            thread: Some(thread),
+            _folder: folder,
+        }
+    }
+
+    fn github(api: &str, sign_in: SignIn, ready: &str, folder: &TempDir) -> Github {
+        Github::new(
+            api,
             sign_in,
             vec![("o/r".into(), vec![]), ("O/Other".into(), vec!["triage[bot]".into()])],
             Some("o/r"),
@@ -76,14 +87,7 @@ impl Setup {
             },
             &["sorter[bot]".into()],
             folder.path().into(),
-        );
-        Self {
-            github,
-            asked,
-            server,
-            thread: Some(thread),
-            _folder: folder,
-        }
+        )
     }
 
     /// GitHub in which `owner` may change the repository and nobody else may.
@@ -922,6 +926,98 @@ fn verdict() -> Told {
 
 fn shell(script: &str) -> Vec<String> {
     ["/bin/sh", "-c", script].map(str::to_owned).to_vec()
+}
+
+const PUBLISHER: &str = "tools/publish-verdict.sh";
+
+#[test]
+fn publishing_to_the_wrong_writer_or_losing_the_review_body() {
+    let folder = TempDir::new().unwrap();
+    let mut github = Setup::github("", SignIn::Token("t".into()), "ready", &folder);
+    let got = folder.path().join("got");
+    let mut command = vec![PUBLISHER.into()];
+    command.extend(shell(r#"{ printf '<%s>' "$@"; cat; } >> "$0""#));
+    command.extend([got.display().to_string(), "--route".into(), "two words".into()]);
+    github.tell_verdicts_to(command);
+    let mut told = verdict();
+    for body in ["a:3: wrong", ""] {
+        assert_eq!((&github).tell(&id(), &told).unwrap(), Delivery::Delivered);
+        assert_eq!(
+            fs::read_to_string(&got).unwrap(),
+            format!(
+                "<--route><two words><--repo><o/r><--pull><9><--head><c9>\
+                 <--verdict><FAIL><--reviewer><openai><--writer><anthropic>{body}"
+            )
+        );
+        fs::remove_file(&got).unwrap();
+        told.text.clear();
+    }
+}
+
+fn publisher() -> Command {
+    let mut command = Command::new(PUBLISHER);
+    command
+        .env_clear()
+        .env("REPO", "o/r")
+        .env("PULL", "9")
+        .env("HEAD", "c9")
+        .env("VERDICT", "PASS")
+        .env("REVIEWER", "openai")
+        .env("WRITERS", "anthropic")
+        .env("TEXT", "private review");
+    command
+}
+
+#[test]
+fn sending_an_incomplete_review_to_the_client() {
+    let folder = TempDir::new().unwrap();
+    let called = folder.path().join("called");
+    let with_client = || {
+        let mut command = publisher();
+        command.args(shell(r#"> "$0""#)).arg(&called);
+        command
+    };
+    let mut command = with_client();
+    command.env_remove("WRITERS");
+    for writers in [None, Some(""), Some(" \t\n")] {
+        if let Some(value) = writers {
+            command.env("WRITERS", value);
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(65));
+        assert_eq!(output.stdout, b"Cannot publish the review without a writer.\n");
+        assert!(output.stderr.is_empty());
+    }
+    for key in ["REPO", "PULL", "HEAD", "REVIEWER", "VERDICT", "TEXT"] {
+        assert_eq!(with_client().env_remove(key).output().unwrap().status.code(), Some(1));
+    }
+    assert_eq!(
+        with_client().env("VERDICT", "maybe").output().unwrap().status.code(),
+        Some(1)
+    );
+    assert_eq!(publisher().output().unwrap().status.code(), Some(1));
+    assert!(!called.exists());
+}
+
+#[test]
+fn leaking_client_output_or_treating_a_temporary_failure_as_permanent() {
+    for (message, code, reason) in [
+        ("private", 1, ""),
+        (
+            "private agent_branch_opened_by_no_app",
+            65,
+            "The agent branch was not opened by an app.\n",
+        ),
+    ] {
+        let output = publisher()
+            .args(shell(r#"cat; echo "$0" >&2; exit 65"#))
+            .arg(message)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code));
+        assert_eq!(output.stdout, reason.as_bytes());
+        assert!(output.stderr.is_empty());
+    }
 }
 
 #[test]
