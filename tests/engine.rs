@@ -1409,6 +1409,44 @@ fn a_repair_by_another_family_leaves_nobody_to_review_it() {
 }
 
 #[test]
+fn a_repair_waits_for_a_family_that_may_no_longer_write_it() {
+    for excluded in [true, false] {
+        let mut setup = Setup::new();
+        setup.world.state().reviews = vec![fail("wrong")];
+        setup.until_drafted();
+        if excluded {
+            setup.settings.writers[0].not_for = vec!["ready".into()];
+        } else {
+            setup.settings.writers.remove(0);
+            setup.settings.reviewers.truncate(2);
+        }
+        setup.world.state().resting = vec!["three".into()];
+        // The review fails, then Shipru stops just after setting the draft aside.
+        assert_eq!(setup.engine().step(&id()).unwrap(), Next::Again);
+        assert_eq!(setup.engine().step(&id()).unwrap(), Next::Again);
+        assert!(setup.world.state().wrote.is_empty());
+        setup.drive();
+        assert_eq!(setup.item().stage, Stage::Landed);
+        let state = setup.world.state();
+        assert_eq!(state.wrote, ["two"]);
+        assert_eq!(state.asked[2], r#"two writes, told Some("a:3: wrong")"#);
+        assert_eq!(state.asked[3], "one reviews c2");
+    }
+}
+
+#[test]
+fn a_draft_is_set_aside_though_nobody_may_review_its_replacement() {
+    let mut setup = Setup::new();
+    setup.world.state().reviews = vec![fail("wrong")];
+    setup.until_drafted();
+    setup.settings.writers.remove(0);
+    setup.settings.reviewers = setup.settings.writers.clone();
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Stopped);
+    assert_eq!(setup.world.state().wrote, ["one"]);
+}
+
+#[test]
 fn another_family_repairs_what_nobody_can_read_then() {
     for spent in [false, true] {
         let mut setup = Setup::new();
