@@ -1529,9 +1529,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         let before = self.barred(&wrote);
         let skips = self.goes_unreviewed(item, issue);
         let (roster, names_writers) = self.roster();
+        let fits = |writer: &Agent| !writer.not_for.iter().any(|label| issue.labels.contains(label));
         let usable = |roster: &Roster, writer: &Agent| {
             (labels_known || writer.not_for.is_empty())
-                && !writer.not_for.iter().any(|label| issue.labels.contains(label))
+                && fits(writer)
                 && (skips == Some(Unreviewed::Off)
                     || skips == Some(Unreviewed::Label) && self.excused(&wrote, Some(&writer.name))
                     || before.as_ref().is_some_and(|before| {
@@ -1539,8 +1540,42 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                         self.reviewers(roster, &all).next().is_some()
                     }))
         };
+        // The families that wrote the draft may no longer write this issue, and no other may repair it now. That could last
+        // for ever, so a new draft takes its place once its writer and somebody to review it are free.
+        let begin_anew = || -> Result<Option<Next>, Interrupted> {
+            let Some(families) = before.as_ref().filter(|families| labels_known && !families.is_empty()) else {
+                return Ok(None);
+            };
+            let switched = self.allowed().into_iter().flat_map(|all| &all.write);
+            let mut everyone = self.settings.writers.iter().chain(switched);
+            if everyone.any(|writer| fits(writer) && families.contains(&writer.family)) {
+                return Ok(None);
+            }
+            let successor = |can: &dyn Fn(&Agent) -> bool| {
+                roster.write.iter().any(|writer| {
+                    let excused = skips == Some(Unreviewed::Label) && self.excused(&[], Some(&writer.name));
+                    let mut reviewers = self.reviewers(&roster, std::slice::from_ref(&writer.family));
+                    fits(writer) && can(writer) && (excused || reviewers.any(can))
+                })
+            };
+            if !successor(&|_| true) {
+                return Ok(None);
+            }
+            if !successor(&|agent| self.allow(agent, id).is_ok()) {
+                return Ok(Some(Next::Later));
+            }
+            // It keeps what a person wrote.
+            if !self.workshop.start_again(id)? {
+                return Ok(None);
+            }
+            info!(item = %id, "a new draft takes the place of one whose writers may no longer write this issue");
+            Ok(Some(Next::Again))
+        };
         let mut writers: Vec<_> = roster.write.iter().filter(|writer| usable(&roster, writer)).collect();
         if writers.is_empty() {
+            if let Some(next) = begin_anew()? {
+                return Ok(next);
+            }
             // Whoever is not switched on now may be later.
             if self
                 .allowed()
@@ -1577,7 +1612,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             .filter(|writer| as_before(writer) || readable(writer))
             .find_map(|agent| Some((agent, self.allow(agent, id).ok()?)));
         let Some((writer, allowance)) = allowed else {
-            return Ok(Next::Later);
+            return Ok(begin_anew()?.unwrap_or(Next::Later));
         };
 
         self.record(
