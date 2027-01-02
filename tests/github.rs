@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use shipru::{
     engine::{Blocked, Delivery, Hub, Pull, PullState, Told, Trouble},
     github::{App, Github, Labels, Linear, Registration, SignIn, VERDICT},
+    workshop::Source,
 };
 use shipru_core::{Draft, Issue, ItemId, Ours};
 use tempfile::TempDir;
@@ -122,6 +123,105 @@ impl Drop for Setup {
     fn drop(&mut self) {
         self.server.unblock();
         let _ = self.thread.take().unwrap().join();
+    }
+}
+
+// Shipru #237 merged without a fix title and closed a bug.
+const MERGE_237: &str = "173f2a0a1cb3205f7ea21ab24f3c36af2d82929a";
+
+fn associated(page: Value) -> Value {
+    json!({"data": {"repository": {"object": {"associatedPullRequests": page}}}})
+}
+
+#[test]
+fn a_bug_linked_merge_without_a_fix_title_is_missed() {
+    for (sha, label, expected) in [
+        (MERGE_237, "bug", true),
+        (MERGE_237, "Bug", false),
+        ("a000000000000000000000000000000000000000", "bug", false),
+    ] {
+        let setup = Setup::new(
+            SignIn::Token("t".into()),
+            Box::new(move |what, body| {
+                assert_eq!(what, "POST /graphql");
+                let query = body["query"].as_str().unwrap();
+                let vars = &body["variables"];
+                let page = |nodes: Value, next: Option<&str>| {
+                    json!({
+                        "nodes": nodes, "pageInfo": {"hasNextPage": next.is_some(), "endCursor": next}
+                    })
+                };
+                let answer = match (vars["id"].as_str(), vars["after"].as_str()) {
+                    (None, after) => {
+                        assert!(query.contains("object(oid: $sha)") && query.contains("associatedPullRequests"));
+                        assert_eq!(vars["sha"], sha);
+                        let open = json!({"id": "open", "merged": false, "mergeCommit": null});
+                        let pull = json!({"id": "P237", "merged": true, "mergeCommit": {"oid": MERGE_237}});
+                        match after {
+                            None => associated(page(json!([open]), Some("pull"))),
+                            Some("pull") => associated(page(json!([pull]), None)),
+                            _ => panic!("wrong pull cursor"),
+                        }
+                    }
+                    (Some("P237"), after) => {
+                        assert!(query.contains("closingIssuesReferences"));
+                        let issues = match after {
+                            None => page(json!([{"id": "other"}]), Some("issue")),
+                            Some("issue") => page(json!([{"id": "closed"}]), None),
+                            _ => panic!("wrong issue cursor"),
+                        };
+                        json!({"data": {"node": {"closingIssuesReferences": issues}}})
+                    }
+                    (Some(id), after) => {
+                        assert!(query.contains("labels("));
+                        let labels = match (id, after) {
+                            ("other", None) => page(json!([]), None),
+                            ("closed", None) => page(json!([{"name": "debug"}]), Some("label")),
+                            ("closed", Some("label")) => page(json!([{"name": label}]), None),
+                            _ => panic!("wrong issue or label cursor"),
+                        };
+                        json!({"data": {"node": {"labels": labels}}})
+                    }
+                };
+                (200, answer)
+            }),
+        );
+        assert_eq!((&setup.github).closes_bug("o/r", sha).unwrap(), expected);
+        if sha != MERGE_237 {
+            assert_eq!(setup.requests("POST /graphql").len(), 2);
+        }
+    }
+}
+
+#[test]
+fn an_incomplete_bug_lookup_becomes_a_negative_result() {
+    let mut partial = associated(json!({"nodes": [], "pageInfo": {"hasNextPage": false}}));
+    partial["errors"] = json!([{"type": "NOT_FOUND", "path": ["repository", "object"]}]);
+    let more = associated(json!({"nodes": [], "pageInfo": {"hasNextPage": true, "endCursor": "next"}}));
+    for answer in [
+        partial,
+        json!({"data": {"repository": {"object": null}}}),
+        associated(json!({"nodes": [], "pageInfo": {}})),
+        associated(json!({"nodes": [{"id": "P237", "merged": true}], "pageInfo": {"hasNextPage": false}})),
+        associated(json!({"nodes": [], "pageInfo": {"hasNextPage": true, "endCursor": null}})),
+    ] {
+        let setup = Setup::new(SignIn::Token("t".into()), Box::new(move |_, _| (200, answer.clone())));
+        assert!((&setup.github).closes_bug("o/r", MERGE_237).is_err());
+    }
+    for fail in [true, false] {
+        let more = more.clone();
+        let setup = Setup::new(
+            SignIn::Token("t".into()),
+            Box::new(move |_, body| match body["variables"]["after"].as_str() {
+                None => (200, more.clone()),
+                Some("next") if fail => (503, json!({"message": "private"})),
+                Some("next") => (200, more.clone()),
+                _ => panic!("wrong cursor"),
+            }),
+        );
+        let error = (&setup.github).closes_bug("o/r", MERGE_237).unwrap_err();
+        assert!(!error.detail.contains("private"));
+        assert_eq!(setup.requests("POST /graphql").len(), 2);
     }
 }
 
