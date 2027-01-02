@@ -7,7 +7,7 @@ mod rules;
 mod sign_in;
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt::Write as _,
     fs::File,
     io::{Read, Seek, Write as _},
@@ -194,6 +194,32 @@ fragment checks on Commit { oid statusCheckRollup { contexts(first: 100, after: 
   }
 } } }";
 
+const ASSOCIATED: &str = "
+query($owner: String!, $name: String!, $sha: GitObjectID!, $after: String) {
+  repository(owner: $owner, name: $name) { object(oid: $sha) { ... on Commit {
+    associatedPullRequests(first: 100, after: $after) {
+      pageInfo { hasNextPage endCursor }
+      nodes { id merged mergeCommit { oid } }
+    }
+  } } }
+}";
+
+const CLOSING: &str = "
+query($id: ID!, $after: String) {
+  node(id: $id) { ... on PullRequest { closingIssuesReferences(first: 100, after: $after) {
+    pageInfo { hasNextPage endCursor }
+    nodes { id }
+  } } }
+}";
+
+const LABELS: &str = "
+query($id: ID!, $after: String) {
+  node(id: $id) { ... on Issue { labels(first: 100, after: $after) {
+    pageInfo { hasNextPage endCursor }
+    nodes { name }
+  } } }
+}";
+
 const MERGE: &str = "
 mutation($pull: ID!, $head: GitObjectID!, $method: PullRequestMergeMethod) {
   enablePullRequestAutoMerge(input: { pullRequestId: $pull, expectedHeadOid: $head, mergeMethod: $method }) {
@@ -375,6 +401,41 @@ impl Github {
         data["repository"]["viewer"] = data["viewer"].take();
         serde_json::from_value(data["repository"].take())
             .map_err(|_| trouble(Ours::Unreachable, "serde_json::Error in Github::ask".into()))
+    }
+
+    fn any_page<T: serde::de::DeserializeOwned>(
+        &self,
+        token: &str,
+        query: &str,
+        mut variables: Value,
+        path: &str,
+        matches: impl Fn(T) -> Result<bool, Trouble>,
+    ) -> Result<bool, Trouble> {
+        let mut seen = HashSet::new();
+        loop {
+            let data = self
+                .http
+                .graphql_with(token, query, &variables, false)
+                .map_err(bug_read_failed)?;
+            let page = data.pointer(path).ok_or_else(incomplete_bug)?;
+            let Page { nodes, page_info } = Page::<T>::deserialize(page).map_err(|_| incomplete_bug())?;
+            for node in nodes {
+                if matches(node)? {
+                    return Ok(true);
+                }
+            }
+            if !page_info.has_next_page {
+                return Ok(false);
+            }
+            let cursor = page_info
+                .end_cursor
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(incomplete_bug)?;
+            if !seen.insert(cursor.clone()) {
+                return Err(incomplete_bug());
+            }
+            variables["after"] = cursor.into();
+        }
     }
 
     /// An issue asks for a change in its own repository, and one in Linear in its team's. In Linear and in the shared
@@ -1267,6 +1328,61 @@ impl Source for &Github {
             ..address(repo)
         })
     }
+
+    fn closes_bug(&self, repo: &str, sha: &str) -> Result<bool, Trouble> {
+        let (owner, name) = repo.split_once('/').ok_or_else(incomplete_bug)?;
+        let token = self.token(repo, Purpose::Read).map_err(bug_read_failed)?;
+        let bug = |label: Name| {
+            if label.name.is_empty() {
+                return Err(incomplete_bug());
+            }
+            Ok(label.name == "bug")
+        };
+        let has_bug = |issue: NodeId| {
+            if issue.id.is_empty() {
+                return Err(incomplete_bug());
+            }
+            self.any_page(&token, LABELS, json!({ "id": issue.id }), "/node/labels", bug)
+        };
+        let closes = |pull: Associated| {
+            if pull.id.is_empty() {
+                return Err(incomplete_bug());
+            }
+            if !pull.merged {
+                return Ok(false);
+            }
+            let commit = pull.merge_commit.ok_or_else(incomplete_bug)?;
+            if !git::full(&commit.oid) || commit.oid.len() != sha.len() {
+                return Err(incomplete_bug());
+            }
+            if commit.oid != sha {
+                return Ok(false);
+            }
+            self.any_page(
+                &token,
+                CLOSING,
+                json!({ "id": pull.id }),
+                "/node/closingIssuesReferences",
+                has_bug,
+            )
+        };
+        let variables = json!({ "owner": owner, "name": name, "sha": sha });
+        self.any_page(
+            &token,
+            ASSOCIATED,
+            variables,
+            "/repository/object/associatedPullRequests",
+            closes,
+        )
+    }
+}
+
+fn incomplete_bug() -> Trouble {
+    trouble(Ours::Unreachable, "GitHub returned incomplete bug references".into())
+}
+
+fn bug_read_failed(error: Trouble) -> Trouble {
+    trouble(error.what, "GitHub bug lookup failed".into())
 }
 
 /// Private, unlinked files keep either side from filling a pipe while we wait.
@@ -1431,6 +1547,16 @@ struct Commit {
     oid: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Associated {
+    id: String,
+    merged: bool,
+    // Unmerged pulls can return null, but the field must be present.
+    #[serde(deserialize_with = "Option::deserialize")]
+    merge_commit: Option<Commit>,
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PullNode {
@@ -1458,7 +1584,7 @@ struct OfferNode {
     head_ref_name: String,
     head_ref_oid: String,
     base_ref_name: String,
-    base_changes: Nodes<BaseChange>,
+    base_changes: Nodes<NodeId>,
     is_draft: bool,
     is_cross_repository: bool,
     labels: Nodes<Name>,
@@ -1476,7 +1602,7 @@ struct ChangedFile {
 }
 
 #[derive(Deserialize)]
-struct BaseChange {
+struct NodeId {
     id: String,
 }
 

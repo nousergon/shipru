@@ -26,7 +26,7 @@ use crate::{
     agent::{self, Ask, Further, Heard},
     alone,
     engine::{Change, Failure, Issue, Session, Shutdown, Trouble, Workshop},
-    git::{Extra, Remote, Repo, WORKFLOWS},
+    git::{Extra, Remote, Repairs, Repo, WORKFLOWS},
     pi, report,
     sandbox::{Host, Net, Output, Sandbox, room_left},
     trace,
@@ -248,6 +248,10 @@ pub struct Limits {
 /// Where the code comes from.
 pub trait Source: Sync {
     fn remote(&self, repo: &str) -> Result<Remote, Trouble>;
+
+    fn closes_bug(&self, _repo: &str, _sha: &str) -> Result<bool, Trouble> {
+        Ok(false)
+    }
 }
 
 #[derive(Default)]
@@ -691,7 +695,12 @@ impl<S: Source> Workshop for Shop<S> {
     }
 
     fn follow_up(&self, id: &ItemId, commit: &str, at: u64, now: u64) -> Result<(bool, bool), Trouble> {
-        self.update(id)?.0.follow_up(commit, at, now)
+        let closes_bug = |sha: &str| self.source.closes_bug(id.repo(), sha);
+        let (revert, repaired) = self
+            .update(id)?
+            .0
+            .scan_week(commit, at, now, Repairs::WithBugs(&closes_bug))?;
+        Ok((revert.is_some(), repaired))
     }
 
     fn kept(&self, id: &ItemId, commit: &str, then: u64) -> Result<(u32, u32), Trouble> {

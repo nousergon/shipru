@@ -219,7 +219,20 @@ impl Http {
     }
 
     pub(super) fn graphql(&self, token: &str, query: &str, variables: &Value) -> Result<Value, Trouble> {
+        self.graphql_with(token, query, variables, true)
+    }
+
+    pub(super) fn graphql_with(
+        &self,
+        token: &str,
+        query: &str,
+        variables: &Value,
+        allow_missing: bool,
+    ) -> Result<Value, Trouble> {
         let mut answer = self.post(token, "/graphql", &json!({ "query": query, "variables": variables }))?;
+        if !allow_missing {
+            return complete_graphql(answer);
+        }
         // It answers part of a question and lists what it couldn't. A missing issue is one of those.
         let errors = answer["errors"].as_array().map(Vec::as_slice).unwrap_or_default();
         let real = errors.iter().find(|error| {
@@ -270,6 +283,21 @@ impl Http {
     }
 }
 
+// A search needs a complete answer, even when the missing object is a deleted issue.
+fn complete_graphql(mut answer: Value) -> Result<Value, Trouble> {
+    let incomplete = || trouble(Ours::Unreachable, "Incomplete GraphQL response".into());
+    if let Some(errors) = answer.get("errors")
+        && !errors.as_array().is_some_and(Vec::is_empty)
+    {
+        return Err(incomplete());
+    }
+    answer
+        .get_mut("data")
+        .filter(|data| data.is_object())
+        .map(Value::take)
+        .ok_or_else(incomplete)
+}
+
 /// Without a token it asks as anybody.
 fn signed<B>(request: RequestBuilder<B>, token: &str) -> RequestBuilder<B> {
     if token.is_empty() {
@@ -289,6 +317,20 @@ pub(super) fn trouble(what: Ours, detail: String) -> Trouble {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_malformed_graphql_answer_panics_during_a_bug_lookup() {
+        for answer in [
+            json!([]),
+            json!("invalid"),
+            json!({"data": null}),
+            json!({"data": {}, "errors": {}}),
+        ] {
+            assert!(complete_graphql(answer).is_err());
+        }
+        let data = json!({"repository": {"object": null}});
+        assert_eq!(complete_graphql(json!({"data": data})).unwrap(), data);
+    }
 
     fn answer(resource: &str, limit: u32, remaining: u32, reset: u64) -> Response<Body> {
         Response::builder()

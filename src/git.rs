@@ -47,6 +47,12 @@ pub struct Remote {
 /// Files that are in no commit, each with a print of what it holds.
 pub type Extra = BTreeMap<PathBuf, Vec<u8>>;
 
+pub(crate) enum Repairs<'a> {
+    Skip,
+    Titles,
+    WithBugs(&'a dyn Fn(&str) -> Result<bool, Trouble>),
+}
+
 /// Our copy of one repository.
 #[derive(Debug, Clone)]
 pub struct Repo {
@@ -550,21 +556,21 @@ impl Repo {
         merged_at: u64,
         as_of: u64,
     ) -> Result<Option<String>, Trouble> {
-        Ok(self.scan_week(merge, merged_at, as_of, false)?.0)
+        Ok(self.scan_week(merge, merged_at, as_of, Repairs::Skip)?.0)
     }
 
     /// Explicit revert and overlapping fix, both against the same default branch tip.
     pub fn follow_up(&self, merge: &str, merged_at: u64, as_of: u64) -> Result<(bool, bool), Trouble> {
-        let (revert, repaired) = self.scan_week(merge, merged_at, as_of, true)?;
+        let (revert, repaired) = self.scan_week(merge, merged_at, as_of, Repairs::Titles)?;
         Ok((revert.is_some(), repaired))
     }
 
-    fn scan_week(
+    pub(crate) fn scan_week(
         &self,
         merge: &str,
         merged_at: u64,
         as_of: u64,
-        check_repairs: bool,
+        repairs: Repairs<'_>,
     ) -> Result<(Option<String>, bool), Trouble> {
         let unknown = || Trouble {
             what: Ours::Git,
@@ -612,12 +618,14 @@ impl Repo {
                 continue;
             }
             let (subject, message) = message.split_once('\n').ok_or_else(unknown)?;
-            if check_repairs
-                && !repaired
-                && subject.get(..3).is_some_and(|word| word.eq_ignore_ascii_case("fix"))
-                && subject[3..].starts_with(['(', ':', '!'])
-            {
-                repaired = self.overlap(&merge, sha, parent)?;
+            if !repaired && !matches!(repairs, Repairs::Skip) {
+                let fix = subject.get(..3).is_some_and(|word| word.eq_ignore_ascii_case("fix"))
+                    && subject[3..].starts_with(['(', ':', '!']);
+                if fix {
+                    repaired = self.overlap(&merge, sha, parent)?;
+                } else if let Repairs::WithBugs(closes_bug) = repairs {
+                    repaired = self.overlap(&merge, sha, parent)? && closes_bug(sha)?;
+                }
             }
             for line in message.lines() {
                 let Some(rest) = line.strip_prefix("This reverts commit ") else {
@@ -979,7 +987,7 @@ impl Repo {
     }
 }
 
-fn full(sha: &str) -> bool {
+pub(crate) fn full(sha: &str) -> bool {
     matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -1156,7 +1164,11 @@ mod tests {
     const CUTOFF: u64 = 1_700_604_800_000;
 
     fn commit(repo: &Repo, parents: &[&str], at: u64, message: &str) -> String {
-        let mut command = repo.command(["commit-tree", EMPTY, "-m", message]);
+        commit_tree(repo, EMPTY, parents, at, message)
+    }
+
+    fn commit_tree(repo: &Repo, tree: &str, parents: &[&str], at: u64, message: &str) -> String {
+        let mut command = repo.command(["commit-tree", tree, "-m", message]);
         for parent in parents {
             command.args(["-p", parent]);
         }
@@ -1255,6 +1267,42 @@ mod tests {
             repo.explicit_revert_within_week(&merge, MERGED, CUTOFF).unwrap(),
             Some(last)
         );
+    }
+
+    #[test]
+    fn bug_metadata_counts_a_change_without_line_overlap() {
+        let folder = tempfile::tempdir().unwrap();
+        let repo = Repo::open(folder.path(), "code").unwrap();
+        let change = |parent: &str, at, subject, contents: &str| {
+            let file = folder.path().join("code");
+            fs::write(&file, contents).unwrap();
+            let blob = repo.git(["hash-object", "-w", file.to_str().unwrap()]).unwrap();
+            repo.git(["update-index", "--add", "--cacheinfo", &format!("100644,{blob},code")])
+                .unwrap();
+            let tree = repo.git(["write-tree"]).unwrap();
+            commit_tree(&repo, &tree, &[parent], at, subject)
+        };
+        let base = commit(&repo, &[], MERGED - 1000, "base");
+        let merge = change(&base, MERGED, "land", "one\ntwo\nthree\n");
+        let same = change(&merge, MERGED, "same second", "two\nthree\n");
+        let candidate = change(&same, CUTOFF, "correct", "three\n");
+        let other = change(&candidate, CUTOFF, "add", "three\nfour\n");
+        let late = change(&other, CUTOFF + 1000, "late", "four\n");
+        default(&repo, &late);
+        let scan = |check: &dyn Fn(&str) -> Result<bool, Trouble>| {
+            repo.scan_week(&merge, MERGED, CUTOFF + 1000, Repairs::WithBugs(check))
+        };
+        let negative = |sha: &str| {
+            assert_eq!(sha, candidate);
+            Ok(false)
+        };
+        assert_eq!(scan(&negative).unwrap(), (None, false));
+        assert!(scan(&|_| Err(incomplete())).is_err());
+        assert_eq!(scan(&|sha| Ok(sha == candidate)).unwrap(), (None, true));
+
+        let fix = change(&other, CUTOFF, "fix: correct", "four\n");
+        default(&repo, &fix);
+        assert_eq!(scan(&|_| panic!("fix needs no lookup")).unwrap(), (None, true));
     }
 
     #[test]

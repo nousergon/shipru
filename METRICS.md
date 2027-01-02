@@ -50,7 +50,7 @@ Counts cover issue rounds. Outside pull requests contribute only to `reviewed`, 
 - `median_seconds_to_land` gives the middle label-to-merge time in seconds (upper middle for even counts).
 - `followed` counts merged rounds checked after seven days.
 - `reverted` counts those explicitly reverted on the default branch in those seven days.
-- `repaired` counts those with a first-parent commit in those seven days that edits a line credited to the merge and whose subject starts with `fix(`, `fix:` or `fix!`, ignoring case.
+- `repaired` counts those with a first-parent commit strictly after the merge and through exactly seven elapsed days that edits a line credited to the merge. Its subject must start with `fix(`, `fix:` or `fix!` (ignoring case), or it must be the merge commit of a GitHub pull request that closes an issue labelled exactly `bug`.
 - `aged` counts merged rounds checked after two weeks that added lines.
 - `standing` counts those retaining at least half their additions. Survival cannot prove correctness.
 - `faults` groups failures by cause.
@@ -72,7 +72,7 @@ The following counts apply to the selected writer and each reviewer model that a
 
 - `followed` counts changes checked after seven days.
 - `reverted` counts those explicitly reverted as defined in `total`.
-- `repaired` counts those repaired under the same `fix` rule as in `total`.
+- `repaired` counts those repaired under the same rule as in `total`.
 
 ## `used`
 
