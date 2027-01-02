@@ -10,6 +10,16 @@ use shipru_core::{Role, Stage};
 use crate::metrics::{Reviewed, Round, Session};
 
 const HOUR: u64 = 3_600_000;
+const LEVELS: std::ops::RangeInclusive<u8> = 1..=5;
+
+fn labelled_level(labels: &[String]) -> Option<u8> {
+    let mut levels = labels.iter().filter_map(|label| label.strip_prefix("level:"));
+    let first = levels.next()?;
+    if first.len() != 1 || levels.any(|level| level != first) {
+        return None;
+    }
+    first.parse().ok().filter(|level| LEVELS.contains(level))
+}
 
 /// How large issues are, from 1 to 5, as another program rated them.
 #[derive(Debug, Default)]
@@ -24,7 +34,7 @@ impl Levels {
             let (repo, number) = (row.get("repo")?.as_str()?, row.get("number")?.as_u64()?);
             let level = u8::try_from(row.get("level")?.as_u64()?)
                 .ok()
-                .filter(|level| (1..=5).contains(level))?;
+                .filter(|level| LEVELS.contains(level))?;
             Some((format!("{repo}#{number}").to_ascii_lowercase(), level))
         });
         Some(Self(rated.collect()))
@@ -152,7 +162,7 @@ where
     for round in rounds {
         let (issue, code) = round.item.split_once(':').unwrap_or((&round.item, ""));
         let tracker = issue.split('#').next().unwrap_or(issue);
-        let level = levels.0.get(&issue.to_ascii_lowercase());
+        let level = labelled_level(&round.labels).or_else(|| levels.0.get(&issue.to_ascii_lowercase()).copied());
         let mut count = |at: u64, role, model: Option<&str>, add: &dyn Fn(&mut Counts)| {
             let Some(time) = i64::try_from(at).ok().and_then(DateTime::from_timestamp_millis) else {
                 return;
@@ -161,7 +171,7 @@ where
                 date: time.with_timezone(zone).format("%F").to_string(),
                 model: model.filter(|model| !model.trim().is_empty()).map(str::to_owned),
                 role,
-                complexity: level.map_or_else(|| "none".to_owned(), u8::to_string),
+                complexity: level.map_or_else(|| "none".to_owned(), |level| level.to_string()),
                 repository: if code.is_empty() { tracker } else { code }.to_owned(),
             };
             add(days.entry(about).or_default());
@@ -199,7 +209,7 @@ where
 mod tests {
     use chrono::FixedOffset;
     use serde_json::json;
-    use shipru_core::{Agent, Event, Item, ItemId, MergedBy, Seconds, Tokens, Work};
+    use shipru_core::{Agent, Event, Item, ItemId, MergedBy, Seconds, StopReason, Tokens, Work};
 
     use super::*;
     use crate::{ledger::Entry, metrics::Metrics};
@@ -243,6 +253,51 @@ mod tests {
             });
         }
         Metrics::of(&entries, 0, u64::MAX).rounds
+    }
+
+    #[test]
+    fn a_stopped_round_loses_its_level_when_the_file_changes() {
+        let file = Levels::parse(r#"{"rows": [{"repo": "ada/plans", "number": 7, "level": 4}]}"#).unwrap();
+        let empty = Levels::default();
+        for (labels, levels, expected) in [
+            (vec!["bug", "level:3"], &empty, "3"),
+            (vec!["level:2"], &file, "2"),
+            (vec!["level:5", "level:5"], &file, "5"),
+            (vec!["level:1", "level:2"], &file, "4"),
+            (vec!["level:9"], &file, "4"),
+            (vec!["level:x"], &file, "4"),
+            (vec!["level:02"], &empty, "none"),
+        ] {
+            let rounds = rounds(vec![
+                (
+                    1,
+                    Event::Admitted {
+                        label: "1".into(),
+                        labels: labels.into_iter().map(String::from).collect(),
+                    },
+                ),
+                (
+                    2,
+                    Event::Started {
+                        writer: "a".into(),
+                        wishes: 0,
+                        digest: None,
+                        anew: false,
+                    },
+                ),
+                (3, worked(Role::Writer, "one")),
+                (
+                    4,
+                    Event::Stopped {
+                        why: StopReason::OutOfAttempts,
+                    },
+                ),
+            ]);
+            let rows = days(&rounds, levels, &chrono::Utc);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].counts.stopped, 1);
+            assert_eq!(rows[0].about.complexity, expected);
+        }
     }
 
     /// Taken a minute before midnight, reviewed a minute after it, and merged two hours after it was taken.
