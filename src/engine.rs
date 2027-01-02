@@ -387,6 +387,7 @@ struct FailedAgent {
 
 enum Interrupted {
     Failed(Failure, Option<FailedAgent>),
+    SampleFailed(Failure, Option<FailedAgent>, Box<Event>),
     Ledger(ledger::Error),
 }
 
@@ -730,7 +731,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                         match self.decline_label(&id, &item, label, &issue.title, &issue.body) {
                             Ok(()) => {}
                             Err(Interrupted::Ledger(error)) => return Err(error),
-                            Err(Interrupted::Failed(failure, _)) => {
+                            Err(Interrupted::Failed(failure, _) | Interrupted::SampleFailed(failure, _, _)) => {
                                 if let Fault::Ours(what) = failure.fault {
                                     self.alerts.fault(what, id.repo());
                                 }
@@ -877,55 +878,57 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             )) => self.stop(id, &item, StopReason::Issue(why)),
             result => result,
         };
-        match result {
+        let (failure, agent, approval) = match result {
             Ok(next) => {
                 if next == Next::Finished {
                     lock(&self.holds).remove(id);
                 }
                 lock(&self.resting).0.remove(&id.to_string());
-                Ok(next)
+                return Ok(next);
             }
-            Err(Interrupted::Ledger(error)) => Err(error),
-            Err(Interrupted::Failed(failure, agent)) => {
-                // No other agent has more room.
-                let agent = agent.filter(|_| failure.fault != Fault::Ours(Ours::Disk));
-                let rests = match failure.fault {
-                    Fault::Ours(what) => !matches!(what, Ours::NoVerdict | Ours::ContentRefused | Ours::Interrupted),
-                    _ => false,
-                };
-                if rests {
-                    let who = match (&agent, failure.fault) {
-                        // What stops it may be this project's set-up, and then it can still work for others.
-                        (Some(FailedAgent { name, answered: true }), Fault::Ours(Ours::AgentStopped))
-                        | (Some(FailedAgent { name, .. }), Fault::Ours(Ours::OutOfTime)) => only_for(id.repo(), name),
-                        (Some(agent), _) => agent.name.clone(),
-                        (None, _) => id.to_string(),
-                    };
-                    lock(&self.resting).again(who, Instant::now(), HOUR);
-                } else {
-                    lock(&self.resting).0.remove(&id.to_string());
-                }
-                let agent = agent.map(|agent| agent.name);
-                if let Fault::Ours(what) = failure.fault {
-                    self.alerts.fault(what, agent.as_deref().unwrap_or(id.repo()));
-                }
-                // If only the item rests, there is no other agent to try now.
-                let next = if rests && agent.is_none() {
-                    Next::Later
-                } else {
-                    Next::Again
-                };
-                self.record(
-                    id,
-                    &Event::Failed {
-                        fault: failure.fault,
-                        detail: failure.detail,
-                        agent,
-                    },
-                )?;
-                Ok(next)
-            }
+            Err(Interrupted::Ledger(error)) => return Err(error),
+            Err(Interrupted::Failed(failure, agent)) => (failure, agent, None),
+            Err(Interrupted::SampleFailed(failure, agent, approval)) => (failure, agent, Some(approval)),
+        };
+        // No other agent has more room.
+        let agent = agent.filter(|_| failure.fault != Fault::Ours(Ours::Disk));
+        let rests = match failure.fault {
+            Fault::Ours(what) => !matches!(what, Ours::NoVerdict | Ours::ContentRefused | Ours::Interrupted),
+            _ => false,
+        };
+        if rests {
+            let who = match (&agent, failure.fault) {
+                // What stops it may be this project's set-up, and then it can still work for others.
+                (Some(FailedAgent { name, answered: true }), Fault::Ours(Ours::AgentStopped))
+                | (Some(FailedAgent { name, .. }), Fault::Ours(Ours::OutOfTime)) => only_for(id.repo(), name),
+                (Some(agent), _) => agent.name.clone(),
+                (None, _) => id.to_string(),
+            };
+            lock(&self.resting).again(who, Instant::now(), HOUR);
+        } else {
+            lock(&self.resting).0.remove(&id.to_string());
         }
+        let agent = agent.map(|agent| agent.name);
+        if let Fault::Ours(what) = failure.fault {
+            self.alerts.fault(what, agent.as_deref().unwrap_or(id.repo()));
+        }
+        // If only the item rests, there is no other agent to try now.
+        let next = if rests && agent.is_none() {
+            Next::Later
+        } else {
+            Next::Again
+        };
+        let failed = Event::Failed {
+            fault: failure.fault,
+            detail: failure.detail,
+            agent,
+        };
+        if let Some(approval) = approval {
+            self.skip_sample(id, &approval, Some(&failed))?;
+        } else {
+            self.record(id, &failed)?;
+        }
+        Ok(next)
     }
 
     /// Whether all that is left is for someone to merge it.
@@ -1685,8 +1688,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             by: by.to_owned(),
         };
         let skip_sample = |by: &str| {
-            self.record(id, &approved(by))?;
-            info!(item = %id, "second review sample skipped");
+            self.skip_sample(id, &approved(by), None)?;
             Ok(Next::Again)
         };
         let Some(families) = families else {
@@ -1776,26 +1778,30 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             self.record(id, &offered(offer))?;
             return Ok(Next::Again);
         }
-        if let Some(by) = first {
-            match &verdict {
-                Err(Interrupted::Failed(failure, _)) if matches!(failure.fault, Fault::Ours(why) if why != Ours::Interrupted) =>
-                {
-                    return skip_sample(by);
-                }
-                Ok(Verdict::Fail { findings }) if findings.is_empty() => return skip_sample(by),
-                _ => {}
-            }
-        }
         let failed = |fault, detail| {
-            Err(Interrupted::Failed(
+            Interrupted::Failed(
                 Failure { fault, detail },
                 Some(FailedAgent {
                     name: reviewer.name.clone(),
                     answered: true,
                 }),
-            ))
+            )
         };
-        match verdict? {
+        let verdict = match verdict {
+            Ok(Verdict::Fail { findings }) if findings.is_empty() => Err(failed(
+                Fault::Ours(Ours::NoVerdict),
+                "The review failed the change without naming a defect.".into(),
+            )),
+            other => other,
+        };
+        let verdict = match (first, verdict) {
+            (Some(by), Err(Interrupted::Failed(failure, agent))) if matches!(failure.fault, Fault::Ours(why) if why != Ours::Interrupted) =>
+            {
+                return Err(Interrupted::SampleFailed(failure, agent, Box::new(approved(by))));
+            }
+            (_, verdict) => verdict?,
+        };
+        match verdict {
             Verdict::Pass => {
                 if first.is_none() && before.is_none() && !item.no_change && self.sample(head) {
                     self.record(
@@ -1820,16 +1826,12 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 }
                 Ok(Next::Again)
             }
-            Verdict::Fail { findings } if findings.is_empty() => failed(
-                Fault::Ours(Ours::NoVerdict),
-                "The review failed the change without naming a defect.".into(),
-            ),
             Verdict::Fail { findings } => {
                 let list = findings.iter().map(|f| format!("{}:{}: {}", f.file, f.line, f.problem));
                 let detail = list.collect::<Vec<_>>().join("\n");
                 let fault = Fault::Draft(Draft::ReviewFindings);
                 if item.offered.is_some() || item.turned_down.len() + 1 < self.settings.review_rounds {
-                    return failed(fault, detail);
+                    return Err(failed(fault, detail));
                 }
                 // Remember the words the reviewer saw even if the label changes before the next step.
                 let refusal = Event::Failed {
@@ -1845,6 +1847,16 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 Ok(Next::Again)
             }
         }
+    }
+
+    fn skip_sample(&self, id: &ItemId, approval: &Event, failed: Option<&Event>) -> Result<(), ledger::Error> {
+        if let Some(failed) = failed {
+            self.record_both(id, failed, approval)?;
+        } else {
+            self.record(id, approval)?;
+        }
+        info!(item = %id, "second review sample skipped");
+        Ok(())
     }
 
     fn sample(&self, head: &str) -> bool {

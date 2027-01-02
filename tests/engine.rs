@@ -1564,6 +1564,7 @@ fn an_unavailable_sample_stalls_a_pass() {
         Some(Ok(Verdict::Fail { findings: vec![] })),
     ] {
         let setup = sampled();
+        let ran = result.is_some();
         if let Some(result) = result {
             setup.world.state().reviews = vec![result, Ok(Verdict::Pass)];
         } else {
@@ -1574,6 +1575,14 @@ fn an_unavailable_sample_stalls_a_pass() {
         assert_eq!(item.stage, Stage::Landed);
         assert_eq!(item.review, Some(Review::By("two".into())));
         assert_eq!(item.passed_once, None);
+        let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+        assert_eq!(
+            reader.entries().unwrap().iter().any(|entry| matches!(
+                &entry.event,
+                Event::Failed { fault: Fault::Ours(Ours::NoVerdict), agent: Some(name), .. } if name == "three"
+            )),
+            ran
+        );
     }
 
     let setup = sampled();
@@ -1594,6 +1603,49 @@ fn an_unavailable_sample_stalls_a_pass() {
     }
 }
 
+fn assert_sample_failure(setup: &Setup, what: Ours, who: Option<&str>) {
+    let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+    let entries = reader.entries().unwrap();
+    let mut last = entries.iter().rev().map(|entry| &entry.event);
+    assert!(matches!(last.next(), Some(Event::Approved { by, .. }) if by == "two"));
+    assert!(matches!(
+        last.next(),
+        Some(Event::Failed { fault, agent, .. }) if *fault == Fault::Ours(what) && agent.as_deref() == who
+    ));
+}
+
+#[test]
+fn a_failed_second_reviewer_is_called_again_on_the_next_sample() {
+    let setup = sampled();
+    setup.until_drafted();
+    let engine = setup.engine();
+    setup.world.state().reviews = vec![Err(ours(Ours::Credential)), Ok(Verdict::Pass)];
+    for _ in 0..2 {
+        assert_eq!(engine.step(&id()).unwrap(), Next::Again);
+    }
+    assert_sample_failure(&setup, Ours::Credential, Some("three"));
+
+    let other = copy_issue(&setup, "acme/app#2", "another change");
+    setup.world.state().next_head = Some("abcdef123456".into());
+    engine.admit().unwrap();
+    for _ in 0..4 {
+        assert_eq!(engine.step(&other).unwrap(), Next::Again);
+    }
+    assert!(engine.waits_to_land(&other).unwrap());
+    assert_eq!(setup.world.state().reviewed_pulls.len(), 3);
+}
+
+#[test]
+fn a_failed_second_review_setup_does_not_rest_the_item() {
+    let setup = sampled();
+    setup.until_drafted();
+    let engine = setup.engine();
+    assert_eq!(engine.step(&id()).unwrap(), Next::Again);
+    setup.world.state().setup_failure = Some(ours(Ours::Disk));
+    assert_eq!(engine.step(&id()).unwrap(), Next::Later);
+    assert_sample_failure(&setup, Ours::Disk, None);
+}
+
 #[test]
 fn a_replayed_pass_is_reused_for_the_wrong_head() {
     for changed in [false, true] {
@@ -1601,11 +1653,13 @@ fn a_replayed_pass_is_reused_for_the_wrong_head() {
         setup.until_drafted();
         let old = setup.item();
         assert_eq!(old.passed_once, None);
-        let wrong = Event::PassedOnce {
-            head: "other".into(),
-            by: "two".into(),
-        };
-        assert!(Item::after(Some(&old), &wrong, 0).is_err());
+        for (head, by) in [("other", "two"), (HEAD, " ")] {
+            let wrong = Event::PassedOnce {
+                head: head.into(),
+                by: by.into(),
+            };
+            assert!(Item::after(Some(&old), &wrong, 0).is_err());
+        }
         assert_eq!(setup.engine().step(&id()).unwrap(), Next::Again);
         assert_eq!(setup.item().passed_once.as_deref(), Some("two"));
         if changed {
@@ -1625,17 +1679,22 @@ fn a_replayed_pass_is_reused_for_the_wrong_head() {
 
 #[test]
 fn a_ledger_error_counts_as_a_missing_second_verdict() {
-    let setup = sampled();
-    setup.until_drafted();
-    assert_eq!(setup.engine().step(&id()).unwrap(), Next::Again);
-    let db = rusqlite::Connection::open(setup.dir.path().join("shipru.db")).unwrap();
-    db.execute_batch(
-        "CREATE TRIGGER refuse_work BEFORE INSERT ON entry WHEN NEW.kind = 'worked'
-         BEGIN SELECT raise(ABORT, 'write failed'); END;",
-    )
-    .unwrap();
-    assert!(setup.engine().step(&id()).is_err());
-    assert_eq!(setup.item().passed_once.as_deref(), Some("two"));
+    for kind in ["worked", "approved"] {
+        let setup = sampled();
+        setup.until_drafted();
+        assert_eq!(setup.engine().step(&id()).unwrap(), Next::Again);
+        let db = rusqlite::Connection::open(setup.dir.path().join("shipru.db")).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TRIGGER refuse_entry BEFORE INSERT ON entry WHEN NEW.kind = '{kind}'
+             BEGIN SELECT raise(ABORT, 'write failed'); END;"
+        ))
+        .unwrap();
+        setup.world.state().reviews = vec![Err(ours(Ours::NoVerdict))];
+        assert!(setup.engine().step(&id()).is_err());
+        let item = setup.item();
+        assert_eq!(item.passed_once.as_deref(), Some("two"));
+        assert!(item.no_verdict.is_empty());
+    }
 }
 
 #[test]

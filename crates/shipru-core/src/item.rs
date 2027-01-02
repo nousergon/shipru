@@ -462,7 +462,9 @@ impl Item {
                     ..to(Stage::Ready)
                 })
             }
-            (Stage::Reviewing, Event::PassedOnce { head, by }) if same_head(head) && item.passed_once.is_none() => {
+            (Stage::Reviewing, Event::PassedOnce { head, by })
+                if same_head(head) && item.passed_once.is_none() && !by.trim().is_empty() =>
+            {
                 Ok(Self {
                     passed_once: Some(by.clone()),
                     ..item.clone()
