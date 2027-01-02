@@ -124,6 +124,7 @@ pub struct Pull {
     pub number: u64,
     pub head: String,
     pub state: PullState,
+    pub is_draft: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1222,6 +1223,13 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             let labels = issue.labels;
             self.record_both(id, &withdrawn, &Event::Relabelled { label, labels })?;
             return Ok(Next::Again);
+        }
+
+        if pull
+            .as_ref()
+            .is_some_and(|pull| pull.state == PullState::Open && pull.is_draft)
+        {
+            return Ok(Next::Later);
         }
 
         // Once the change is reviewed, new words in the issue only matter for who merges it.

@@ -287,6 +287,7 @@ impl Hub for &World {
                     number,
                     head,
                     state: PullState::Open,
+                    is_draft: false,
                 },
             );
         })?;
@@ -1908,6 +1909,7 @@ fn offer_files(setup: &Setup, number: u64, head: &str, files: &[&str], families:
             number,
             head: head.into(),
             state: PullState::Open,
+            is_draft: false,
         },
     );
     id
@@ -3341,6 +3343,36 @@ fn a_failed_check_lookup_puts_githubs_reply_in_the_ledger() {
         Event::Failed { fault: Fault::Ours(Ours::Refused), detail, .. }
             if detail.contains("Engine::blocked") && !detail.contains("private response")
     ));
+}
+
+#[test]
+fn a_pull_already_converted_to_draft_starts_no_stage_work() {
+    let setup = Setup::new();
+    setup.world.state().blocked = vec![Blocked::Pending];
+    setup.drive();
+    let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+    for stage in [Stage::Reviewing, Stage::Landing] {
+        let item = setup.item();
+        assert_eq!(item.stage, stage);
+        assert_eq!(item.head.as_deref(), Some("c1"));
+        setup.world.state().pulls.get_mut(&id()).unwrap().is_draft = true;
+        let entries = reader.entries().unwrap().len();
+        let changes = setup.changes();
+        let asked = setup.world.state().asked.len();
+        for _ in 0..2 {
+            assert_eq!(setup.engine().step(&id()).unwrap(), Next::Later);
+            assert_eq!(reader.entries().unwrap().len(), entries);
+            assert_eq!(setup.changes(), changes);
+            assert_eq!(setup.world.state().asked.len(), asked);
+        }
+        setup.world.state().pulls.get_mut(&id()).unwrap().is_draft = false;
+        if stage == Stage::Reviewing {
+            setup.until_reviewed();
+        }
+    }
+    setup.drive();
+    assert_eq!(setup.changes(), ["push c1", "open pull", "verdict c1", "merge c1"]);
+    assert_eq!(setup.item().stage, Stage::Landed);
 }
 
 #[test]

@@ -133,7 +133,7 @@ query($owner: String!, $name: String!, $trackerOwner: String!, $tracker: String!
     defaultBranchRef { name }
     ref(qualifiedName: $ref) { target { oid } }
     pullRequests(headRefName: $branch, last: 20) { nodes {
-      id number state headRefOid closedAt isCrossRepository
+      id number state headRefOid closedAt isDraft isCrossRepository
       mergeCommit { oid } mergedBy { login } autoMergeRequest { enabledAt } mergeQueueEntry { id }
     } }
   }
@@ -367,7 +367,7 @@ impl Github {
         }
         data["repository"]["viewer"] = data["viewer"].take();
         serde_json::from_value(data["repository"].take())
-            .map_err(|error| trouble(Ours::Unreachable, format!("GitHub's answer makes no sense: {error}")))
+            .map_err(|_| trouble(Ours::Unreachable, "serde_json::Error in Github::ask".into()))
     }
 
     /// An issue asks for a change in its own repository, and one in Linear in its team's. In Linear and in the shared
@@ -929,6 +929,7 @@ impl Hub for &Github {
             number: pull_number(Some(pull.number))?,
             head: pull.head_ref_oid.clone(),
             state,
+            is_draft: pull.is_draft.unwrap_or(false),
         }))
     }
 
@@ -1422,6 +1423,7 @@ struct PullNode {
     state: String,
     head_ref_oid: String,
     closed_at: Option<String>,
+    is_draft: Option<bool>,
     is_cross_repository: bool,
     merge_commit: Option<Commit>,
     merged_by: Option<Login>,

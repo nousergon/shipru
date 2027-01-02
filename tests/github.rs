@@ -165,6 +165,7 @@ fn reviewed(number: u64) -> Pull {
         number,
         head: "c9".into(),
         state: PullState::Open,
+        is_draft: false,
     }
 }
 
@@ -312,6 +313,31 @@ fn a_user_with_the_name_of_a_trusted_app() {
         let refused = (&setup.github).issue(&target).unwrap();
         assert_eq!(refused.problem, Some(Issue::LabelledByStranger), "{login}");
     }
+}
+
+#[test]
+fn the_pull_lookup_drops_draft_state() {
+    let lookup = |node| {
+        let setup = Setup::with(issue(user("owner"), json!([]), &[]), json!([node]));
+        let found = (&setup.github).pull(&id());
+        assert!(
+            setup.requests("POST /graphql")[0]["query"]
+                .as_str()
+                .unwrap()
+                .contains("isDraft")
+        );
+        found
+    };
+    let mut node = pull(9, "OPEN", None, false);
+    assert_eq!(lookup(node.clone()).unwrap(), Some(reviewed(9)));
+    node["isDraft"] = Value::Null;
+    assert_eq!(lookup(node.clone()).unwrap(), Some(reviewed(9)));
+    node["isDraft"] = json!(true);
+    assert!(lookup(node.clone()).unwrap().unwrap().is_draft);
+    node["isDraft"] = json!("private response");
+    let error = lookup(node).unwrap_err();
+    assert_eq!(error.what, Ours::Unreachable);
+    assert!(!error.detail.contains("private response"));
 }
 
 #[test]
