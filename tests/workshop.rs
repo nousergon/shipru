@@ -197,16 +197,18 @@ fn fault<T>(session: Session<T>) -> (Fault, String) {
     }
 }
 
+const KEYS: &str = "abcd1234efgh5678ijkl9012mnop3456 wxyz1234-efgh5678-ijkl9012-mnop3456";
+
 fn traced() -> (String, String) {
     let mut setup = Setup::new(
-        r#"
+        &r#"
         printf '%s\n' "$ANTHROPIC_CUSTOM_HEADERS" | grep -Fxq "traceparent: $TRACEPARENT" || exit 1
         printf '%s\n' "$ANTHROPIC_CUSTOM_HEADERS" | grep -Fxq "krepis-call-site: writer o/r#7" || exit 1
-        update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"looking"}}' >&3
-        update '{"sessionUpdate":"tool_call","toolCallId":"one","title":"read","rawInput":{"file":"kept.txt"}}' >&3
-        update '{"sessionUpdate":"tool_call_update","toolCallId":"one","status":"completed","rawOutput":{"text":"found '"$VALUE"'","config":'"$CODEX_CONFIG"',"parent":"'"$TRACEPARENT"'"}}' >&3
+        update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"looking KEYS"}}' >&3
+        update '{"sessionUpdate":"tool_call","toolCallId":"one","title":"read","rawInput":{"file":"kept.txt","KEYS":"argument KEYS"}}' >&3
+        update '{"sessionUpdate":"tool_call_update","toolCallId":"one","status":"completed","rawOutput":{"result":"result KEYS","text":"found '"$VALUE"'","config":'"$CODEX_CONFIG"',"parent":"'"$TRACEPARENT"'"}}' >&3
         echo three >> kept.txt
-    "#,
+    "#.replace("KEYS", KEYS),
         "Done",
     );
     let value = uuid::Uuid::new_v4().to_string();
@@ -221,7 +223,9 @@ fn traced() -> (String, String) {
         r#"cd "$0" && mkdir -p "$(dirname "$1")" && cat > "$1""#.into(),
         path(&setup.dir, "."),
     ]));
-    let session = setup.write();
+    let mut request = issue();
+    request.body = format!("prompt {KEYS}");
+    let session = setup.shop.write(&setup.id, &request, "fake", None, None);
     let head = session.result.unwrap().head;
     let trace = session.work.unwrap().trace.unwrap();
     assert!(trace.saved);
@@ -253,7 +257,7 @@ fn deleting_the_room_loses_the_trace_of_messages_and_tools() {
     let id = root["traceId"].as_str().unwrap();
     let parent = root["spanId"].as_str().unwrap();
     assert_eq!((id.len(), parent.len()), (32, 16));
-    assert!(text.contains(&format!("00-{id}-{parent}-01")));
+    assert!(text.contains(&format!("00-{}***", &id[..3])));
     assert_eq!(root["name"], "invoke_agent fake");
     assert_eq!(spans[1]["name"], "chat made-up-1");
     assert_eq!(spans[2]["name"], "execute_tool read");
@@ -264,6 +268,17 @@ fn deleting_the_room_loses_the_trace_of_messages_and_tools() {
     assert!(root.to_string().contains("gen_ai.usage.input_tokens"));
     for word in ["Say more", "looking", "Done", "kept.txt", "found"] {
         assert!(text.contains(word), "{word}");
+    }
+}
+
+#[test]
+fn unknown_keys_leak_into_the_trace() {
+    let (text, _) = traced();
+    for key in KEYS.split_whitespace() {
+        assert!(!text.contains(key));
+    }
+    for field in ["prompt", "looking", "argument", "result"] {
+        assert!(text.contains(&format!("{field} abcd12*** wxyz12***")));
     }
 }
 
