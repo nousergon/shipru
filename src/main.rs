@@ -107,7 +107,7 @@ enum Command {
         /// The sums in the text format of Prometheus. Its node exporter reads them from a file
         #[arg(long, conflicts_with_all = ["json", "days"])]
         prometheus: bool,
-        /// How large each issue is, as another program rated it, for the counts of each day:
+        /// For daily counts, use this file when a round has no unambiguous level:1 to level:5 label.
         /// `{"rows": [{"repo": "owner/name", "number": 12, "level": 3}]}`, with levels from 1 to 5
         #[arg(long, requires = "json")]
         levels: Option<PathBuf>,

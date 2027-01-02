@@ -129,7 +129,7 @@ One row for each date, model, role, complexity and repository, for a database th
 
 - `date` is the day where this computer's clock is, which `TZ` can set. A session counts on the day it ended, a verdict on the day it was given, and an issue on the day it ended.
 - `model` is null if unknown. `role` is `writer` or `reviewer`. `repository` is the one that changes.
-- `complexity` is the issue's level from 1 to 5 in the file that `--levels` names, or `none`.
+- `complexity` comes from the round's `level:1` to `level:5` label. If the level is missing, malformed or conflicting, the file named by `--levels` decides. Without either source, it is `none`.
 - `sessions`, `seconds`, `findings`, `tokens_in`, `tokens_cached`, `tokens_out` and `cost_microusd` sum the sessions as in `used`. `unknown_cost_sessions` and `unknown_token_sessions` count those that reported none.
 - `verdicts_pass` and `verdicts_fail` count verdicts, for the reviewer who gave them and for the writer who got them. `first_review_passed` and `first_review_failed` count only each item's first. A writer of an outside pull request gets no row.
 
