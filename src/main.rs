@@ -274,6 +274,7 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
                     }
                     None => Levels::default(),
                 };
+                metrics.github_limit = github::GithubLimit::read(&config.folder);
                 metrics.days = days::days(&metrics.rounds, &levels, &chrono::Local);
                 println!("{}", serde_json::to_string(&metrics)?);
             } else if *prometheus {
@@ -588,7 +589,12 @@ fn work(config: &Config, ledger: &Path) -> Result<(), Box<dyn Error>> {
         return Err("level = \"observe\" changes nothing. Use `shipru scan`, or set another level".into());
     }
     let stop = stopped_by_signals(config)?;
-    let github = &config.github(variable)?;
+    let mut github = config.github(variable)?;
+    fs::create_dir_all(&config.folder)?;
+    // Opening it shows that no other Shipru works here.
+    let ledger = Ledger::open(ledger)?;
+    github.record_limits();
+    let github = &github;
     for repo in config.lands() {
         let problems = github
             .unsafe_to_land(repo, config.reviews())
@@ -598,9 +604,6 @@ fn work(config: &Config, ledger: &Path) -> Result<(), Box<dyn Error>> {
         }
     }
     let shop = config.shop(&config.with_a_role(), github, Arc::clone(&stop), variable)?;
-    fs::create_dir_all(&config.folder)?;
-    // Opening it shows that no other Shipru works here.
-    let ledger = Ledger::open(ledger)?;
     let engine = Engine::new(ledger, github, shop, config.settings()?, config.alerts(variable)?);
     info!("working");
     engine.run(&stop)?;

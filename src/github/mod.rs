@@ -24,6 +24,7 @@ use tracing::warn;
 
 pub(crate) use self::http::web;
 pub use self::{
+    http::GithubLimit,
     linear::{API as LINEAR_API, Linear},
     register::Registration,
     sign_in::{App, SignIn},
@@ -267,6 +268,11 @@ impl Github {
             text_command: vec![],
             access: Mutex::default(),
         }
+    }
+
+    /// Only the worker keeps GitHub's hourly limits beside the ledger.
+    pub fn record_limits(&mut self) {
+        self.http.record_limits(&self.folder);
     }
 
     fn repos(&self) -> impl Iterator<Item = &str> {
