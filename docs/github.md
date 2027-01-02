@@ -2,6 +2,10 @@
 
 When Shipru stops a GitHub issue, it takes the ready label off on its next look. To retry, edit the issue and add the ready label again once it has come off.
 
+## When the writer of a draft may no longer write it
+
+A repair stays with the family of models that wrote the draft, because another family may leave nobody to review the result. If the settings and the switches no longer let any writer of that family take the issue, and no other can repair it now, Shipru begins a new draft from the default branch, with the findings of the last review. The old draft stays until the new one's writer and a reviewer are free, and always if a person wrote in it.
+
 ## Follow up a used-up issue
 
 When opening a successor, put `Parent: owner/repo#12` on its own unindented line. Shipru looks it up in the local ledger before the first session. An unknown, invalid or self reference gives a warning and zero inherited counts. Without that line, Shipru uses the most recent issue stopped as `used_up` in the last 14 days in the same target repository if it shares at least half the new issue's distinct paths under `## Files`. An empty list never matches. Ties go to the lowest item identifier.
