@@ -1310,7 +1310,9 @@ fn a_review_by_the_family_that_wrote_it_or_for_a_stranger() {
                         .unwrap()
                         .contains("files(first: 100) { nodes { path } }")
                 );
+                assert!(body["query"].as_str().unwrap().contains("author { login __typename }"));
                 let pull = json!({
+                    "author": { "login": "dependabot", "__typename": "Bot" },
                     "number": 9, "title": "Mend it", "body": "As asked", "headRefName": branch, "headRefOid": "c1",
                     "baseRefName": base, "isDraft": branch == "draft", "isCrossRepository": fork, "labels": { "nodes": [{ "name": "review" }] },
                     "baseChanges": { "nodes": if base == "main" { json!([]) } else { json!([{ "id": "B1" }]) } },
@@ -1356,6 +1358,7 @@ fn a_review_by_the_family_that_wrote_it_or_for_a_stranger() {
     .unwrap();
     assert_eq!(both.families, ["anthropic", "openai"]);
     assert_eq!(both.files, ["src/lib.rs", "tests/a file.rs"]);
+    assert!(both.issue.dependabot);
     assert_eq!(both.issue.linked, ["Badly"]);
     assert!(both.issue.body.contains("Badly"), "{}", both.issue.body);
     assert_eq!(both.issue.problem, None);

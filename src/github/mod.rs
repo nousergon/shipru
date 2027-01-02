@@ -99,6 +99,7 @@ query($owner: String!, $name: String!, $label: String!, $after: String) {
     defaultBranchRef { name }
     offers: pullRequests(labels: [$label], states: OPEN, first: 5, after: $after) { pageInfo { hasNextPage endCursor } nodes {
       number title body headRefName headRefOid baseRefName isDraft isCrossRepository
+      author { login __typename }
       baseChanges: timelineItems(last: 1, itemTypes: [BASE_REF_CHANGED_EVENT]) { nodes {
         ... on BaseRefChangedEvent { id }
       } }
@@ -491,6 +492,7 @@ impl Github {
             blocked: node.dependencies.blocked_by > 0,
             problem,
             offered: false,
+            dependabot: false,
             linked: vec![],
             pull: None,
             wishes: vec![],
@@ -698,6 +700,7 @@ impl Github {
                 blocked: false,
                 problem,
                 offered: true,
+                dependabot: dependabot(&node.author),
                 linked,
                 pull: Some(id.number()),
                 wishes: vec![],
@@ -1241,6 +1244,13 @@ fn pull_number(number: Option<u64>) -> Result<u64, Trouble> {
         .ok_or_else(|| trouble(Ours::Unreachable, "GitHub returned no pull request number.".into()))
 }
 
+fn dependabot(author: &Value) -> bool {
+    author["__typename"] == "Bot"
+        && author["login"]
+            .as_str()
+            .is_some_and(|login| login.strip_suffix(BOT_SUFFIX).unwrap_or(login) == "dependabot")
+}
+
 /// GitHub writes an app's name with and without this ending.
 fn plain(login: &str) -> &str {
     login.trim_end_matches(BOT_SUFFIX)
@@ -1388,6 +1398,8 @@ struct OfferNode {
     number: u64,
     title: String,
     body: String,
+    #[serde(default)]
+    author: Value,
     head_ref_name: String,
     head_ref_oid: String,
     base_ref_name: String,
@@ -1607,6 +1619,19 @@ fn check_page(commit: &Value, after: &mut Option<String>) -> Result<Vec<Check>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_author_is_excused_as_dependabot() {
+        assert!(dependabot(&json!({"__typename": "Bot", "login": "dependabot"})));
+        assert!(dependabot(&json!({"__typename": "Bot", "login": "dependabot[bot]"})));
+        assert!(!dependabot(&json!({"__typename": "Bot", "login": "other"})));
+        assert!(!dependabot(
+            &json!({"__typename": "Bot", "login": "dependabot[bot][bot]"})
+        ));
+        assert!(!dependabot(&json!({"__typename": "User", "login": "dependabot"})));
+        assert!(!dependabot(&json!({"login": "dependabot"})));
+        assert!(!dependabot(&Value::Null));
+    }
 
     #[test]
     fn an_opening_without_a_number_is_recorded_as_done() {

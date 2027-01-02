@@ -173,6 +173,7 @@ fn issue() -> Issue {
         label: None,
         problem: None,
         offered: false,
+        dependabot: false,
         linked: vec![],
         pull: None,
         wishes: vec![],
@@ -1117,6 +1118,33 @@ fn a_pull_request_whose_author_never_looked_at_the_rules_is_reviewed() {
     assert!(unready("1a: d\n\n## The issue it closes: A\n\n1b: d", true).is_some());
     // The writer of our own is asked in its session, and not in the issue.
     assert_eq!(unready("", false), None);
+}
+
+#[test]
+fn dependabot_is_asked_for_answers_or_escapes_the_line_limit() {
+    let mut setup = Setup::new("", "");
+    setup.shop.rules = Some("- **1a Small.** Do little.".into());
+    setup.shop.limits.rules_answered = true;
+    let code = setup.dir.path().join("origin");
+    fs::write(code.join("kept.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+    let head = git(&code, &["stash", "create"]);
+    git(&code, &["update-ref", "refs/pull/7/head", head.trim()]);
+    let mut pull = Issue {
+        offered: true,
+        ..issue()
+    };
+    setup.shop.limits.review_lines = Some(2);
+    let unready = |pull: &Issue| setup.shop.unready(&setup.id, pull, head.trim()).unwrap();
+    assert!(unready(&pull).unwrap().contains("every change: 1a."));
+    pull.dependabot = true;
+    assert_eq!(unready(&pull), None);
+    assert_eq!(unready(&pull), None);
+    setup.shop.limits.review_lines = Some(1);
+    let too_large = |pull: &Issue| setup.shop.unready(&setup.id, pull, head.trim()).unwrap().unwrap();
+    assert!(too_large(&pull).contains("adds 2 lines"));
+    pull.dependabot = false;
+    pull.body = "1a: two lines".into();
+    assert!(too_large(&pull).contains("adds 2 lines"));
 }
 
 #[test]

@@ -82,6 +82,8 @@ pub struct Issue {
     pub problem: Option<shipru_core::Issue>,
     /// It is a pull request that somebody else offers for review.
     pub offered: bool,
+    /// GitHub identifies Dependabot as the pull request author.
+    pub dependabot: bool,
     /// Issue bodies kept apart from the pull request author's description.
     pub linked: Vec<String>,
     pub pull: Option<u64>,
