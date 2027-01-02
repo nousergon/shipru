@@ -16,7 +16,7 @@ use flate2::{Compression, write::GzEncoder};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use shipru_core::{ItemId, Trace, Work};
+use shipru_core::{Fault, ItemId, Ours, Trace, Work};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -97,6 +97,7 @@ fn nanos(time: SystemTime) -> io::Result<String> {
 pub(crate) struct Recording {
     turns: Vec<Turn>,
     tools: BTreeMap<String, Tool>,
+    agent_actions: usize,
 }
 
 #[derive(Debug)]
@@ -111,6 +112,7 @@ struct Tool {
     start: SystemTime,
     end: SystemTime,
     call: ToolCall,
+    actions_at_result: usize,
 }
 
 impl Recording {
@@ -124,11 +126,15 @@ impl Recording {
 
     pub fn note(&mut self, update: &SessionUpdate) {
         let Some(turn) = self.turns.last_mut() else { return };
+        let new_call = matches!(update, SessionUpdate::ToolCall(_));
         let update: ToolCallUpdate = match update {
             SessionUpdate::AgentMessageChunk(chunk) => {
                 if let ContentBlock::Text(text) = &chunk.content
                     && let Some(message) = turn.messages.last_mut()
                 {
+                    if !text.text.trim().is_empty() {
+                        self.agent_actions += 1;
+                    }
                     message.push_str(&text.text);
                 }
                 return;
@@ -139,13 +145,21 @@ impl Recording {
         };
         let now = SystemTime::now();
         let tool = self.tools.entry(update.tool_call_id.to_string()).or_insert_with(|| {
+            if new_call {
+                self.agent_actions += 1;
+            }
             turn.messages.push(String::new());
             Tool {
+                actions_at_result: self.agent_actions,
                 start: now,
                 end: now,
                 call: ToolCall::new(update.tool_call_id, "tool"),
             }
         });
+        // Only a later agent message or new call shows that the router saw this result.
+        if update.fields.raw_output.is_some() || update.fields.content.is_some() {
+            tool.actions_at_result = self.agent_actions;
+        }
         tool.end = now;
         tool.call.update(update.fields);
     }
@@ -178,7 +192,7 @@ impl Context {
         recording: &Recording,
         work: &Work,
         item: (&ItemId, Option<u64>, &str),
-        result: Result<&str, shipru_core::Fault>,
+        result: Result<&str, Fault>,
         redact: impl Fn(&str) -> String,
     ) -> Trace {
         let date = DateTime::<Utc>::from(self.start).format("%Y-%m-%d").to_string();
@@ -194,7 +208,7 @@ impl Context {
                 attrs.push(attr("gen_ai.operation.name", op));
                 let mut span = json!({
                     "traceId": self.id, "spanId": if root { self.root.clone() } else { span_id() },
-                    "name": format!("{op} {name}"), "kind": if op == "chat" { 3 } else { 1 },
+                    "name": format!("{op} {}", redact(name)), "kind": if op == "chat" { 3 } else { 1 },
                     "startTimeUnixNano": nanos(start)?, "endTimeUnixNano": nanos(end)?,
                     "attributes": attrs, "status": { "code": code }
                 });
@@ -209,12 +223,10 @@ impl Context {
                 gzip.write_all(b"\n")
             };
             let (id, pull, head) = item;
-            let agent = redact(&work.agent.name);
-            let model_name = redact(&work.agent.model);
-            let model = attr("gen_ai.request.model", &model_name);
+            let model = attr("gen_ai.request.model", &redact(&work.agent.model));
             let mut attrs = vec![
                 model.clone(),
-                attr("gen_ai.agent.name", &agent),
+                attr("gen_ai.agent.name", &redact(&work.agent.name)),
                 attr("shipru.item", &redact(&id.to_string())),
                 attr("vcs.ref.head.revision", &redact(head)),
                 attr("shipru.result", result.unwrap_or("failed")),
@@ -234,51 +246,59 @@ impl Context {
                     attrs.push(json!({ "key": format!("gen_ai.usage.{key}"), "value": value }));
                 }
             }
+            let refused = result == Err(Fault::Ours(Ours::ContentRefused));
+            if refused {
+                attrs.push(json!({ "key": "shipru.text_left_out", "value": { "boolValue": true } }));
+            }
             if let Err(fault) = result {
                 attrs.push(attr("error.type", &format!("{fault:?}")));
             }
             let status = if result.is_err() { 2 } else { 1 };
-            span("invoke_agent", &agent, self.start, end, status, attrs)?;
-            let mask = |text: &str| mask_runs(&redact(text));
+            span("invoke_agent", &work.agent.name, self.start, end, status, attrs)?;
             for (i, turn) in recording.turns.iter().enumerate() {
-                let message = |role: &str, text: &str| json!({ "role": role, "parts": [{ "type": "text", "content": mask(text) }] });
-                let input = json!([message("user", &turn.prompt)]);
-                let messages = turn.messages.iter().filter(|s| !s.is_empty());
-                let output: Vec<_> = messages.map(|s| message("assistant", s)).collect();
+                let mut attrs = vec![model.clone()];
+                if !refused {
+                    let message = |role: &str, text: &str| json!({ "role": role, "parts": [{ "type": "text", "content": redact(text) }] });
+                    let input = json!([message("user", &turn.prompt)]);
+                    let messages = turn.messages.iter().filter(|s| !s.is_empty());
+                    let output: Vec<_> = messages.map(|s| message("assistant", s)).collect();
+                    attrs.push(attr("gen_ai.input.messages", &input.to_string()));
+                    attrs.push(attr("gen_ai.output.messages", &json!(output).to_string()));
+                }
                 let until = recording.turns.get(i + 1).map_or(end, |next| next.start);
-                let attrs = vec![
-                    model.clone(),
-                    attr("gen_ai.input.messages", &input.to_string()),
-                    attr("gen_ai.output.messages", &json!(output).to_string()),
-                ];
-                span("chat", &model_name, turn.start, until, 0, attrs)?;
+                span("chat", &work.agent.model, turn.start, until, 0, attrs)?;
             }
             for (id, tool) in &recording.tools {
                 let call = &tool.call;
-                let name = mask(call.name.as_ref().unwrap_or(&call.title));
+                let fallback = if refused { "tool" } else { &call.title };
+                let name = call.name.as_deref().unwrap_or(fallback);
                 let mut attrs = vec![
-                    attr("gen_ai.tool.name", &name),
-                    attr("gen_ai.tool.call.id", &mask(id)),
-                    attr("shipru.tool.title", &mask(&call.title)),
+                    attr("gen_ai.tool.name", &redact(name)),
+                    attr("gen_ai.tool.call.id", &redact(id)),
                 ];
-                let result = "gen_ai.tool.call.result";
-                let content = call.raw_output.as_ref().map_or(result, |_| "shipru.tool.content");
-                let mut add = |key, value: &Value| attrs.push(attr(key, &masked(value, &redact).to_string()));
-                if let Some(input) = &call.raw_input {
-                    add("gen_ai.tool.call.arguments", input);
-                }
-                if let Some(output) = &call.raw_output {
-                    add(result, output);
-                }
-                if !call.content.is_empty() {
-                    add(content, &json!(call.content));
+                if !refused {
+                    attrs.push(attr("shipru.tool.title", &redact(&call.title)));
+                    let mut add = |key, value: &Value| attrs.push(attr(key, &masked(value, &redact).to_string()));
+                    if let Some(input) = &call.raw_input {
+                        add("gen_ai.tool.call.arguments", input);
+                    }
+                    if tool.actions_at_result < recording.agent_actions {
+                        let result = "gen_ai.tool.call.result";
+                        let content = call.raw_output.as_ref().map_or(result, |_| "shipru.tool.content");
+                        if let Some(output) = &call.raw_output {
+                            add(result, output);
+                        }
+                        if !call.content.is_empty() {
+                            add(content, &json!(call.content));
+                        }
+                    }
                 }
                 let status = match call.status {
                     ToolCallStatus::Failed => 2,
                     ToolCallStatus::Completed => 1,
                     _ => 0,
                 };
-                span("execute_tool", &name, tool.start, tool.end, status, attrs)?;
+                span("execute_tool", name, tool.start, tool.end, status, attrs)?;
             }
             store.put(&key, gzip.finish()?)
         };
@@ -291,62 +311,13 @@ impl Context {
     }
 }
 
-fn mask_runs(text: &str) -> String {
-    let separator = |c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '+' | '=');
-    let mut out = String::with_capacity(text.len());
-    for part in text.split_inclusive(separator) {
-        let run = part.trim_end_matches(separator);
-        if run.len() >= 20 && run.bytes().any(|b| b.is_ascii_digit()) {
-            out.push_str(&run[..6]);
-            out.push_str("***");
-            out.push_str(&part[run.len()..]);
-        } else {
-            out.push_str(part);
-        }
-    }
-    out
-}
-
 // Mask decoded strings, including object keys, before JSON escaping can hide a match.
 fn masked(value: &Value, redact: &impl Fn(&str) -> String) -> Value {
     match value {
-        Value::String(s) => Value::String(mask_runs(&redact(s))),
+        Value::String(s) => Value::String(redact(s)),
         Value::Array(items) => Value::Array(items.iter().map(|v| masked(v, redact)).collect()),
-        Value::Object(map) => {
-            let mut out = serde_json::Map::new();
-            let mut next = 2usize;
-            for (key, value) in map {
-                let mut name = mask_runs(&redact(key));
-                // Keep both values when prefixes coincide, reserving original keys even if visited later.
-                if name != *key {
-                    let base = name.len();
-                    while map.contains_key(&name) || out.contains_key(&name) {
-                        name.truncate(base);
-                        name.push_str(&format!(" #{next}"));
-                        next += 1;
-                    }
-                }
-                out.insert(name, masked(value, redact));
-            }
-            Value::Object(out)
-        }
+        Value::Object(map) => Value::Object(map.iter().map(|(k, v)| (redact(k), masked(v, redact))).collect()),
         Value::Number(n) if redact(&n.to_string()) != n.to_string() => json!("***"),
         other => other.clone(),
     }
-}
-
-#[test]
-fn matching_prefixes_overwrite_tool_results() {
-    let input = json!({"abcdef-1234567890123": 1, "abcdef-1234567890124": 2, "abcdef***": 3});
-    let result = masked(&input, &str::to_owned);
-    assert_eq!(result, json!({"abcdef*** #2": 1, "abcdef*** #3": 2, "abcdef***": 3}));
-    assert_eq!(masked(&result, &str::to_owned), result);
-}
-
-#[test]
-fn masking_loses_separators_or_shortens_a_long_name() {
-    let text = "0123456789abcdef0123456789abcdef01234567/abcdefghijklmnopqrst.1234567890123456789éab_+cd=ef-ghijklmn09";
-    let masked = mask_runs(text);
-    assert_eq!(masked, "012345***/abcdefghijklmnopqrst.1234567890123456789éab_+cd***");
-    assert_eq!(mask_runs(&masked), masked);
 }

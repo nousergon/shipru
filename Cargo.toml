@@ -28,7 +28,7 @@ description = "Runs any coding agent on your GitHub issues"
 [dependencies]
 agent-client-protocol = "5.10"
 clap = { version = "4", features = ["derive"] }
-chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 flate2 = "1"
 jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
 shipru-core = { path = "crates/shipru-core" }
