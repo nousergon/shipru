@@ -1013,7 +1013,7 @@ impl<S: Source> Shop<S> {
         repo.check_out(default, &room.code)?;
         let kept = self.downloads(id);
         fs::create_dir_all(&kept).map_err(no_room)?;
-        // Shows `drop_downloads` that it is in use.
+        // Shows when it was last used.
         let folder = fs::File::open(&kept).map_err(no_room)?;
         folder.set_modified(SystemTime::now()).map_err(no_room)?;
         let sandbox = Sandbox {
@@ -1086,36 +1086,93 @@ impl<S: Source> Shop<S> {
         gone(&self.dir.join("rooms"))
     }
 
-    /// Keeps this many bytes of all projects' downloads, those used last, and deletes the others. A project gets its own
-    /// again when it needs them. Each new version of a package adds to them, and nothing takes the old ones out. Only for
-    /// before the work begins, because everything that runs reads them.
+    /// Keeps this many bytes of all projects' downloads, those used last, and deletes the others that no step uses. A
+    /// project gets its own again when it needs them. Each new version of a package adds to them, and nothing takes the old
+    /// ones out.
     pub fn drop_downloads(&self, above: u64) -> io::Result<()> {
-        let mut all = vec![];
-        for owner in folders(&self.installed)? {
-            for kept in folders(&owner)? {
-                all.push((fs::metadata(&kept)?.modified()?, kept));
-            }
-        }
-        all.sort_by(|a, b| b.cmp(a));
         let mut sum = 0;
-        for (_, kept) in all {
-            let bytes = size(&kept)?;
-            let ours = |name: &String| self.installed.join(name) == kept;
-            let stays = self.projects.keys().any(ours) && sum + bytes <= above;
+        for kept in self.all_downloads()?.iter().rev() {
+            let bytes = match size(kept) {
+                // A step that had no room deletes them, or one that runs has files come and go there.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                bytes => bytes?,
+            };
+            let ours = |name: &String| self.installed.join(name) == *kept;
+            let wanted = self.projects.keys().any(ours) && sum + bytes <= above;
+            let stays = wanted || !self.drop_idle(kept)?;
             if stays {
                 sum += bytes;
-            } else {
-                gone(&kept)?;
             }
             info!(folder = %kept.display(), bytes, stays, "downloads");
         }
         Ok(())
     }
 
+    /// The downloads of each project, those used last at the end.
+    fn all_downloads(&self) -> io::Result<Vec<PathBuf>> {
+        let mut all = vec![];
+        for owner in folders(&self.installed)? {
+            for kept in folders(&owner)? {
+                // Another step may be deleting them.
+                if let Ok(about) = fs::metadata(&kept) {
+                    all.push((about.modified()?, kept));
+                }
+            }
+        }
+        all.sort();
+        Ok(all.into_iter().map(|(_, kept)| kept).collect())
+    }
+
+    /// Deletes downloads unless a step uses them, also one of another command.
+    fn drop_idle(&self, kept: &Path) -> io::Result<bool> {
+        let lock = downloads_lock(kept)?;
+        match lock.try_lock() {
+            Err(fs::TryLockError::WouldBlock) => return Ok(false),
+            taken => taken?,
+        }
+        if !kept.try_exists()? {
+            return Ok(true);
+        }
+        // The next step may begin as soon as they are out of its way.
+        let rooms = self.dir.join("rooms");
+        fs::create_dir_all(&rooms)?;
+        let old = rooms.join(Uuid::new_v4().to_string());
+        fs::rename(kept, &old)?;
+        drop(lock);
+        gone(&old)?;
+        Ok(true)
+    }
+
+    fn full(&self) -> Option<Trouble> {
+        room_left(&self.dir, self.limits.free).err()
+    }
+
+    /// Deletes the downloads that were used longest ago until a step has room. Its own project's would only come back.
+    fn make_room(&self, id: &ItemId) -> io::Result<()> {
+        let own = self.downloads(id);
+        for kept in self.all_downloads()?.iter().filter(|kept| **kept != own) {
+            if self.full().is_none_or(|trouble| trouble.what != Ours::Disk) {
+                break;
+            }
+            let dropped = self.drop_idle(kept)?;
+            info!(folder = %kept.display(), dropped, "the disk is too full to begin a step");
+        }
+        Ok(())
+    }
+
     /// The folders for one step, unless the disk is too full to begin one.
     fn room(&self, id: &ItemId, step: &str) -> Result<Room, Trouble> {
-        room_left(&self.dir, self.limits.free)?;
-        Room::new(&self.dir, id, step)
+        if self.full().is_some_and(|trouble| trouble.what == Ours::Disk)
+            && let Err(error) = self.make_room(id)
+        {
+            warn!(%error, "old files can't be deleted");
+        }
+        if let Some(trouble) = self.full() {
+            return Err(trouble);
+        }
+        let downloads = downloads_lock(&self.downloads(id)).map_err(no_room)?;
+        downloads.lock_shared().map_err(no_room)?;
+        Room::new(&self.dir, id, step, downloads)
     }
 
     /// Where a project's downloads are kept. Only its install command may write there.
@@ -1524,6 +1581,15 @@ fn folders(folder: &Path) -> io::Result<Vec<PathBuf>> {
         .collect())
 }
 
+/// Every step that uses these downloads holds this file with others, and whoever deletes them holds it alone.
+fn downloads_lock(kept: &Path) -> io::Result<fs::File> {
+    let file = kept.with_added_extension("lock");
+    if let Some(owner) = file.parent() {
+        fs::create_dir_all(owner)?;
+    }
+    fs::File::create(file)
+}
+
 /// How many bytes everything in a folder takes on the disk. A link counts, and what it leads to doesn't.
 fn size(folder: &Path) -> io::Result<u64> {
     let mut sum = 0;
@@ -1540,6 +1606,8 @@ fn size(folder: &Path) -> io::Result<u64> {
 
 /// Two folders for one step, deleted when it ends.
 struct Room {
+    /// Held open, so that nobody deletes the downloads that this step uses.
+    _downloads: fs::File,
     context: trace::Context,
     recording: RefCell<Option<trace::Recording>>,
     root: PathBuf,
@@ -1548,7 +1616,7 @@ struct Room {
 }
 
 impl Room {
-    fn new(dir: &Path, id: &ItemId, step: &str) -> Result<Self, Trouble> {
+    fn new(dir: &Path, id: &ItemId, step: &str, downloads: fs::File) -> Result<Self, Trouble> {
         let root = dir
             .join("rooms")
             .join(id.repo())
@@ -1556,6 +1624,7 @@ impl Room {
         // One may be left from before a crash.
         gone(&root).map_err(no_room)?;
         let room = Self {
+            _downloads: downloads,
             context: trace::Context::new(),
             recording: RefCell::default(),
             code: root.join("code"),

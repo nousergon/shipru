@@ -547,6 +547,37 @@ fn what_nobody_needs_any_more_fills_the_disk() {
 }
 
 #[test]
+fn a_full_disk_stops_every_step_until_a_restart_though_old_downloads_fill_it() {
+    let mut setup = Setup::new("", "");
+    setup.shop.limits.free = u64::MAX;
+    let [own, other] = ["o/r", "o/other"].map(|name| setup.shop.installed.join(name));
+    fs::create_dir_all(&own).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    assert_eq!(setup.write().result.err().unwrap().fault, Fault::Ours(Ours::Disk));
+    assert!(own.exists() && !other.exists());
+}
+
+#[test]
+fn downloads_are_deleted_while_a_step_uses_them() {
+    let setup = Setup::new("echo three >> kept.txt; touch ../home/began; sleep 2", "Done");
+    // From an install command that the project has no more. Everything that runs may still read them.
+    let kept = setup.shop.installed.join("o/r");
+    fs::create_dir_all(&kept).unwrap();
+    fs::write(kept.join("package"), "x").unwrap();
+    let began = setup.shop.dir.join("rooms/o/r/7-write/home/began");
+    std::thread::scope(|scope| {
+        let step = scope.spawn(|| setup.write().result.unwrap());
+        while !began.exists() && !step.is_finished() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        setup.shop.drop_downloads(0).unwrap();
+        assert!(kept.exists() && !step.is_finished());
+    });
+    setup.shop.drop_downloads(0).unwrap();
+    assert!(!kept.exists());
+}
+
+#[test]
 fn a_step_fills_the_disk_that_others_need_too() {
     let mut setup = Setup::new("sleep 50", "Done");
     let write = |setup: &Setup| setup.shop.write(&setup.id, &issue(), "fake", None, None).result;
