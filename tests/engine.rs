@@ -1418,9 +1418,8 @@ fn a_repair_waits_for_a_family_that_may_no_longer_write_it() {
             setup.settings.writers[0].not_for = vec!["ready".into()];
         } else {
             setup.settings.writers.remove(0);
-            setup.settings.reviewers.truncate(2);
         }
-        setup.world.state().resting = vec!["three".into()];
+        setup.settings.reviewers.truncate(2);
         // The review fails, then Shipru stops just after setting the draft aside.
         assert_eq!(setup.engine().step(&id()).unwrap(), Next::Again);
         assert_eq!(setup.engine().step(&id()).unwrap(), Next::Again);
@@ -1431,6 +1430,46 @@ fn a_repair_waits_for_a_family_that_may_no_longer_write_it() {
         assert_eq!(state.wrote, ["two"]);
         assert_eq!(state.asked[2], r#"two writes, told Some("a:3: wrong")"#);
         assert_eq!(state.asked[3], "one reviews c2");
+    }
+}
+
+#[test]
+fn a_repair_loses_the_draft_while_its_writer_rests() {
+    let mut setup = Setup::new();
+    setup.settings.reviewers.truncate(2);
+    setup.world.state().reviews = vec![fail("wrong")];
+    setup.until_drafted();
+    setup.world.state().resting = vec!["one".into()];
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Ready);
+    assert_eq!(setup.world.state().wrote, ["one"]);
+
+    setup.world.state().resting.clear();
+    setup.drive();
+    assert_eq!(setup.world.state().wrote, ["one", "one"]);
+}
+
+#[test]
+fn a_repair_loses_the_draft_while_a_writer_or_reviewer_is_switched_off() {
+    for choice in [
+        r#"{"write": ["three"], "review": ["one", "three"]}"#,
+        r#"{"write": ["two"], "review": ["one", "two"]}"#,
+    ] {
+        let mut setup = switched("{}");
+        setup.world.state().reviews = vec![fail("wrong")];
+        setup.until_drafted();
+        assert_eq!(setup.engine().step(&id()).unwrap(), Next::Again);
+        setup.settings.writers.remove(0);
+        let switches = setup.settings.switches.as_mut().unwrap();
+        switches.allowed.write.remove(0);
+        std::fs::write(&switches.file, choice).unwrap();
+        setup.drive();
+        assert_eq!(setup.item().stage, Stage::Ready);
+        assert_eq!(setup.world.state().wrote, ["one"]);
+
+        std::fs::write(setup.dir.path().join("switches.json"), "{}").unwrap();
+        setup.drive();
+        assert_eq!(setup.world.state().wrote, ["one", "two"]);
     }
 }
 
@@ -1447,23 +1486,24 @@ fn a_draft_is_set_aside_though_nobody_may_review_its_replacement() {
 }
 
 #[test]
-fn another_family_repairs_what_nobody_can_read_then() {
-    for spent in [false, true] {
+fn a_repair_loses_the_draft_while_another_family_waits_for_its_turn() {
+    for rests in [Some("two"), Some("three"), None] {
         let mut setup = Setup::new();
         setup.world.state().reviews = vec![fail("wrong")];
         setup.until_drafted();
-        setup.world.state().resting = vec!["one".into()];
-        if spent {
-            setup.settings.reviewers[2].daily_tokens = Some(0);
+        assert_eq!(setup.engine().step(&id()).unwrap(), Next::Again);
+        setup.settings.writers[0].not_for = vec!["ready".into()];
+        if let Some(name) = rests {
+            setup.world.state().resting = vec![name.into()];
         } else {
-            setup.world.state().resting.push("three".into());
+            setup.settings.reviewers[2].daily_tokens = Some(0);
         }
         setup.drive();
         assert_eq!(setup.world.state().wrote, ["one"]);
         assert_eq!(setup.item().stage, Stage::Ready);
 
         setup.settings.reviewers[2].daily_tokens = None;
-        setup.world.state().resting.truncate(1);
+        setup.world.state().resting.clear();
         setup.drive();
         let state = setup.world.state();
         assert_eq!(state.wrote, ["one", "two"]);

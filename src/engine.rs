@@ -1535,39 +1535,30 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                         self.reviewers(roster, &all).next().is_some()
                     }))
         };
-        // Only give up a stranded repair if none of its families may write it, even after a rest or a switch.
-        let start_again = || {
-            let Some(families) = before.as_ref().filter(|families| !families.is_empty()) else {
-                return Ok(false);
-            };
-            let mut possible = self
-                .settings
-                .writers
-                .iter()
-                .chain(self.allowed().into_iter().flat_map(|all| &all.write));
-            if !labels_known
-                || !roster
-                    .write
-                    .iter()
-                    .any(|writer| can_write(&roster, writer, &[], Some(&[])))
-                || possible.any(|writer| fits(writer) && families.contains(&writer.family))
-            {
-                return Ok(false);
-            }
-            self.workshop.start_again(id)
-        };
         let usable = |roster: &Roster, writer: &Agent| can_write(roster, writer, &wrote, before.as_deref());
         let mut writers: Vec<_> = roster.write.iter().filter(|writer| usable(&roster, writer)).collect();
         if writers.is_empty() {
-            if start_again()? {
-                return Ok(Next::Again);
-            }
             // Whoever is not switched on now may be later.
-            if self
-                .allowed()
-                .is_some_and(|all| all.write.iter().any(|writer| usable(all, writer)))
-            {
+            let possible = self.allowed();
+            if possible.is_some_and(|all| all.write.iter().any(|writer| usable(all, writer))) {
                 return Ok(Next::Later);
+            }
+            // No repair would leave a reviewer. Begin anew only if the old families can no longer write this issue.
+            if labels_known
+                && let Some(families) = &before
+                && !families.is_empty()
+                && !possible
+                    .unwrap_or(&roster)
+                    .write
+                    .iter()
+                    .any(|writer| fits(writer) && families.contains(&writer.family))
+                && roster
+                    .write
+                    .iter()
+                    .any(|writer| can_write(&roster, writer, &[], Some(&[])))
+                && self.workshop.start_again(id)?
+            {
+                return Ok(Next::Again);
             }
             return self.stop(id, item, StopReason::NoAgent);
         }
@@ -1598,7 +1589,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             .filter(|writer| as_before(writer) || readable(writer))
             .find_map(|agent| Some((agent, self.allow(agent, id).ok()?)));
         let Some((writer, allowance)) = allowed else {
-            return Ok(if start_again()? { Next::Again } else { Next::Later });
+            return Ok(Next::Later);
         };
 
         self.record(

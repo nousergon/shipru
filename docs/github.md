@@ -4,7 +4,9 @@ When Shipru stops a GitHub issue, it takes the ready label off on its next look.
 
 ## Repairs after a review
 
-Shipru prefers a writer from a family that already worked on the draft. If a repair has to wait because that writer is resting, Shipru keeps the draft. If no repair can proceed and no writer from those families can take the issue under `roles.write`, the switches or `not_for`, Shipru sets the draft aside only if a new draft can meet the review rules. The next writer starts from the latest default branch with the last review's findings. The `review_rounds` limit still applies.
+Shipru prefers a writer from a family that already worked on the draft. If a repair would leave someone eligible to review it, Shipru keeps the draft even when the writer or reviewer is resting, has used up the daily budget or is switched off.
+
+Shipru checks every writer in `roles.write` or allowed by the switches, applying each writer's `not_for` labels. If no writer from the original families can take the issue and a repair by another family would leave nobody eligible to review it, Shipru sets the draft aside only if a new draft can meet the review rules. The next writer starts from the latest default branch with the last review's findings. The `review_rounds` limit still applies.
 
 Shipru keeps the draft if a person contributed or a writer's family is unknown.
 
