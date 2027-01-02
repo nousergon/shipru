@@ -434,40 +434,21 @@ impl Repo {
 
     /// All that the issue's branch changes, seen from where it left the default branch.
     pub fn diff(&self, default: &str, head: &str) -> Result<String, Trouble> {
-        self.shown(&format!("{default}...{head}"))
+        self.review_diff(&format!("{default}...{head}"))
     }
 
     /// All that differs between two commits, wherever each came from.
     pub fn since(&self, earlier: &str, head: &str) -> Result<String, Trouble> {
-        self.shown(&format!("{earlier}..{head}"))
-    }
-
-    /// Has the default branch changed any file of this change since the earlier draft branched off?
-    pub(crate) fn default_changed(&self, earlier: &str, default: &str, head: &str) -> Result<bool, Trouble> {
-        let files = |base: &str, tip: &str| {
-            let range = format!("{base}...{tip}");
-            self.review_diff(["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", &range])
-        };
-        let upstream = files(earlier, default)?;
-        if upstream.is_empty() {
-            return Ok(false);
-        }
-        let names: HashSet<_> = upstream.split_terminator('\0').collect();
-        Ok(files(default, head)?
-            .split_terminator('\0')
-            .any(|name| names.contains(name)))
-    }
-
-    fn shown(&self, range: &str) -> Result<String, Trouble> {
-        self.review_diff(["diff", "--no-ext-diff", "--no-textconv", "--no-color", range])
+        self.review_diff(&format!("{earlier}..{head}"))
     }
 
     // A successful diff can warn about multiple merge bases. Keep Git's diagnostics out of the review.
-    fn review_diff<const N: usize>(&self, args: [&str; N]) -> Result<String, Trouble> {
-        self.git(args).map_err(|_| Trouble {
-            what: Ours::Git,
-            detail: "git diff failed in Repo::review_diff".to_owned(),
-        })
+    fn review_diff(&self, range: &str) -> Result<String, Trouble> {
+        self.git(["diff", "--no-ext-diff", "--no-textconv", "--no-color", range])
+            .map_err(|_| Trouble {
+                what: Ours::Git,
+                detail: "git diff failed in Repo::review_diff".to_owned(),
+            })
     }
 
     /// The size of that same change, for the record.
@@ -1190,7 +1171,6 @@ mod tests {
         let base = commit(&repo, &[&left, &right], MERGED, "merge right");
         let head = commit(&repo, &[&right, &left], MERGED, "merge left");
         assert_eq!(repo.diff(&base, &head).unwrap(), "");
-        assert!(!repo.default_changed(&head, &base, &head).unwrap());
     }
 
     #[test]
