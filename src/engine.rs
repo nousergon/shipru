@@ -1551,18 +1551,18 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             if everyone.any(|writer| fits(writer) && families.contains(&writer.family)) {
                 return Ok(None);
             }
-            let successor = |can: &dyn Fn(&Agent) -> bool| {
+            // What a label excuses may still be held for a review, so a label doesn't count here.
+            let successor = |roster: &Roster, can: &dyn Fn(&Agent) -> bool| {
                 roster.write.iter().any(|writer| {
-                    let excused = skips == Some(Unreviewed::Label) && self.excused(&[], Some(&writer.name));
-                    let mut reviewers = self.reviewers(&roster, std::slice::from_ref(&writer.family));
-                    fits(writer) && can(writer) && (excused || reviewers.any(can))
+                    let mut reviewers = self.reviewers(roster, std::slice::from_ref(&writer.family));
+                    fits(writer) && can(writer) && reviewers.any(can)
                 })
             };
-            if !successor(&|_| true) {
-                return Ok(None);
-            }
-            if !successor(&|agent| self.allow(agent, id).is_ok()) {
-                return Ok(Some(Next::Later));
+            if !successor(&roster, &|agent| self.allow(agent, id).is_ok()) {
+                // Whoever rests now, or is not switched on, may be free later.
+                let later =
+                    successor(&roster, &|_| true) || self.allowed().is_some_and(|all| successor(all, &|_| true));
+                return Ok(later.then_some(Next::Later));
             }
             // It keeps what a person wrote.
             if !self.workshop.start_again(id)? {

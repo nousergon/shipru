@@ -1454,6 +1454,45 @@ fn a_repair_waits_for_ever_for_a_family_that_may_no_longer_write_it() {
 }
 
 #[test]
+fn a_draft_is_lost_though_a_label_excuses_only_some_changes_from_the_review() {
+    let mut setup = small_issue(&["two"]);
+    setup.world.state().reviews = vec![fail("wrong")];
+    setup.until_drafted();
+    assert_eq!(setup.engine().step(&id()).unwrap(), Next::Again);
+    setup.settings.writers[0].not_for = vec!["small".into()];
+    setup.world.state().resting = vec!["one".into(), "three".into()];
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Ready);
+    assert_eq!(setup.world.state().wrote, ["one"]);
+}
+
+#[test]
+fn a_switch_for_an_hour_stops_an_issue_that_could_begin_anew_afterwards() {
+    let mut setup = switched("{}");
+    setup.world.state().reviews = vec![fail("wrong")];
+    setup.until_drafted();
+    assert_eq!(setup.engine().step(&id()).unwrap(), Next::Again);
+    let switches = setup.settings.switches.as_mut().unwrap();
+    for agents in [
+        &mut setup.settings.writers,
+        &mut setup.settings.reviewers,
+        &mut switches.allowed.write,
+        &mut switches.allowed.review,
+    ] {
+        agents.truncate(2);
+        agents[0].not_for = vec!["ready".into()];
+    }
+    std::fs::write(&switches.file, r#"{"write": ["two"], "review": ["two"]}"#).unwrap();
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Ready);
+
+    std::fs::write(setup.dir.path().join("switches.json"), "{}").unwrap();
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Landed);
+    assert_eq!(setup.world.state().wrote, ["two"]);
+}
+
+#[test]
 fn a_draft_is_lost_though_nobody_could_review_a_new_one() {
     let mut setup = Setup::new();
     setup.world.state().reviews = vec![fail("wrong")];
