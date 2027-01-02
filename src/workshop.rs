@@ -128,6 +128,7 @@ pub struct Program {
     /// It says by failing that the agent has to wait, as when most of a plan is used. It is the operator's own.
     pub ready_command: Vec<String>,
     pub model: String,
+    pub model_from_settings: bool,
     pub family: String,
     /// The agent's own names for writing freely and for only reading.
     pub write_mode: Option<String>,
@@ -960,7 +961,14 @@ impl<S: Source> Shop<S> {
         outcome: Result<&str, Fault>,
         mut secrets: Vec<String>,
     ) {
-        if let (Some(store), Some(work), Some(recording)) = (&self.trace_store, work, room.recording.take()) {
+        let Some(work) = work else { return };
+        if let Some(program) = self.programs.get(&work.agent.name)
+            && !program.model_from_settings
+            && secrets.iter().any(|secret| work.agent.model.contains(secret))
+        {
+            work.agent.model.clone_from(&program.model);
+        }
+        if let (Some(store), Some(recording)) = (&self.trace_store, room.recording.take()) {
             // A tool can print a single credential from a JSON provider configuration.
             let mut values = Vec::new();
             for value in secrets.iter().filter_map(|text| serde_json::from_str(text).ok()) {
@@ -1370,6 +1378,7 @@ impl<S: Source> Shop<S> {
         room.recording.replace(heard.recording);
         let Heard {
             program: told,
+            model,
             tokens,
             cost,
             ..
@@ -1381,7 +1390,9 @@ impl<S: Source> Shop<S> {
             agent: shipru_core::Agent {
                 name: name.to_owned(),
                 program: told.unwrap_or_else(|| program.command.first().cloned().unwrap_or_default()),
-                model: program.model.clone(),
+                model: model
+                    .filter(|_| !program.model_from_settings)
+                    .unwrap_or_else(|| program.model.clone()),
                 family: program.family.clone(),
             },
             instructions,

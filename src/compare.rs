@@ -382,11 +382,30 @@ enum Outcome {
     Unusable { why: Unusable },
     Tried {
         work: Box<Work>,
+        /// The settings still name the default when the agent tells us which model it was.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        default_model: Option<String>,
         /// `None` if the session ended through no fault of the model's.
         solved: Option<bool>,
         /// Why not, if it wasn't.
         fault: Option<Fault>,
     },
+}
+
+impl Outcome {
+    /// Match a sitting to the same settings on a rerun, even before the agent starts.
+    fn grade(&self) -> Option<(&Work, &str, bool)> {
+        let Self::Tried {
+            work,
+            default_model,
+            solved: Some(solved),
+            ..
+        } = self
+        else {
+            return None;
+        };
+        Some((work, default_model.as_deref().unwrap_or(&work.agent.model), *solved))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -478,12 +497,8 @@ impl Book {
     /// How often a model was graded on a task.
     fn graded(&self, task: &Task, agent: &str, model: &str) -> usize {
         self.of(task)
-            .filter(|outcome| match outcome {
-                Outcome::Tried { work, solved, .. } => {
-                    solved.is_some() && work.agent.name == agent && work.agent.model == model
-                }
-                Outcome::Unusable { .. } => false,
-            })
+            .filter_map(Outcome::grade)
+            .filter(|(work, setting, _)| work.agent.name == agent && *setting == model)
             .count()
     }
 
@@ -610,9 +625,18 @@ pub fn run<O: Source + Visibility>(
             }
             if let Some(work) = work {
                 info!(issue = task.issue, agent = name, solved, "tried");
-                let work = Box::new(work);
-                book.add(task, &issue, Outcome::Tried { work, solved, fault })
-                    .map_err(unwritten)?;
+                let default_model = shop
+                    .programs
+                    .get(name)
+                    .filter(|program| program.model != work.agent.model)
+                    .map(|program| program.model.clone());
+                let outcome = Outcome::Tried {
+                    work: Box::new(work),
+                    default_model,
+                    solved,
+                    fault,
+                };
+                book.add(task, &issue, outcome).map_err(unwritten)?;
             }
         }
     }
@@ -750,7 +774,8 @@ impl Choice {
             .into_iter()
             .filter(|record| kind(&record.labels) == wanted)
             .collect();
-        let comparison = Comparison::of(&records, &self.models);
+        // Choose the writer by its settings even if its default changed between tasks.
+        let comparison = Comparison::grouped(&records, &self.models, true);
         if comparison.tasks < ENOUGH {
             return Ok(());
         }
@@ -797,20 +822,21 @@ pub struct Standing {
 impl<'a> Comparison<'a> {
     /// `models` has each agent that counts, and the model it has now.
     pub fn of(records: &'a [Record], models: &BTreeMap<String, String>) -> Self {
+        Self::grouped(records, models, false)
+    }
+
+    fn grouped(records: &'a [Record], models: &BTreeMap<String, String>, by_agent: bool) -> Self {
         let mut graded: BTreeMap<(&str, &str), BTreeSet<(&str, &str)>> = BTreeMap::new();
         let tries = || {
-            records.iter().filter_map(|record| match &record.outcome {
-                Outcome::Tried {
-                    work,
-                    solved: Some(solved),
-                    ..
-                } if models.get(&work.agent.name) == Some(&work.agent.model) => Some((
-                    (work.agent.name.as_str(), work.agent.model.as_str()),
+            records.iter().filter_map(|record| {
+                let (work, setting, solved) = record.outcome.grade()?;
+                let model = if by_agent { setting } else { &work.agent.model };
+                (models.get(&work.agent.name)? == setting).then_some((
+                    (work.agent.name.as_str(), model),
                     (record.issue.as_str(), record.commit.as_str()),
                     work,
-                    *solved,
-                )),
-                _ => None,
+                    solved,
+                ))
             })
         };
         for (who, task, ..) in tries() {
@@ -917,6 +943,7 @@ mod tests {
             commit: "c".into(),
             labels: vec![kind.into()],
             outcome: Outcome::Tried {
+                default_model: None,
                 work: Box::new(Work {
                     trace: None,
                     ended: None,
@@ -967,9 +994,17 @@ mod tests {
             choice.sort(&mut order, &["bug".into(), label.into()]).unwrap();
             order.iter().map(|agent| agent.name.clone()).collect::<Vec<_>>()
         };
+        let mut cheap = results("cheap", "now", "hard", 5, Some(4));
+        if let Outcome::Tried {
+            work, default_model, ..
+        } = &mut cheap[0].outcome
+        {
+            *default_model = Some(work.agent.model.clone());
+            work.agent.model = "reported".into();
+        }
         let mut all = [
             results("dear", "now", "hard", 10, Some(10)),
-            results("cheap", "now", "hard", 5, Some(4)),
+            cheap,
             results("bad", "now", "hard", 4, Some(1)),
             results("unpriced", "now", "hard", 10, None),
             // Another model had this agent's name then.
