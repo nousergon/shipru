@@ -28,6 +28,9 @@ folder = "shipru-data"
 # Shipru comments on the pull request or stops its own draft and comments on the issue. Other failures are retried
 # and block a merge. After a crash before the answer is recorded, the program may get the same verdict again.
 # verdict_command = ["/usr/local/bin/pass-on-the-verdict"]
+# Before posting a pull request body, comment or verdict (including TEXT above), give it to this program on stdin.
+# Write the public text to stdout. On failure Shipru posts nothing and tries again. See docs/github.md.
+# text_command = ["/usr/local/bin/filter-text"]
 # Tells you if fewer issues than this were finished in 24 hours while others waited all that time. It needs `alerts_env`,
 # the name of a variable that holds a web address, such as a Slack webhook.
 # finished_a_day = 10

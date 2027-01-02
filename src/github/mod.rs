@@ -9,9 +9,10 @@ mod sign_in;
 use std::{
     collections::{BTreeMap, HashMap},
     fmt::Write as _,
-    io::{Read, Seek},
+    fs::File,
+    io::{Read, Seek, Write as _},
     path::PathBuf,
-    process::{Command, Stdio},
+    process::{Command, ExitStatus, Stdio},
     sync::{Mutex, PoisonError},
     time::{Duration, Instant},
 };
@@ -28,7 +29,7 @@ pub use self::{
     sign_in::{App, SignIn},
 };
 
-/// How long the operator's program may take to pass on a verdict. It may have to wait for GitHub's own checks.
+/// How long each of the operator's programs may take. It may have to wait for GitHub's own checks.
 const TOLD: Duration = Duration::from_secs(600);
 /// How many characters of a verdict it gets. Linux takes no variable above 128 KiB.
 const TEXT: usize = 30_000;
@@ -232,6 +233,7 @@ pub struct Github {
     /// Where our copies of the code are.
     folder: PathBuf,
     verdict_command: Vec<String>,
+    text_command: Vec<String>,
     access: Mutex<HashMap<(String, String), (bool, Instant)>>,
 }
 
@@ -261,6 +263,7 @@ impl Github {
             people: vec![],
             folder,
             verdict_command: vec![],
+            text_command: vec![],
             access: Mutex::default(),
         }
     }
@@ -282,6 +285,38 @@ impl Github {
     /// A program of the operator's gets every verdict too.
     pub fn tell_verdicts_to(&mut self, command: Vec<String>) {
         self.verdict_command = command;
+    }
+
+    /// A program of the operator's rewrites each text before it goes out.
+    pub fn filter_text_with(&mut self, command: Vec<String>) {
+        self.text_command = command;
+    }
+
+    fn filtered(&self, text: &str) -> Result<String, Trouble> {
+        let Some((program, args)) = self.text_command.split_first() else {
+            return Ok(text.to_owned());
+        };
+        let failed = |step: &str| {
+            warn!("text_command: {step}");
+            trouble(Ours::Refused, format!("text_command: {step}"))
+        };
+        let mut input = tempfile::tempfile().map_err(|_| failed("could not open stdin"))?;
+        input
+            .write_all(text.as_bytes())
+            .and_then(|()| input.rewind())
+            .map_err(|_| failed("could not write stdin"))?;
+        let (status, mut said) = run(Command::new(program).args(args).stdin(input)).map_err(failed)?;
+        if !status.success() {
+            return Err(failed(&status.to_string()));
+        }
+        let mut output = String::new();
+        said.rewind()
+            .and_then(|()| said.read_to_string(&mut output))
+            .map_err(|_| failed(&format!("{status}, unreadable output")))?;
+        if output.trim().is_empty() && !text.trim().is_empty() {
+            return Err(failed(&format!("{status}, empty output")));
+        }
+        Ok(output)
     }
 
     /// Linear, if the issue is there.
@@ -898,6 +933,7 @@ impl Hub for &Github {
     }
 
     fn open_pull(&self, id: &ItemId, title: &str, text: &str, labels: &[String]) -> Result<u64, Trouble> {
+        let text = self.filtered(text)?;
         let base = self.look(id)?.default_branch_ref.map(|branch| branch.name);
         let pull = json!({ "title": title, "body": text, "head": git::branch(&id.key()), "base": base });
         let token = self.token(id.repo(), Purpose::Talk)?;
@@ -937,10 +973,8 @@ impl Hub for &Github {
             return Ok(Delivery::Delivered);
         };
         let failed = |step: &str| trouble(Ours::Refused, format!("verdict_command: {step}"));
-        // A pipe would block a program that says much. This private file is unique to the invocation and unlinked.
-        let mut said = tempfile::tempfile().map_err(|_| failed("could not open stdout"))?;
-        let stdout = said.try_clone().map_err(|_| failed("could not duplicate stdout"))?;
-        let mut child = Command::new(program)
+        let text = self.filtered(&told.text)?;
+        let (status, mut said) = run(Command::new(program)
             .args(args)
             .env("REPO", id.repo())
             .env("PULL", told.pull.to_string())
@@ -948,23 +982,12 @@ impl Hub for &Github {
             .env("VERDICT", if told.passed { "PASS" } else { "FAIL" })
             .env("REVIEWER", &told.reviewer)
             .env("WRITERS", told.writers.join(" "))
-            .env("TEXT", shorten(&told.text, TEXT).replace('\0', ""))
-            .stdin(Stdio::null())
-            .stdout(stdout)
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| failed("could not start"))?;
-        let began = Instant::now();
-        let status = loop {
-            match child.try_wait().map_err(|_| failed("could not wait"))? {
-                Some(status) => break Some(status),
-                None if began.elapsed() < TOLD => std::thread::sleep(Duration::from_millis(50)),
-                None => break child.kill().and_then(|()| child.wait()).ok().and(None),
-            }
-        };
-        match status {
-            Some(status) if status.success() => Ok(Delivery::Delivered),
-            Some(status) if status.code() == Some(EX_DATAERR) => {
+            .env("TEXT", shorten(&text, TEXT).replace('\0', ""))
+            .stdin(Stdio::null()))
+        .map_err(failed)?;
+        match status.code() {
+            Some(0) => Ok(Delivery::Delivered),
+            Some(EX_DATAERR) => {
                 let mut bytes = Vec::new();
                 let read = said
                     .rewind()
@@ -976,12 +999,12 @@ impl Hub for &Github {
                 };
                 Ok(Delivery::Refused(reason))
             }
-            Some(status) => Err(failed(&status.to_string())),
-            None => Err(failed("it took too long")),
+            _ => Err(failed(&status.to_string())),
         }
     }
 
     fn write_verdict(&self, id: &ItemId, head: &str, text: &str, labels: &[String]) -> Result<(), Trouble> {
+        let text = self.filtered(text)?;
         // Before the verdict, which says that all of this is done.
         let copied = self.copied(labels);
         if !copied.is_empty() {
@@ -999,7 +1022,7 @@ impl Hub for &Github {
             ),
             SignIn::Token(_) => (
                 format!("{repo}/statuses/{head}"),
-                json!({ "context": VERDICT, "state": "success", "description": shorten(text, 140) }),
+                json!({ "context": VERDICT, "state": "success", "description": shorten(&text, 140) }),
             ),
         };
         self.http.post(&token, &path, &verdict).map(drop)
@@ -1216,8 +1239,9 @@ impl Hub for &Github {
     }
 
     fn comment(&self, id: &ItemId, mark: &str, text: &str) -> Result<(), Trouble> {
+        let text = self.filtered(text)?;
         if let Some(linear) = self.linear(id)? {
-            return linear.comment(id, mark, text);
+            return linear.comment(id, mark, &text);
         }
         let token = self.token(id.tracker(), Purpose::Talk)?;
         let path = format!("/repos/{}/issues/{}/comments", id.tracker(), id.number());
@@ -1232,6 +1256,29 @@ impl Source for &Github {
             token: Some(self.token(repo, Purpose::Read)?),
             ..address(repo)
         })
+    }
+}
+
+/// Private, unlinked files keep either side from filling a pipe while we wait.
+fn run(command: &mut Command) -> Result<(ExitStatus, File), &'static str> {
+    let said = tempfile::tempfile().map_err(|_| "could not open stdout")?;
+    let stdout = said.try_clone().map_err(|_| "could not duplicate stdout")?;
+    let mut child = command
+        .stdout(stdout)
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "could not start")?;
+    let began = Instant::now();
+    loop {
+        match child.try_wait().map_err(|_| "could not wait")? {
+            Some(status) => return Ok((status, said)),
+            None if began.elapsed() < TOLD => std::thread::sleep(Duration::from_millis(50)),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("it took too long");
+            }
+        }
     }
 }
 
