@@ -197,14 +197,14 @@ fn fault<T>(session: Session<T>) -> (Fault, String) {
     }
 }
 
-fn write_traced(setup: &mut Setup) -> (Session<Change>, String) {
+fn write_traced(setup: &mut Setup, request: &Issue) -> (Session<Change>, String) {
     setup.shop.trace_store = Some(shipru::trace::Store::Command(vec![
         "sh".into(),
         "-c".into(),
         r#"cd "$0" && mkdir -p "$(dirname "$1")" && cat > "$1""#.into(),
         path(&setup.dir, "."),
     ]));
-    let session = setup.write();
+    let session = setup.shop.write(&setup.id, request, "fake", None, None);
     let trace = session.work.as_ref().unwrap().trace.as_ref().unwrap();
     assert!(trace.saved);
     assert!(!setup.shop.dir.join("rooms/o/r/7-write").exists());
@@ -214,16 +214,20 @@ fn write_traced(setup: &mut Setup) -> (Session<Change>, String) {
     (session, text)
 }
 
+const KEYS: &str = "abcd1234efgh5678ijkl9012mnop3456 wxyz1234-efgh5678-ijkl9012-mnop3456";
+const MASKED_KEYS: &str = "abcd12*** wxyz12***";
+
 fn traced() -> (String, String) {
     let mut setup = Setup::new(
-        r#"
+        &r#"
         printf '%s\n' "$ANTHROPIC_CUSTOM_HEADERS" | grep -Fxq "traceparent: $TRACEPARENT" || exit 1
         printf '%s\n' "$ANTHROPIC_CUSTOM_HEADERS" | grep -Fxq "krepis-call-site: writer o/r#7" || exit 1
         update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"looking"}}' >&3
-        update '{"sessionUpdate":"tool_call","toolCallId":"one","title":"read","rawInput":{"file":"kept.txt"}}' >&3
-        update '{"sessionUpdate":"tool_call_update","toolCallId":"one","status":"completed","rawOutput":{"text":"found '"$VALUE"'","config":'"$CODEX_CONFIG"',"parent":"'"$TRACEPARENT"'"}}' >&3
+        update '{"sessionUpdate":"tool_call","toolCallId":"one","title":"read KEYS","rawInput":{"file":"kept.txt","KEYS":"argument KEYS"}}' >&3
+        update '{"sessionUpdate":"tool_call_update","toolCallId":"one","status":"completed","content":[{"type":"content","content":{"type":"text","text":"content KEYS"}}],"rawOutput":{"result":"result KEYS","text":"found '"$VALUE"'","config":'"$CODEX_CONFIG"',"parent":"'"$TRACEPARENT"'"}}' >&3
+        SAY="$SAY KEYS"
         echo three >> kept.txt
-    "#,
+    "#.replace("KEYS", KEYS),
         "Done",
     );
     let value = uuid::Uuid::new_v4().to_string();
@@ -232,7 +236,9 @@ fn traced() -> (String, String) {
         ("CODEX_CONFIG".into(), r#"{"key":"nested-secret-value"}"#.into()),
         ("ANTHROPIC_CUSTOM_HEADERS".into(), "krepis-call-site: {job}".into()),
     ]);
-    let (session, text) = write_traced(&mut setup);
+    let mut request = issue();
+    request.body = format!("prompt {KEYS}");
+    let (session, text) = write_traced(&mut setup, &request);
     let head = session.result.unwrap().head;
     assert!(text.contains(&head));
     (text, value)
@@ -258,10 +264,10 @@ fn deleting_the_room_loses_the_trace_of_messages_and_tools() {
     let id = root["traceId"].as_str().unwrap();
     let parent = root["spanId"].as_str().unwrap();
     assert_eq!((id.len(), parent.len()), (32, 16));
-    assert!(text.contains(&format!("00-{id}-{parent}-01")));
+    assert!(text.contains(&format!("00-{}***", &id[..3])));
     assert_eq!(root["name"], "invoke_agent fake");
     assert_eq!(spans[1]["name"], "chat made-up-1");
-    assert_eq!(spans[2]["name"], "execute_tool read");
+    assert_eq!(spans[2]["name"], format!("execute_tool read {MASKED_KEYS}"));
     for span in &spans[1..] {
         assert_eq!(span["traceId"], id);
         assert_eq!(span["parentSpanId"], parent);
@@ -269,6 +275,17 @@ fn deleting_the_room_loses_the_trace_of_messages_and_tools() {
     assert!(root.to_string().contains("gen_ai.usage.input_tokens"));
     for word in ["Say more", "looking", "Done", "kept.txt", "found"] {
         assert!(text.contains(word), "{word}");
+    }
+}
+
+#[test]
+fn unknown_keys_leak_into_the_trace() {
+    let (text, _) = traced();
+    for key in KEYS.split_whitespace() {
+        assert!(!text.contains(key));
+    }
+    for field in ["prompt", "Done", "argument", "result", "content"] {
+        assert!(text.contains(&format!("{field} {MASKED_KEYS}")));
     }
 }
 
@@ -285,7 +302,7 @@ fn failed_trace(error: &str, expected: Ours) -> String {
         "#,
         error,
     );
-    let (session, text) = write_traced(&mut setup);
+    let (session, text) = write_traced(&mut setup, &issue());
     assert_eq!(fault(session).0, Fault::Ours(expected));
     for word in [
         "Say more",
