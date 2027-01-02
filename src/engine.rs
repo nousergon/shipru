@@ -251,6 +251,8 @@ pub struct Change {
 pub trait Workshop: Sync {
     /// Whether an agent may begin something now.
     fn ready(&self, agent: &str) -> bool;
+    /// Frees the disk of what earlier runs left. Only for before the work begins.
+    fn clean(&self) {}
     /// `budget` is what the session may cost, in millionths of a US dollar.
     fn write(
         &self,
@@ -323,6 +325,8 @@ pub struct Settings {
     pub repos: Vec<String>,
     /// The most urgent first.
     pub priority_labels: Vec<String>,
+    /// Of every agent, also of one that has no role any more, because changes that it wrote may still be open.
+    pub families: BTreeMap<String, String>,
     /// Tried in order.
     pub writers: Vec<Agent>,
     /// Puts them in another order for each issue.
@@ -553,6 +557,14 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             let newer: Vec<_> = newer.iter().map(ToString::to_string).collect();
             error!(items = ?newer, "a newer release wrote about them what this one can't read, so they are left alone");
         }
+        // First, because whoever starts Shipru waits for this look, and the cleaning can take half a minute.
+        if !stop.stopping() {
+            self.admit()?;
+        }
+        let mut looked = Some(Instant::now());
+        if !stop.stopping() {
+            self.workshop.clean();
+        }
         let queue = Queue::default();
         std::thread::scope(|scope| {
             let most = self
@@ -570,7 +582,6 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 })
                 .collect();
             let mut result = Ok(());
-            let mut looked: Option<Instant> = None;
             let mut looked_back: Option<Instant> = None;
             while !stop.stopping() {
                 if looked.is_none_or(|at| at.elapsed() >= REST) {
@@ -1501,7 +1512,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         // A draft that nobody may review can't land, so it isn't written. It builds on what others wrote before it.
         let wrote = self.workshop.writers(id)?;
         let before = self.barred(&wrote);
-        let skips = self.skips_review(issue);
+        let skips = self.goes_unreviewed(item, issue);
         let (roster, names_writers) = self.roster();
         let usable = |roster: &Roster, writer: &Agent| {
             (labels_known || writer.not_for.is_empty())
@@ -1535,8 +1546,20 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         // A repair stays with a family that wrote in the version. Each further family is one less to review it.
         let wrote_in_it = |writer: &&Agent| wrote.iter().any(|name| self.family(name) == Some(&writer.family));
         writers.sort_by_key(|writer| !wrote_in_it(writer));
+        // A family that is new to the change repairs it only while somebody else could begin to review the result. What a
+        // label excuses may still be held for a review, so a label doesn't count here. Waiting doesn't help a change whose
+        // writers nobody knows: it goes on, and stops with the reason if it needs a review.
+        let readable = |writer: &&Agent| {
+            before.as_ref().is_none_or(|before| {
+                let all = [&before[..], std::slice::from_ref(&writer.family)].concat();
+                let mut reviewers = self.reviewers(&roster, &all);
+                reviewers.any(|reviewer| self.allow(reviewer, id).is_ok())
+            })
+        };
+        let as_before = |writer: &&Agent| wrote.is_empty() || wrote_in_it(writer) || skips == Some(Unreviewed::Off);
         let allowed = writers
             .into_iter()
+            .filter(|writer| as_before(writer) || readable(writer))
             .find_map(|agent| Some((agent, self.allow(agent, id).ok()?)));
         let Some((writer, allowance)) = allowed else {
             return Ok(Next::Later);
@@ -1603,7 +1626,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         if item.refused_by.len() >= 2 {
             return self.stop(id, item, StopReason::ContentRefused);
         }
-        let mut skips = self.skips_review(issue).filter(|_| before.is_none());
+        let mut skips = self.goes_unreviewed(item, issue).filter(|_| before.is_none());
         let mut writers = None;
         if skips == Some(Unreviewed::Label) && !issue.offered && self.settings.unreviewed_writers.is_some() {
             let wrote = self.workshop.writers(id)?;
@@ -1889,6 +1912,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         if self.settings.review_by == ReviewBy::Off {
             return Some(Unreviewed::Off);
         }
+        // Somebody else wrote it, so the exception for some of our writers isn't for it.
+        if issue.offered && self.settings.unreviewed_writers.is_some() {
+            return None;
+        }
         let excused = issue
             .labels
             .iter()
@@ -1902,6 +1929,13 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             .unreviewed_writers
             .as_ref()
             .is_none_or(|allowed| wrote.iter().chain(next).all(|name| allowed.contains(name)))
+    }
+
+    /// A rewritten issue of ours may count as smaller, but reviews have found faults in this work. So no label excuses it.
+    fn goes_unreviewed(&self, item: &Item, issue: &Issue) -> Option<Unreviewed> {
+        let refused = item.refusals_ever > 0 && !issue.offered;
+        self.skips_review(issue)
+            .filter(|why| *why == Unreviewed::Off || !refused)
     }
 
     /// Who works at this moment, and whether a person chose who writes. A choice that is wrong counts as none.
@@ -1976,15 +2010,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
     }
 
     fn family(&self, name: &str) -> Option<&String> {
-        let others = self.settings.switches.iter().map(|switches| &switches.allowed);
-        let others = others.flat_map(|all| all.write.iter().chain(&all.review));
-        let mut agents = self
-            .settings
-            .writers
-            .iter()
-            .chain(&self.settings.reviewers)
-            .chain(others);
-        agents.find(|agent| agent.name == name).map(|agent| &agent.family)
+        self.settings.families.get(name)
     }
 
     /// Hands the verdict to the operator's own program, unless its answer is already in the ledger.

@@ -9,7 +9,7 @@ use std::{
 use serde::Serialize;
 use shipru_core::{Action, Draft, Event, Fault, MergedBy, Ours, Role, Stage, StopReason, Tokens, Work};
 
-use crate::{ledger::Entry, switches};
+use crate::{days::Day, ledger::Entry, switches};
 
 /// Raised when a field goes or changes its meaning. A new field doesn't raise it.
 const FORMAT: u32 = 2;
@@ -25,6 +25,9 @@ pub struct Metrics {
     /// Who works now. From the settings and the switches, not from the ledger.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub switches: Option<switches::Report>,
+    /// What each day came to, where this computer's clock is.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub days: Vec<Day>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -319,6 +322,7 @@ impl Metrics {
         rounds.retain(|round| round.taken >= since);
         Self {
             switches: None,
+            days: vec![],
             format: FORMAT,
             traces,
             total: total(&rounds, now),

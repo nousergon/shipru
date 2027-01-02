@@ -38,6 +38,9 @@ struct State {
     /// Drafts begun, and how many of them may end, if not all.
     drafting: usize,
     drafts_held: Option<usize>,
+    /// Where the ledger is, for the cleaning to see whether Shipru has looked around yet.
+    ledger: Option<PathBuf>,
+    looked_before_cleaning: Option<bool>,
     history: Option<PathBuf>,
     issues: BTreeMap<ItemId, Issue>,
     public: BTreeMap<String, bool>,
@@ -378,6 +381,13 @@ impl Hub for &World {
 }
 
 impl Workshop for &World {
+    fn clean(&self) {
+        let mut state = self.state();
+        if let Some(ledger) = &state.ledger {
+            let looked = Reader::seen(ledger).unwrap().unwrap().as_secs() < 5;
+            state.looked_before_cleaning = Some(looked && state.drafting == 0);
+        }
+    }
     fn ready(&self, agent: &str) -> bool {
         !self.state().resting.iter().any(|name| name == agent)
     }
@@ -557,11 +567,17 @@ fn agent(name: &str, family: &str) -> Agent {
     }
 }
 
+fn families(agents: &[Agent]) -> BTreeMap<String, String> {
+    let family = |agent: &Agent| (agent.name.clone(), agent.family.clone());
+    agents.iter().map(family).collect()
+}
+
 fn settings() -> Settings {
     let agents = vec![agent("one", "red"), agent("two", "blue"), agent("three", "green")];
     Settings {
         repos: vec!["acme/app".into()],
         priority_labels: vec!["P0".into(), "P1".into()],
+        families: families(&agents),
         writers: agents[..2].to_vec(),
         choice: None,
         reviewers: agents,
@@ -1390,6 +1406,56 @@ fn a_repair_by_another_family_leaves_nobody_to_review_it() {
     }
 }
 
+#[test]
+fn another_family_repairs_what_nobody_can_read_then() {
+    for spent in [false, true] {
+        let mut setup = Setup::new();
+        setup.world.state().reviews = vec![fail("wrong")];
+        setup.until_drafted();
+        setup.world.state().resting = vec!["one".into()];
+        if spent {
+            setup.settings.reviewers[2].daily_tokens = Some(0);
+        } else {
+            setup.world.state().resting.push("three".into());
+        }
+        setup.drive();
+        assert_eq!(setup.world.state().wrote, ["one"]);
+        assert_eq!(setup.item().stage, Stage::Ready);
+
+        setup.settings.reviewers[2].daily_tokens = None;
+        setup.world.state().resting.truncate(1);
+        setup.drive();
+        let state = setup.world.state();
+        assert_eq!(state.wrote, ["one", "two"]);
+        assert!(state.asked[3].starts_with("three reviews"), "{:?}", state.asked);
+    }
+}
+
+#[test]
+fn another_family_repairs_a_small_held_change_that_nobody_can_read_then() {
+    let setup = small_issue(&["one", "two"]);
+    setup.world.state().held = vec!["src/secret.rs".into()];
+    setup.world.state().reviews = vec![fail("wrong")];
+    setup.until_drafted();
+    setup.world.state().resting = vec!["one".into(), "three".into()];
+    setup.drive();
+    assert_eq!(setup.world.state().wrote, ["one"]);
+}
+
+#[test]
+fn a_held_change_whose_writer_nobody_knows_waits_for_ever_without_a_word() {
+    let setup = Setup::new();
+    {
+        let mut state = setup.world.state();
+        state.issues.get_mut(&id()).unwrap().labels = vec!["small".into()];
+        state.held = vec!["src/secret.rs".into()];
+        state.wrote = vec!["gone".into()];
+    }
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Stopped);
+    assert_eq!(setup.world.state().comments.len(), 1);
+}
+
 fn fail(problem: &str) -> Result<Verdict, Failure> {
     Ok(Verdict::Fail {
         findings: vec![Finding {
@@ -1404,6 +1470,18 @@ fn fail(problem: &str) -> Result<Verdict, Failure> {
 fn a_small_offer_is_refused_without_any_unreviewed_labels() {
     let mut setup = Setup::new();
     setup.settings.unreviewed_labels.clear();
+    setup.world.state().issues.clear();
+    let mut small = offer("p1", "1");
+    small.issue.labels = vec!["small".into()];
+    setup.world.state().offer = Some(small);
+    setup.drive();
+    assert_eq!(setup.world.state().asked.len(), 1);
+}
+
+#[test]
+fn a_small_offer_gets_no_review_though_only_chosen_writers_are_excused() {
+    let mut setup = Setup::new();
+    setup.settings.unreviewed_writers = Some(vec!["one".into()]);
     setup.world.state().issues.clear();
     let mut small = offer("p1", "1");
     small.issue.labels = vec!["small".into()];
@@ -2845,10 +2923,22 @@ fn a_review_by_a_sibling_looks_like_an_independent_one() {
         setup.settings.review_by = ReviewBy::Any;
         setup.settings.reviewers = vec![agent("two", family)];
         setup.settings.writers.truncate(1);
+        setup.settings.families.insert("two".into(), family.into());
         setup.drive();
         let state = setup.world.state();
         assert!(state.verdicts["c1"].contains(said), "{:?}", state.verdicts);
     }
+}
+
+#[test]
+fn what_an_agent_wrote_stops_once_it_has_no_role_any_more() {
+    let mut setup = Setup::new();
+    setup.until_drafted();
+    setup.settings.writers.remove(0);
+    setup.settings.reviewers.remove(0);
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Landed);
+    assert!(setup.world.state().asked.contains(&"two reviews c1".into()));
 }
 
 #[test]
@@ -3028,6 +3118,36 @@ fn a_shipru_that_cannot_see_its_issues_looks_healthy() {
     setup.world.state().dark = false;
     engine.admit().unwrap();
     assert!(seen() < 5);
+}
+
+#[test]
+fn a_shipru_that_cleans_its_disk_first_looks_dead_to_whoever_started_it() {
+    let setup = Setup::new();
+    setup.world.state().ledger = Some(setup.dir.path().join("shipru.db"));
+    let engine = setup.engine();
+    let stop = &setup.world.stop;
+    let cleaned = || setup.world.state().looked_before_cleaning;
+    std::thread::scope(|scope| {
+        scope.spawn(|| engine.run(stop).unwrap());
+        while cleaned().is_none() {
+            std::thread::yield_now();
+        }
+        stop.request();
+    });
+    assert_eq!(cleaned(), Some(true));
+}
+
+#[test]
+fn a_shipru_that_is_told_to_stop_at_its_start_still_looks_around_and_cleans() {
+    let setup = Setup::new();
+    let ledger = setup.dir.path().join("shipru.db");
+    setup.world.state().ledger = Some(ledger.clone());
+    let engine = setup.engine();
+    setup.world.stop.request();
+    engine.run(&setup.world.stop).unwrap();
+    assert!(Reader::seen(&ledger).unwrap().unwrap().as_secs() > 1000);
+    assert!(Reader::open(&ledger).unwrap().unfinished().unwrap().is_empty());
+    assert_eq!(setup.world.state().looked_before_cleaning, None);
 }
 
 #[test]
@@ -4252,6 +4372,46 @@ fn a_change_of_two_writers_is_excused_by_the_last_one_alone() {
     let state = setup.world.state();
     assert_eq!(state.wrote, ["one", "two"]);
     assert_eq!(state.asked[3], "three reviews c2");
+}
+
+#[test]
+fn a_change_that_reviews_refused_lands_unreviewed_once_its_issue_counts_as_small() {
+    for (review_by, reviews) in [(ReviewBy::OtherFamily, 1), (ReviewBy::Off, 0)] {
+        let mut setup = small_issue(&["one", "two"]);
+        let relabel = |setup: &Setup, size: &str, label: &str| {
+            let mut state = setup.world.state();
+            let issue = state.issues.get_mut(&id()).unwrap();
+            issue.labels = vec![size.into()];
+            issue.label = Some(label.into());
+            issue.body.push_str(label);
+        };
+        relabel(&setup, "large", "1");
+        setup.world.state().reviews = vec![fail("c"), fail("b")];
+        setup.drive();
+        assert_eq!(setup.item().stage, Stage::Stopped);
+
+        relabel(&setup, "small", "2");
+        setup.settings.review_by = review_by;
+        setup.world.state().reviewed_pulls.clear();
+        setup.drive();
+        assert_eq!(setup.world.state().reviewed_pulls.len(), reviews);
+        assert_eq!(setup.item().stage, Stage::Landed);
+    }
+}
+
+#[test]
+fn a_refused_offer_that_became_small_costs_another_review() {
+    let setup = Setup::new();
+    setup.world.state().issues.clear();
+    setup.world.state().reviews = vec![fail("c")];
+    setup.world.state().offer = Some(offer("p1", "1"));
+    setup.drive();
+    assert_eq!(setup.item().refusals_ever, 1);
+    let mut small = offer("p2", "2");
+    small.issue.labels = vec!["small".into()];
+    setup.world.state().offer = Some(small);
+    setup.drive();
+    assert_eq!(setup.world.state().asked.len(), 1);
 }
 
 #[test]

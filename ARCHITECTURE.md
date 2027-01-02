@@ -13,6 +13,7 @@ One row per module. A new module adds its row.
 | `src/installed.rs` | Where a program is installed, so its sandbox can read it |
 | `src/ledger.rs`, `src/ledger.sql` | The record of events in SQLite: one writer, rows only added, checked when opened   |
 | `src/metrics.rs` | Every number Shipru reports, computed from the ledger |
+| `src/days.rs` | The same numbers by day, model, role, size and repository |
 | `src/compare.rs` | Which model is best at a project's code: solved issues, given to each model again and graded by the project's own tests |
 | `src/engine.rs`                   | The loop: which step comes next, who does it, and doing it once even after a crash |
 | `src/workshop.rs`                 | Where a step happens: a fresh folder, a sandbox around it, an agent or the check in it |

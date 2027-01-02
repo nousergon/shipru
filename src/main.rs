@@ -16,6 +16,7 @@ use shipru::{
     compare::{self, Book, Comparison, Past, Task},
     config::Config,
     dashboard::Dashboard,
+    days::{self, Levels},
     engine::{Engine, Hub, Next, ReviewBy, Shutdown},
     git::{Repo, branch, free_number},
     github::{self, Registration},
@@ -31,9 +32,6 @@ use shipru_core::{Event, Review, Stage};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use tracing::{error, info, info_span, warn};
 use uuid::Uuid;
-
-/// How many bytes of all projects' downloads are kept.
-const DOWNLOADS: u64 = 3 << 30;
 
 /// Runs any coding agent on your GitHub issues.
 #[derive(Parser)]
@@ -109,6 +107,10 @@ enum Command {
         /// The sums in the text format of Prometheus. Its node exporter reads them from a file
         #[arg(long, conflicts_with_all = ["json", "days"])]
         prometheus: bool,
+        /// How large each issue is, as another program rated it, for the counts of each day:
+        /// `{"rows": [{"repo": "owner/name", "number": 12, "level": 3}]}`, with levels from 1 to 5
+        #[arg(long, requires = "json")]
+        levels: Option<PathBuf>,
     },
     /// Show all of it on a page in your browser. Only who has the address it prints can open it, and it changes nothing
     Dashboard {
@@ -255,12 +257,24 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
             println!("Not paused.");
         }
         Command::Log { issue } => log(&ledger, issue)?,
-        Command::Metrics { days, json, prometheus } => {
+        Command::Metrics {
+            days,
+            json,
+            prometheus,
+            levels,
+        } => {
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             let since = days.map_or(0, |days| now.saturating_sub(days.saturating_mul(86_400)));
             let mut metrics = Metrics::of(&Reader::open(&ledger)?.entries()?, since * 1000, now * 1000);
             metrics.switches = config.who_works()?;
             if *json {
+                let levels = match levels {
+                    Some(file) => {
+                        Levels::parse(&fs::read_to_string(file)?).ok_or("the file of levels holds no list of rows")?
+                    }
+                    None => Levels::default(),
+                };
+                metrics.days = days::days(&metrics.rounds, &levels, &chrono::Local);
                 println!("{}", serde_json::to_string(&metrics)?);
             } else if *prometheus {
                 print!("{}", metrics.prometheus());
@@ -587,9 +601,6 @@ fn work(config: &Config, ledger: &Path) -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(&config.folder)?;
     // Opening it shows that no other Shipru works here.
     let ledger = Ledger::open(ledger)?;
-    if let Err(error) = shop.drop_rooms().and_then(|()| shop.drop_downloads(DOWNLOADS)) {
-        warn!(%error, "old files can't be deleted");
-    }
     let engine = Engine::new(ledger, github, shop, config.settings()?, config.alerts(variable)?);
     info!("working");
     engine.run(&stop)?;
