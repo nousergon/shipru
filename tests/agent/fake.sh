@@ -13,6 +13,13 @@ while read -r line; do
   *'"method":"session/new"'*)
     [ -z "$REFUSE" ] || { reply '"error":{"code":-32000,"message":"Sign in first"}'; continue; }
     reply '"result":{"sessionId":"s","configOptions":'"${CONFIG_OPTIONS:-[]}"'}' ;;
+  *'"method":"session/set_mode"'*)
+    case $line in
+      *'"modeId":"edit"'*) mode=edit ;;
+      *'"modeId":"read-only"'*) mode=read-only ;;
+      *) reply '"error":{"code":-32602,"message":"Unknown mode"}'; continue ;;
+    esac
+    reply '"result":{}' ;;
   *'"method":"session/prompt"'*)
     [ -z "$UNPAID" ] || { reply "\"error\":$UNPAID"; continue; }
     printf '%s' "$line" > "$HOME/prompt"

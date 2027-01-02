@@ -36,7 +36,9 @@ use crate::{
 /// How long each answer to a further question may take. The work is done by then, and is not lost if none comes.
 const FURTHER: Duration = Duration::from_secs(5 * 60);
 /// The protocol's own code for it.
-const QUOTA_EXCEEDED: i32 = -32003;
+const QUOTA_EXCEEDED: ErrorCode = ErrorCode::new(-32003);
+/// Some agents report an empty balance by code alone.
+const OUT_OF_CREDIT: ErrorCode = ErrorCode::new(-32004);
 
 /// What to ask in the same session once the work is done, by the last message of the work and what the agent said to each
 /// question since. `None` ends it.
@@ -176,6 +178,7 @@ async fn talk(sandbox: &Sandbox<'_>, ask: &Ask<'_>, heard: &Arc<Mutex<Heard>>) -
     };
 
     let listener = Arc::clone(heard);
+    let mut mode_failure = None;
     let session = Client
         .v1()
         .on_receive_notification(
@@ -227,7 +230,10 @@ async fn talk(sandbox: &Sandbox<'_>, ask: &Ask<'_>, heard: &Arc<Mutex<Heard>>) -
                 let session = session.session_id;
                 if let Some(mode) = ask.mode {
                     let mode = SetSessionModeRequest::new(session.clone(), mode.to_owned());
-                    agent.send_request(mode).block_task().await?;
+                    // The error and standard error may both repeat the rejected mode.
+                    agent.send_request(mode).block_task().await.inspect_err(|error| {
+                        mode_failure = Some(format!("session/set_mode failed with code {}", i32::from(error.code)));
+                    })?;
                 }
                 // Agents report tokens in a field the protocol has not settled yet, so this one is read as plain JSON.
                 let turn = async |prompt: String| {
@@ -286,7 +292,7 @@ async fn talk(sandbox: &Sandbox<'_>, ask: &Ask<'_>, heard: &Arc<Mutex<Heard>>) -
         // Even a short name in the data may repeat part of the job. Keep it out of the log.
         let program = lock(heard).program.clone();
         warn!(agent = program, code = i32::from(error.code), fault = ?what, "the agent failed");
-        if let Some(detail) = refusal {
+        if let Some(detail) = mode_failure.or(refusal) {
             return Failure {
                 fault: Fault::Ours(what),
                 detail,
@@ -325,7 +331,8 @@ fn classify(error: &Error, text: &str) -> (Ours, Option<String>) {
     match error.code {
         ErrorCode::AUTH_REQUIRED => return (Ours::Credential, None),
         // A plan whose hours or week are used up starts again by itself.
-        _ if i32::from(error.code) == QUOTA_EXCEEDED => return (Ours::Spent, None),
+        QUOTA_EXCEEDED => return (Ours::Spent, None),
+        OUT_OF_CREDIT => return (Ours::Unpaid, Some(Ours::Unpaid.words().into())),
         _ if unpaid(&error.message, &names) => return (Ours::Unpaid, None),
         _ => {}
     }
@@ -418,7 +425,7 @@ impl Usage {
     }
 }
 
-/// Whether the model wants money before it goes on. ACP has no code for that, so look for the HTTP status or the
+/// When the code doesn't say whether the model wants money before it goes on, look for the HTTP status or the
 /// provider's words. Only their letters count: one writes `usageLimitExceeded`, another `usage_limit_exceeded`
 /// or "usage limit exceeded".
 fn unpaid(message: &str, names: &[String]) -> bool {
@@ -480,7 +487,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use serde_json::json;
 
-    use super::{Heard, interrupted, named, unpaid};
+    use super::{Error, Heard, Ours, classify, interrupted, named, unpaid};
 
     #[test]
     fn a_tool_call_erases_the_only_sign_of_an_answer() {
@@ -520,6 +527,12 @@ mod tests {
         }));
         assert!(result.is_ok());
         assert!(!heard.ended);
+    }
+
+    #[test]
+    fn a_credit_error_without_payment_words_looks_like_a_broken_agent() {
+        let error = Error::new(-32004, "Request failed");
+        assert_eq!(classify(&error, ""), (Ours::Unpaid, Some(Ours::Unpaid.words().into())));
     }
 
     #[test]
