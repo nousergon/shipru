@@ -237,6 +237,13 @@ enum SessionMode {
 
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
+enum Frequency {
+    OneIn(std::num::NonZeroU64),
+    Invalid(serde::de::IgnoredAny),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
 enum CommandSetting {
     Program(Vec<String>),
     Invalid(serde::de::IgnoredAny),
@@ -266,6 +273,7 @@ struct Roles {
     review: Vec<String>,
     #[serde(default = "other_family")]
     review_by: ReviewBy,
+    second_review_one_in: Option<Frequency>,
     #[serde(default)]
     unreviewed_labels: Vec<String>,
     label_command: Option<CommandSetting>,
@@ -453,6 +461,9 @@ impl Config {
         }
         if self.trace_store.as_ref().is_some_and(|store| !store.valid()) {
             return Err(wrong("trace_store needs a command and its arguments or an S3 prefix"));
+        }
+        if matches!(self.roles.second_review_one_in, Some(Frequency::Invalid(_))) {
+            return Err(wrong("roles.second_review_one_in must be a positive integer"));
         }
         command(&self.roles.label_command, "label_command")?;
         command(&self.text_command, "text_command")?;
@@ -728,6 +739,10 @@ impl Config {
                 .best_first
                 .then(|| Choice::new(self.comparisons(), self.roles.kinds.clone(), self.models())),
             review_by: self.roles.review_by,
+            second_review_one_in: match self.roles.second_review_one_in {
+                Some(Frequency::OneIn(n)) => Some(n),
+                _ => None,
+            },
             unreviewed_labels: self.roles.unreviewed_labels.clone(),
             label_command: command(&self.roles.label_command, "label_command")?.cloned(),
             unreviewed_writers: self.roles.unreviewed_writers.clone(),

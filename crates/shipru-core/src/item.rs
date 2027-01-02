@@ -210,6 +210,8 @@ pub struct Item {
     pub content_refused: Option<String>,
     /// Who reviewed `head`, or why nobody did. It passed, unless an offered one has `findings`.
     pub review: Option<Review>,
+    /// Who passed this head while it waits for a second opinion.
+    pub passed_once: Option<String>,
     /// The current landing commit needs a person to merge it.
     pub waits_for_person: bool,
     /// Shipru asked GitHub to merge `head`.
@@ -272,6 +274,9 @@ impl Item {
     /// What an item becomes. `None` is an issue the ledger has never seen.
     pub fn after(before: Option<&Self>, event: &Event, at: u64) -> Result<Self, Illegal> {
         let mut item = Self::advance(before, event, at)?;
+        if item.stage != Stage::Reviewing {
+            item.passed_once = None;
+        }
         item.old_work = matches!(event, Event::Worked(work) if work.ended.is_none());
         match event {
             // Older ledgers started work without recording a parent decision.
@@ -336,6 +341,7 @@ impl Item {
             last_review: None,
             content_refused: None,
             review: None,
+            passed_once: None,
             waits_for_person: false,
             asked: false,
             told: None,
@@ -454,6 +460,14 @@ impl Item {
                             .into(),
                     ),
                     ..to(Stage::Ready)
+                })
+            }
+            (Stage::Reviewing, Event::PassedOnce { head, by })
+                if same_head(head) && item.passed_once.is_none() && !by.trim().is_empty() =>
+            {
+                Ok(Self {
+                    passed_once: Some(by.clone()),
+                    ..item.clone()
                 })
             }
             (Stage::Reviewing, Event::Approved { head, by }) if same_head(head) => Ok(Self {

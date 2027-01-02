@@ -336,6 +336,7 @@ pub struct Settings {
     pub choice: Option<Choice>,
     pub reviewers: Vec<Agent>,
     pub review_by: ReviewBy,
+    pub second_review_one_in: Option<std::num::NonZeroU64>,
     pub unreviewed_labels: Vec<String>,
     pub label_command: Option<Vec<String>>,
     pub unreviewed_writers: Option<Vec<String>>,
@@ -386,6 +387,7 @@ struct FailedAgent {
 
 enum Interrupted {
     Failed(Failure, Option<FailedAgent>),
+    SampleFailed(Failure, Option<FailedAgent>, Box<Event>),
     Ledger(ledger::Error),
 }
 
@@ -515,6 +517,7 @@ struct Labels {
 }
 
 enum Skip {
+    Ledger(ledger::Error),
     Unavailable,
     Visibility,
 }
@@ -728,7 +731,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                         match self.decline_label(&id, &item, label, &issue.title, &issue.body) {
                             Ok(()) => {}
                             Err(Interrupted::Ledger(error)) => return Err(error),
-                            Err(Interrupted::Failed(failure, _)) => {
+                            Err(Interrupted::Failed(failure, _) | Interrupted::SampleFailed(failure, _, _)) => {
                                 if let Fault::Ours(what) = failure.fault {
                                     self.alerts.fault(what, id.repo());
                                 }
@@ -875,55 +878,57 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             )) => self.stop(id, &item, StopReason::Issue(why)),
             result => result,
         };
-        match result {
+        let (failure, agent, approval) = match result {
             Ok(next) => {
                 if next == Next::Finished {
                     lock(&self.holds).remove(id);
                 }
                 lock(&self.resting).0.remove(&id.to_string());
-                Ok(next)
+                return Ok(next);
             }
-            Err(Interrupted::Ledger(error)) => Err(error),
-            Err(Interrupted::Failed(failure, agent)) => {
-                // No other agent has more room.
-                let agent = agent.filter(|_| failure.fault != Fault::Ours(Ours::Disk));
-                let rests = match failure.fault {
-                    Fault::Ours(what) => !matches!(what, Ours::NoVerdict | Ours::ContentRefused | Ours::Interrupted),
-                    _ => false,
-                };
-                if rests {
-                    let who = match (&agent, failure.fault) {
-                        // What stops it may be this project's set-up, and then it can still work for others.
-                        (Some(FailedAgent { name, answered: true }), Fault::Ours(Ours::AgentStopped))
-                        | (Some(FailedAgent { name, .. }), Fault::Ours(Ours::OutOfTime)) => only_for(id.repo(), name),
-                        (Some(agent), _) => agent.name.clone(),
-                        (None, _) => id.to_string(),
-                    };
-                    lock(&self.resting).again(who, Instant::now(), HOUR);
-                } else {
-                    lock(&self.resting).0.remove(&id.to_string());
-                }
-                let agent = agent.map(|agent| agent.name);
-                if let Fault::Ours(what) = failure.fault {
-                    self.alerts.fault(what, agent.as_deref().unwrap_or(id.repo()));
-                }
-                // If only the item rests, there is no other agent to try now.
-                let next = if rests && agent.is_none() {
-                    Next::Later
-                } else {
-                    Next::Again
-                };
-                self.record(
-                    id,
-                    &Event::Failed {
-                        fault: failure.fault,
-                        detail: failure.detail,
-                        agent,
-                    },
-                )?;
-                Ok(next)
-            }
+            Err(Interrupted::Ledger(error)) => return Err(error),
+            Err(Interrupted::Failed(failure, agent)) => (failure, agent, None),
+            Err(Interrupted::SampleFailed(failure, agent, approval)) => (failure, agent, Some(approval)),
+        };
+        // No other agent has more room.
+        let agent = agent.filter(|_| failure.fault != Fault::Ours(Ours::Disk));
+        let rests = match failure.fault {
+            Fault::Ours(what) => !matches!(what, Ours::NoVerdict | Ours::ContentRefused | Ours::Interrupted),
+            _ => false,
+        };
+        if rests {
+            let who = match (&agent, failure.fault) {
+                // What stops it may be this project's set-up, and then it can still work for others.
+                (Some(FailedAgent { name, answered: true }), Fault::Ours(Ours::AgentStopped))
+                | (Some(FailedAgent { name, .. }), Fault::Ours(Ours::OutOfTime)) => only_for(id.repo(), name),
+                (Some(agent), _) => agent.name.clone(),
+                (None, _) => id.to_string(),
+            };
+            lock(&self.resting).again(who, Instant::now(), HOUR);
+        } else {
+            lock(&self.resting).0.remove(&id.to_string());
         }
+        let agent = agent.map(|agent| agent.name);
+        if let Fault::Ours(what) = failure.fault {
+            self.alerts.fault(what, agent.as_deref().unwrap_or(id.repo()));
+        }
+        // If only the item rests, there is no other agent to try now.
+        let next = if rests && agent.is_none() {
+            Next::Later
+        } else {
+            Next::Again
+        };
+        let failed = Event::Failed {
+            fault: failure.fault,
+            detail: failure.detail,
+            agent,
+        };
+        if let Some(approval) = approval {
+            self.skip_sample(id, &approval, Some(&failed))?;
+        } else {
+            self.record(id, &failed)?;
+        }
+        Ok(next)
     }
 
     /// Whether all that is left is for someone to merge it.
@@ -1677,7 +1682,19 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             (None, Some(wrote)) => self.barred(&wrote),
             (None, None) => self.barred(&self.writers(id, item)?),
         };
+        let first = item.passed_once.as_deref();
+        let approved = |by: &str| Event::Approved {
+            head: head.to_owned(),
+            by: by.to_owned(),
+        };
+        let skip_sample = |by: &str| {
+            self.skip_sample(id, &approved(by), None)?;
+            Ok(Next::Again)
+        };
         let Some(families) = families else {
+            if let Some(by) = first {
+                return skip_sample(by);
+            }
             return self.stop(id, item, StopReason::NoAgent);
         };
         // Whoever found the fault would find it again.
@@ -1692,7 +1709,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         let mut needs_public = false;
         let (roster, _) = self.roster();
         let mut left = self.reviewers(&roster, &families).filter(|agent| !judged(agent));
-        let Some((reviewer, allowance)) = left.find_map(|agent| {
+        let available = left.find_map(|agent| {
+            if first.is_some_and(|by| self.family(by).is_none_or(|family| *family == agent.family)) {
+                return None;
+            }
             let failure = item.no_verdict.get(&agent.name);
             if failure.is_some_and(|&(_, count)| count >= 2) {
                 ruled_out = true;
@@ -1703,14 +1723,19 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 return None;
             }
             match self.allow(agent, id) {
-                Ok(allowance) => Some((agent, allowance)),
+                Ok(allowance) => Some(Ok((agent, allowance))),
+                Err(Skip::Ledger(error)) => Some(Err(error)),
                 Err(Skip::Visibility) => {
                     needs_public = true;
                     None
                 }
                 Err(Skip::Unavailable) => None,
             }
-        }) else {
+        });
+        let Some((reviewer, allowance)) = available.transpose()? else {
+            if let Some(by) = first {
+                return skip_sample(by);
+            }
             // Limits alone never stop a review. Once a reviewer is ruled out, give the others a day to begin.
             if waiting && (needs_public || !ruled_out || item.last_review.is_none_or(|at| since(at) < DAY)) {
                 return Ok(Next::Later);
@@ -1754,20 +1779,41 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             return Ok(Next::Again);
         }
         let failed = |fault, detail| {
-            Err(Interrupted::Failed(
+            Interrupted::Failed(
                 Failure { fault, detail },
                 Some(FailedAgent {
                     name: reviewer.name.clone(),
                     answered: true,
                 }),
-            ))
+            )
         };
-        match verdict? {
+        let verdict = match verdict {
+            Ok(Verdict::Fail { findings }) if findings.is_empty() => Err(failed(
+                Fault::Ours(Ours::NoVerdict),
+                "The review failed the change without naming a defect.".into(),
+            )),
+            other => other,
+        };
+        let verdict = match (first, verdict) {
+            (Some(by), Err(Interrupted::Failed(failure, agent))) if matches!(failure.fault, Fault::Ours(why) if why != Ours::Interrupted) =>
+            {
+                return Err(Interrupted::SampleFailed(failure, agent, Box::new(approved(by))));
+            }
+            (_, verdict) => verdict?,
+        };
+        match verdict {
             Verdict::Pass => {
-                let approved = Event::Approved {
-                    head: head.to_owned(),
-                    by: reviewer.name.clone(),
-                };
+                if first.is_none() && before.is_none() && !item.no_change && self.sample(head) {
+                    self.record(
+                        id,
+                        &Event::PassedOnce {
+                            head: head.to_owned(),
+                            by: reviewer.name.clone(),
+                        },
+                    )?;
+                    return Ok(Next::Again);
+                }
+                let approved = approved(&reviewer.name);
                 if let Some(BeforePush::Held) = before {
                     // A restart between approval and the push must still publish this change.
                     let wait = Event::MergeWait {
@@ -1780,16 +1826,12 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 }
                 Ok(Next::Again)
             }
-            Verdict::Fail { findings } if findings.is_empty() => failed(
-                Fault::Ours(Ours::NoVerdict),
-                "The review failed the change without naming a defect.".into(),
-            ),
             Verdict::Fail { findings } => {
                 let list = findings.iter().map(|f| format!("{}:{}: {}", f.file, f.line, f.problem));
                 let detail = list.collect::<Vec<_>>().join("\n");
                 let fault = Fault::Draft(Draft::ReviewFindings);
                 if item.offered.is_some() || item.turned_down.len() + 1 < self.settings.review_rounds {
-                    return failed(fault, detail);
+                    return Err(failed(fault, detail));
                 }
                 // Remember the words the reviewer saw even if the label changes before the next step.
                 let refusal = Event::Failed {
@@ -1805,6 +1847,27 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 Ok(Next::Again)
             }
         }
+    }
+
+    fn skip_sample(&self, id: &ItemId, approval: &Event, failed: Option<&Event>) -> Result<(), ledger::Error> {
+        if let Some(failed) = failed {
+            self.record_both(id, failed, approval)?;
+        } else {
+            self.record(id, approval)?;
+        }
+        info!(item = %id, "second review sample skipped");
+        Ok(())
+    }
+
+    fn sample(&self, head: &str) -> bool {
+        let Some(n) = self.settings.second_review_one_in else {
+            return false;
+        };
+        head.bytes().all(|b| b.is_ascii_hexdigit())
+            && head
+                .get(..12)
+                .and_then(|digits| u64::from_str_radix(digits, 16).ok())
+                .is_some_and(|value| value.is_multiple_of(n.get()))
     }
 
     /// Whether this version has had all its reviews.
@@ -2118,7 +2181,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         // One session at a time asks, so no two get the same money.
         let mut held = lock(&self.held);
         // If the ledger can't say what was used, nothing more may be.
-        let used = self.ledger().used(&agent.name, DAY).map_err(|_| Skip::Unavailable)?;
+        let used = self.ledger().used(&agent.name, DAY).map_err(Skip::Ledger)?;
         if agent.daily_tokens.is_some_and(|limit| used.tokens >= limit) {
             return Err(Skip::Unavailable);
         }

@@ -21,8 +21,8 @@ use shipru::{
     switches::{Roster, Switches},
 };
 use shipru_core::{
-    Cancelled, Draft, Event, Fault, Finding, Item, ItemId, MergedBy, Ours, Role, Seconds, Stage, StopReason, Verdict,
-    Work,
+    Cancelled, Draft, Event, Fault, Finding, Item, ItemId, MergedBy, Ours, Review, Role, Seconds, Stage, StopReason,
+    Verdict, Work,
 };
 use tempfile::TempDir;
 
@@ -62,6 +62,7 @@ struct State {
     /// Every change made on GitHub, in order.
     changes: Vec<String>,
     drafts: u32,
+    next_head: Option<String>,
     drafts_of: Vec<(String, bool)>,
     asked: Vec<String>,
     /// Answers for the next checks and reviews. Empty means they pass.
@@ -468,12 +469,8 @@ impl Workshop for &World {
             std::thread::yield_now();
         }
         self.call(|s| {
-            if let Some(failure) = s.setup_failure.take() {
-                return Session {
-                    work: None,
-                    wrote: false,
-                    result: Err(failure),
-                };
+            if let Some(failed) = s.failed_setup() {
+                return failed;
             }
             s.drafts_of.push((issue.body.clone(), issue.issue_changed));
             s.heard.push(issue.wishes.len());
@@ -508,7 +505,7 @@ impl Workshop for &World {
                 work: Some(work(writer, Role::Writer)),
                 wrote: true,
                 result: Ok(Change {
-                    head: format!("c{}", s.drafts),
+                    head: s.next_head.take().unwrap_or_else(|| format!("c{}", s.drafts)),
                     files: u32::from(!s.already_done),
                     added: 1,
                     removed: 0,
@@ -522,6 +519,9 @@ impl Workshop for &World {
     }
     fn review(&self, _: &ItemId, issue: &Issue, head: &str, reviewer: &str, _: Option<u64>) -> Session<Verdict> {
         self.call(|s| {
+            if let Some(failed) = s.failed_setup() {
+                return failed;
+            }
             s.heard.push(issue.wishes.len());
             s.earlier.push(issue.heard.len());
             s.hold_checks_at_review = s.hold_checks;
@@ -533,6 +533,16 @@ impl Workshop for &World {
                 wrote: true,
                 result: s.reviews.pop().unwrap_or(Ok(Verdict::Pass)),
             }
+        })
+    }
+}
+
+impl State {
+    fn failed_setup<T>(&mut self) -> Option<Session<T>> {
+        self.setup_failure.take().map(|failure| Session {
+            work: None,
+            wrote: false,
+            result: Err(failure),
         })
     }
 }
@@ -583,6 +593,7 @@ fn settings() -> Settings {
         choice: None,
         reviewers: agents,
         review_by: ReviewBy::OtherFamily,
+        second_review_one_in: None,
         unreviewed_labels: vec!["small".into()],
         label_command: None,
         unreviewed_writers: None,
@@ -1490,6 +1501,250 @@ fn a_small_offer_gets_no_review_though_only_chosen_writers_are_excused() {
     setup.world.state().offer = Some(small);
     setup.drive();
     assert_eq!(setup.world.state().asked.len(), 1);
+}
+
+const HEAD: &str = "f7e65a46d5567b29098e11d1a3d2354f43985fb5";
+
+fn sampled() -> Setup {
+    let mut setup = Setup::new();
+    setup.settings.second_review_one_in = std::num::NonZeroU64::new(1);
+    setup.world.state().next_head = Some(HEAD.into());
+    setup
+}
+
+#[test]
+fn sampling_changes_unconfigured_reviews() {
+    for (head, divisor, count) in [
+        (HEAD, None, 1),
+        (HEAD, Some(10), 1),
+        (HEAD, Some(1), 2),
+        ("abcdef", Some(1), 1),
+        ("00000000000g", Some(1), 1),
+        ("00000000000aff", Some(10), 2),
+    ] {
+        let mut setup = Setup::new();
+        setup.settings.second_review_one_in = divisor.and_then(std::num::NonZeroU64::new);
+        setup.world.state().next_head = Some(head.into());
+        setup.drive();
+        assert_eq!(setup.world.state().reviewed_pulls.len(), count);
+    }
+}
+
+#[test]
+fn a_sampled_change_lands_after_one_pass() {
+    for refuses in [false, true] {
+        let mut setup = sampled();
+        setup.settings.reviewers.insert(2, agent("sibling", "blue"));
+        if refuses {
+            setup.world.state().reviews = vec![fail("wrong result"), Ok(Verdict::Pass)];
+        }
+        setup.drive();
+        let state = setup.world.state();
+        assert_eq!(
+            state.asked[1..3],
+            [format!("two reviews {HEAD}"), format!("three reviews {HEAD}")]
+        );
+        assert_eq!(state.earlier[..2], [0, 0]);
+        if refuses {
+            assert!(state.asked[3].contains("a:3: wrong result"));
+            assert_eq!(setup.item().refusals_ever, 1);
+        } else {
+            assert_eq!(state.asked.len(), 3);
+            assert_eq!(setup.item().review, Some(Review::By("three".into())));
+        }
+        assert_eq!(setup.item().stage, Stage::Landed);
+    }
+}
+
+#[test]
+fn an_unavailable_sample_stalls_a_pass() {
+    for result in [
+        None,
+        Some(Err(ours(Ours::NoVerdict))),
+        Some(Ok(Verdict::Fail { findings: vec![] })),
+    ] {
+        let setup = sampled();
+        let ran = result.is_some();
+        if let Some(result) = result {
+            setup.world.state().reviews = vec![result, Ok(Verdict::Pass)];
+        } else {
+            setup.world.state().resting.push("three".into());
+        }
+        setup.drive();
+        let item = setup.item();
+        assert_eq!(item.stage, Stage::Landed);
+        assert_eq!(item.review, Some(Review::By("two".into())));
+        assert_eq!(item.passed_once, None);
+        let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+        assert_eq!(
+            reader.entries().unwrap().iter().any(|entry| matches!(
+                &entry.event,
+                Event::Failed { fault: Fault::Ours(Ours::NoVerdict), agent: Some(name), .. } if name == "three"
+            )),
+            ran
+        );
+    }
+
+    let setup = sampled();
+    setup.world.state().already_done = true;
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::AlreadyDone);
+    assert_eq!(setup.world.state().reviewed_pulls.len(), 1);
+
+    for held in [None, Some("held"), Some(".github/workflows/ci.yml")] {
+        let setup = sampled();
+        setup.world.state().issues.get_mut(&id()).unwrap().labels = vec!["small".into()];
+        setup.world.state().held = held.into_iter().map(String::from).collect();
+        setup.until_reviewed();
+        assert_eq!(setup.world.state().reviewed_pulls.len(), usize::from(held.is_some()));
+        let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+        let entries = reader.entries().unwrap();
+        assert!(!entries.iter().any(|e| matches!(e.event, Event::PassedOnce { .. })));
+    }
+}
+
+fn assert_sample_failure(setup: &Setup, what: Ours, who: Option<&str>) {
+    let reader = Reader::open(&setup.dir.path().join("shipru.db")).unwrap();
+    let entries = reader.entries().unwrap();
+    let mut last = entries.iter().rev().map(|entry| &entry.event);
+    assert!(matches!(last.next(), Some(Event::Approved { by, .. }) if by == "two"));
+    assert!(matches!(
+        last.next(),
+        Some(Event::Failed { fault, agent, .. }) if *fault == Fault::Ours(what) && agent.as_deref() == who
+    ));
+}
+
+#[test]
+fn a_failed_second_reviewer_is_called_again_on_the_next_sample() {
+    let setup = sampled();
+    setup.until_drafted();
+    let engine = setup.engine();
+    setup.world.state().reviews = vec![Err(ours(Ours::Credential)), Ok(Verdict::Pass)];
+    for _ in 0..2 {
+        assert_eq!(engine.step(&id()).unwrap(), Next::Again);
+    }
+    assert_sample_failure(&setup, Ours::Credential, Some("three"));
+
+    let other = copy_issue(&setup, "acme/app#2", "another change");
+    setup.world.state().next_head = Some("abcdef123456".into());
+    engine.admit().unwrap();
+    for _ in 0..4 {
+        assert_eq!(engine.step(&other).unwrap(), Next::Again);
+    }
+    assert!(engine.waits_to_land(&other).unwrap());
+    assert_eq!(setup.world.state().reviewed_pulls.len(), 3);
+}
+
+#[test]
+fn a_failed_second_review_setup_does_not_rest_the_item() {
+    let setup = sampled();
+    setup.until_drafted();
+    let engine = setup.engine();
+    assert_eq!(engine.step(&id()).unwrap(), Next::Again);
+    setup.world.state().setup_failure = Some(ours(Ours::Disk));
+    assert_eq!(engine.step(&id()).unwrap(), Next::Later);
+    assert_sample_failure(&setup, Ours::Disk, None);
+}
+
+#[test]
+fn a_replayed_pass_is_reused_for_the_wrong_head() {
+    for changed in [false, true] {
+        let setup = sampled();
+        setup.until_drafted();
+        let old = setup.item();
+        assert_eq!(old.passed_once, None);
+        for (head, by) in [("other", "two"), (HEAD, " ")] {
+            let wrong = Event::PassedOnce {
+                head: head.into(),
+                by: by.into(),
+            };
+            assert!(Item::after(Some(&old), &wrong, 0).is_err());
+        }
+        assert_eq!(setup.engine().step(&id()).unwrap(), Next::Again);
+        assert_eq!(setup.item().passed_once.as_deref(), Some("two"));
+        if changed {
+            setup.world.state().blocked.push(Blocked::Behind);
+            setup.world.state().moved = 1;
+        }
+        setup.drive();
+        let next = if changed {
+            format!("two reviews {HEAD}+")
+        } else {
+            format!("three reviews {HEAD}")
+        };
+        assert_eq!(setup.world.state().asked[1..], [format!("two reviews {HEAD}"), next]);
+        assert_eq!(setup.item().stage, Stage::Landed);
+    }
+}
+
+#[test]
+fn a_ledger_error_counts_as_a_missing_second_verdict() {
+    for kind in ["worked", "approved"] {
+        let setup = sampled();
+        setup.until_drafted();
+        assert_eq!(setup.engine().step(&id()).unwrap(), Next::Again);
+        let db = rusqlite::Connection::open(setup.dir.path().join("shipru.db")).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TRIGGER refuse_entry BEFORE INSERT ON entry WHEN NEW.kind = '{kind}'
+             BEGIN SELECT raise(ABORT, 'write failed'); END;"
+        ))
+        .unwrap();
+        setup.world.state().reviews = vec![Err(ours(Ours::NoVerdict))];
+        assert!(setup.engine().step(&id()).is_err());
+        let item = setup.item();
+        assert_eq!(item.passed_once.as_deref(), Some("two"));
+        assert!(item.no_verdict.is_empty());
+    }
+}
+
+#[test]
+fn an_interrupted_second_review_approves_the_change() {
+    let setup = sampled();
+    setup.until_drafted();
+    setup.world.state().reviews = vec![Err(ours(Ours::Interrupted)), Ok(Verdict::Pass)];
+    for _ in 0..2 {
+        assert_eq!(setup.engine().step(&id()).unwrap(), Next::Again);
+    }
+    let item = setup.item();
+    assert_eq!(item.stage, Stage::Reviewing);
+    assert_eq!(item.passed_once.as_deref(), Some("two"));
+    assert_eq!(item.sessions_ever, 2);
+    setup.drive();
+    assert_eq!(setup.item().review, Some(Review::By("three".into())));
+}
+
+fn sampled_offer() -> Setup {
+    let setup = sampled();
+    setup.world.state().issues.clear();
+    let mut change = offer(HEAD, "1");
+    change.families = vec!["red".into()];
+    setup.world.state().offer = Some(change);
+    setup
+}
+
+#[test]
+fn an_invalid_package_in_a_linked_issue_gets_a_pass() {
+    let setup = sampled_offer();
+    setup.engine().admit().unwrap();
+    assert_eq!(setup.engine().step(&id()).unwrap(), Next::Again);
+    assert_eq!(setup.item().passed_once.as_deref(), Some("two"));
+    setup.world.state().setup_failure = Some(Failure {
+        fault: Fault::Issue(shipru_core::Issue::InvalidPackage(1)),
+        detail: String::new(),
+    });
+    setup.drive();
+    assert_eq!(setup.item().stage, Stage::Stopped);
+}
+
+#[test]
+fn an_offer_gets_both_verdicts() {
+    let setup = sampled_offer();
+    setup.world.state().reviews = vec![fail("wrong result"), Ok(Verdict::Pass)];
+    setup.drive();
+    let state = setup.world.state();
+    assert_eq!(state.asked.len(), 2);
+    assert_eq!(state.comments.len(), 1);
+    assert!(state.comments[0].contains("a:3: wrong result"));
 }
 
 #[test]
