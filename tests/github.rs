@@ -764,6 +764,39 @@ fn a_new_draft_that_merges_because_the_last_one_was_allowed_to() {
 }
 
 #[test]
+fn metrics_accept_a_broken_limit_or_lose_a_valid_one() {
+    let dir = TempDir::new().unwrap();
+    let folder = dir.path();
+    shipru::ledger::Ledger::open(&folder.join("ledger.db")).unwrap();
+    let settings = "folder = \".\"\nrepo = []\n[agents.one]\nfamily = \"x\"\ncommand = [\"one\"]\n[roles]\nwrite = [\"one\"]\nreview_by = \"off\"";
+    fs::write(folder.join("shipru.toml"), settings).unwrap();
+    let metrics = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_shipru"))
+            .current_dir(folder)
+            .args(["metrics", "--json"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        serde_json::from_slice::<Value>(&output.stdout)
+            .unwrap()
+            .get("github_limit")
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(metrics(), Value::Null);
+    let path = folder.join("github-limit.json");
+    let read = chrono::Utc::now().timestamp_millis();
+    let reset = (read / 1000 + 3600) * 1000;
+    let saved = json!({"limit": 5000, "remaining": 4999, "resets_at": reset, "read_at": read});
+    fs::write(&path, saved.to_string()).unwrap();
+    assert_eq!(metrics(), saved);
+    for bad in ["{".to_owned(), json!([5000, 4999, reset, read]).to_string()] {
+        fs::write(&path, bad).unwrap();
+        assert_eq!(metrics(), Value::Null);
+    }
+}
+
+#[test]
 fn trouble_that_is_blamed_on_the_wrong_thing() {
     for (status, reply, what) in [
         (401, json!({ "message": "Bad credentials" }), Ours::Credential),

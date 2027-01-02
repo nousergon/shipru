@@ -9,6 +9,14 @@
 `shipru metrics --json` groups ledger entries into rounds. Labelling an issue again starts another round.
 Timestamps use milliseconds since 1970 UTC. A null means unavailable or inapplicable.
 
+## `github_limit`
+
+GitHub's hourly `core` request allowance (`limit`), requests left (`remaining`), when it resets
+(`resets_at`) and when the worker saw the answer (`read_at`). Across installations the smallest
+fraction left counts until its reset. The worker saves readings from GitHub answers at most once
+a minute in `github-limit.json` beside the ledger. Metrics reads only that file for this field.
+It reports null if the file is missing, unreadable, invalid or past the reset.
+
 ## `traces`
 
 For each UTC start date, `saved` and `failed` count trace saves from agent sessions recorded in the period. Sessions without a configured store are excluded.

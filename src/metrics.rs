@@ -1,4 +1,4 @@
-//! Every number Shipru reports, computed from the ledger and nothing else.
+//! Every number Shipru reports, mostly computed from the ledger.
 //! What an agent did not say stays unknown, and is counted as unknown.
 
 use std::{
@@ -9,7 +9,7 @@ use std::{
 use serde::Serialize;
 use shipru_core::{Action, Draft, Event, Fault, MergedBy, Ours, Role, Stage, StopReason, Tokens, Work};
 
-use crate::{days::Day, ledger::Entry, switches};
+use crate::{days::Day, github::GithubLimit, ledger::Entry, switches};
 
 /// Raised when a field goes or changes its meaning. A new field doesn't raise it.
 const FORMAT: u32 = 2;
@@ -17,6 +17,7 @@ const FORMAT: u32 = 2;
 #[derive(Debug, Serialize)]
 pub struct Metrics {
     pub format: u32,
+    pub github_limit: Option<GithubLimit>,
     pub traces: BTreeMap<String, Traces>,
     pub total: Total,
     /// What each model did, as a writer and as a reviewer.
@@ -321,6 +322,7 @@ impl Metrics {
         }
         rounds.retain(|round| round.taken >= since);
         Self {
+            github_limit: None,
             switches: None,
             days: vec![],
             format: FORMAT,
