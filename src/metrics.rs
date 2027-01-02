@@ -94,6 +94,9 @@ pub struct Round {
     /// The reviewer awaiting a verdict.
     #[serde(skip)]
     judge: Option<String>,
+    /// Agent whose pass awaits a second verdict on this head.
+    #[serde(skip)]
+    passed_once: Option<String>,
     /// When its last writer began, in milliseconds since 1970.
     #[serde(skip)]
     draft_began: Option<u64>,
@@ -128,6 +131,8 @@ pub struct Reviewed {
     pub added: Option<u32>,
     /// The first verdict on this item across all rounds.
     pub first: bool,
+    pub second: bool,
+    pub missed: Option<bool>,
     pub refused: bool,
     /// What a refusal said.
     pub findings: Option<String>,
@@ -407,6 +412,7 @@ impl Round {
             reviews: vec![],
             approvals: BTreeSet::new(),
             judge: None,
+            passed_once: None,
             draft_began: None,
             versions: vec![],
             reviewing_since: None,
@@ -420,11 +426,27 @@ impl Round {
     }
 
     fn verdict(&mut self, entry: &Entry, findings: Option<&String>) {
-        let Some(reviewer) = self.judge.take() else {
+        let judge = self.judge.take();
+        // A skipped second review leaves the first approval standing.
+        if let Event::Approved { head, by } = &entry.event
+            && self.passed_once.as_ref() == Some(by)
+            && let Some(first) = self.reviews.last()
+        {
+            self.approvals.insert((head.clone(), first.reviewer.clone()));
+            return;
+        }
+        let Some(reviewer) = judge else {
             return;
         };
+        let second = self.passed_once.is_some();
+        if second && let Some(first) = self.reviews.last_mut() {
+            first.missed = Some(findings.is_some());
+        }
         if let Event::Approved { head, .. } = &entry.event {
             self.approvals.insert((head.clone(), reviewer.clone()));
+        }
+        if let Event::PassedOnce { by, .. } = &entry.event {
+            self.passed_once = Some(by.clone());
         }
         let draft = self.versions.last();
         let families = || entry.after.offered.as_ref().map(|families| families.join(", "));
@@ -437,6 +459,8 @@ impl Round {
             reviewer,
             added: draft.map(|draft| draft.added),
             first: false,
+            second,
+            missed: None,
             refused: findings.is_some(),
             findings: findings.cloned(),
             began: draft.and_then(|draft| draft.began),
@@ -538,7 +562,7 @@ impl Round {
                 });
             }
             Event::Offered { .. } => self.judge = None,
-            Event::Approved { .. } => self.verdict(entry, None),
+            Event::PassedOnce { .. } | Event::Approved { .. } => self.verdict(entry, None),
             Event::Failed { fault, detail, agent } => {
                 if *fault == Fault::Draft(Draft::ReviewFindings) {
                     self.verdict(entry, Some(detail));
@@ -574,6 +598,9 @@ impl Round {
                 ours.into_iter().for_each(|merged| self.counts(merged));
             }
             _ => {}
+        }
+        if entry.after.passed_once.is_none() {
+            self.passed_once = None;
         }
     }
 }
@@ -1265,6 +1292,90 @@ mod tests {
         assert_eq!(metrics["rounds"][0]["waits_for_person"], false);
     }
 
+    fn sampled(rest: &[Event]) -> Vec<Reviewed> {
+        let mut events = vec![
+            Event::Admitted {
+                label: "1".into(),
+                labels: vec![],
+            },
+            Event::Started {
+                writer: "a".into(),
+                wishes: 0,
+                digest: None,
+                anew: false,
+            },
+            work(Role::Writer, "writer", None),
+            committed("a"),
+            Event::CheckPassed { head: "a".into() },
+            work(Role::Reviewer, "one", None),
+            Event::PassedOnce {
+                head: "a".into(),
+                by: "a".into(),
+            },
+        ];
+        events.extend_from_slice(rest);
+        Metrics::of(&entries("o/r#1", &events), 0, 9000)
+            .rounds
+            .remove(0)
+            .reviews
+    }
+
+    #[test]
+    fn a_missed_fault_counts_for_nobody() {
+        let reviews = sampled(&[
+            work(Role::Reviewer, "two", None),
+            Event::Failed {
+                fault: Fault::Draft(Draft::ReviewFindings),
+                detail: "a.rs:1: wrong".into(),
+                agent: Some("b".into()),
+            },
+        ]);
+        assert_eq!(reviews.len(), 2);
+        let (one, two) = (&reviews[0], &reviews[1]);
+        assert!(one.first && !one.second && !one.refused);
+        assert_eq!((one.reviewer.as_str(), one.missed), ("one", Some(true)));
+        assert!(!two.first && two.second && two.refused);
+        assert_eq!((two.reviewer.as_str(), two.missed), ("two", None));
+    }
+
+    #[test]
+    fn a_review_that_was_left_out_counts_twice() {
+        let reviews = sampled(&[Event::Approved {
+            head: "a".into(),
+            by: "a".into(),
+        }]);
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0].missed, None);
+    }
+
+    #[test]
+    fn a_second_pass_looks_like_no_second_review() {
+        let reviews = sampled(&[
+            work(Role::Reviewer, "two", None),
+            Event::Approved {
+                head: "a".into(),
+                by: "b".into(),
+            },
+        ]);
+        assert_eq!(reviews[0].missed, Some(false));
+        assert!(reviews[1].second);
+    }
+
+    #[test]
+    fn a_new_head_finishes_the_previous_heads_review() {
+        let reviews = sampled(&[
+            Event::CaughtUp { head: "b".into() },
+            Event::CheckPassed { head: "b".into() },
+            work(Role::Reviewer, "two", None),
+            Event::Approved {
+                head: "b".into(),
+                by: "b".into(),
+            },
+        ]);
+        assert_eq!(reviews[0].missed, None);
+        assert!(!reviews[1].second);
+    }
+
     #[test]
     fn a_refusal_counts_for_another_pair_or_for_a_review_without_a_verdict() {
         let admitted = Event::Admitted {
@@ -1303,6 +1414,12 @@ mod tests {
             },
         ];
         let metrics = Metrics::of(&entries("o/r#1", &events), 0, 99_000);
+        assert!(
+            metrics.rounds[0]
+                .reviews
+                .iter()
+                .all(|one| !one.second && one.missed.is_none())
+        );
         let pairs: Vec<_> = metrics.rounds[0]
             .reviews
             .iter()
