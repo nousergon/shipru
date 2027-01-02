@@ -366,9 +366,9 @@ fn a_merge_of_something_other_than_the_checked_commit() {
         }),
     );
     // Another pull request for the same commit took the place of the one that was looked at.
-    assert!((&setup.github).request_merge(&id(), &reviewed(8)).is_err());
+    assert!((&setup.github).request_merge(&id(), &reviewed(8), false).is_err());
     assert!(setup.requests("PUT /repos/o/r/pulls/9/merge").is_empty());
-    (&setup.github).request_merge(&id(), &reviewed(9)).unwrap();
+    (&setup.github).request_merge(&id(), &reviewed(9), false).unwrap();
     let asked = setup.requests("POST /graphql");
     assert_eq!(
         asked.last().unwrap()["variables"],
@@ -464,7 +464,7 @@ fn a_change_that_goes_around_the_merge_queue() {
             _ => (200, json!({})),
         }),
     );
-    assert!((&setup.github).request_merge(&id(), &reviewed(9)).is_err());
+    assert!((&setup.github).request_merge(&id(), &reviewed(9), false).is_err());
     let asked = setup.requests("POST /graphql");
     assert_eq!(
         asked.last().unwrap()["variables"],
@@ -735,6 +735,143 @@ fn a_new_draft_that_merges_because_the_last_one_was_allowed_to() {
     let refused = (&setup.github).push(&id(), "c10", false).unwrap_err();
     assert_eq!(refused.what, Ours::Unreachable);
     assert!(refused.detail.contains("graphql"), "{}", refused.detail);
+}
+
+/// GitHub with one pull request, whose labels it answers with `labels`, the last one again and again. It can't read those
+/// of the issue.
+fn with_pull(waiting: Value, labels: &[Value]) -> Setup {
+    let (labels, looks) = (labels.to_vec(), Cell::new(0));
+    Setup::new(
+        SignIn::Token("t".into()),
+        Box::new(move |what, body| match what {
+            "POST /graphql" if body["query"].as_str().unwrap().contains("mutation") => {
+                let clean = json!({ "errors": [{ "type": "UNPROCESSABLE", "message": "in clean status" }] });
+                let refused = waiting["clean"] == true && body["variables"]["head"] == "c9";
+                (200, if refused { clean } else { json!({ "data": {} }) })
+            }
+            "POST /graphql" if body["variables"]["here"].is_null() => {
+                let look = looks.replace(looks.get() + 1).min(labels.len() - 1);
+                (200, labels[look].clone())
+            }
+            "POST /graphql" => {
+                let pulls = json!({ "nodes": [waiting] });
+                let about = json!({ "squashMergeAllowed": true, "pullRequests": pulls });
+                let mut answer = json!({ "data": { "repository": about } });
+                if body["variables"]["here"] == true && !waiting["lost"].is_null() {
+                    answer["errors"] = json!([{ "path": ["tracker", "issue", "labels"], "message": "lost" }]);
+                }
+                (200, answer)
+            }
+            "GET /repos/o/r" => (200, json!({ "default_branch": "main" })),
+            "GET /repos/o/r/rules/branches/main?per_page=100" => (200, json!([])),
+            "GET /repos/o/r/branches/main" => (200, no_branch_protection()),
+            other => panic!("{other}"),
+        }),
+    )
+}
+
+fn mutations(setup: &Setup) -> usize {
+    let asked = setup.requests("POST /graphql");
+    let changes = |body: &&Value| body["query"].as_str().unwrap().contains("mutation");
+    asked.iter().filter(changes).count()
+}
+
+/// What GitHub says about the labels of the pull request.
+fn labels_at(head: &str, labels: Value) -> Value {
+    let pulls = json!({ "nodes": [{ "headRefOid": head, "isCrossRepository": false, "labels": labels }] });
+    json!({ "data": { "repository": { "pullRequests": pulls } } })
+}
+
+fn label_page(nodes: Value, more: bool) -> Value {
+    json!({ "nodes": nodes, "pageInfo": { "hasNextPage": more } })
+}
+
+#[test]
+fn an_unreviewed_change_merges_although_its_labels_ask_for_a_review_or_are_unreadable() {
+    let (at, page) = (labels_at, label_page);
+    let none = || page(json!([]), false);
+    let mut partial = at("c9", Value::Null);
+    partial["errors"] = json!([{ "path": ["repository", "pullRequests", "nodes", 0, "labels"], "message": "secret" }]);
+    let mut missing = at("c9", Value::Null);
+    let node = &mut missing["data"]["repository"]["pullRequests"]["nodes"][0];
+    node.as_object_mut().unwrap().remove("labels");
+    let mut fork = at("c9", none());
+    fork["data"]["repository"]["pullRequests"]["nodes"][0]["isCrossRepository"] = json!(true);
+    for (labels, expected) in [
+        (at("c9", none()), Some(true)),
+        (at("c9", page(json!([{ "name": "easy" }]), false)), Some(true)),
+        (at("c9", page(json!([{ "name": "Review" }]), false)), Some(false)),
+        (at("c9", page(json!([{ "name": "easy" }]), true)), None),
+        (at("c9", page(json!([{ "name": null }]), false)), None),
+        (at("c9", json!({ "nodes": [] })), None),
+        (at("c9", Value::Null), None),
+        (at("c8", none()), None),
+        (
+            json!({ "data": { "repository": { "pullRequests": { "nodes": [] } } } }),
+            None,
+        ),
+        (fork, None),
+        (missing, None),
+        (partial, None),
+    ] {
+        let setup = with_pull(pull(9, "OPEN", None, false), std::slice::from_ref(&labels));
+        let asked = (&setup.github).request_merge(&id(), &reviewed(9), true);
+        if let Err(trouble) = &asked {
+            assert!(!trouble.detail.contains("secret"), "{}", trouble.detail);
+        }
+        assert_eq!(asked.ok(), expected, "{labels}");
+        assert_eq!(mutations(&setup), usize::from(expected == Some(true)), "{labels}");
+        // A review that passed it needs no second one.
+        assert!((&setup.github).request_merge(&id(), &reviewed(9), false).unwrap());
+    }
+}
+
+#[test]
+fn unreadable_labels_keep_github_merging_what_should_be_called_off() {
+    for (field, mutation) in [
+        ("autoMergeRequest", "disablePullRequestAutoMerge"),
+        ("mergeQueueEntry", "dequeuePullRequest"),
+    ] {
+        let mut waiting = pull(9, "OPEN", None, false);
+        waiting["lost"] = json!(true);
+        waiting[field] = json!({ "id": "1" });
+        let setup = with_pull(waiting, &[Value::Null]);
+        assert!((&setup.github).review_asked(&id(), "c9").is_err());
+        (&setup.github).call_off(&id()).unwrap();
+        let asked = setup.requests("POST /graphql");
+        assert!(asked.last().unwrap()["query"].as_str().unwrap().contains(mutation));
+    }
+    // It is gone already.
+    let setup = with_pull(pull(9, "OPEN", None, false), &[Value::Null]);
+    (&setup.github).call_off(&id()).unwrap();
+    assert_eq!(mutations(&setup), 0);
+}
+
+#[test]
+fn a_review_label_that_comes_while_github_refuses_to_wait_is_missed() {
+    let mut waiting = pull(9, "OPEN", None, false);
+    waiting["clean"] = json!(true);
+    // GitHub took the request after all, so it has to be taken back.
+    waiting["autoMergeRequest"] = json!({ "enabledAt": "2026-01-01T00:00:00Z" });
+    let none = labels_at("c9", label_page(json!([]), false));
+    let asked = labels_at("c9", label_page(json!([{ "name": "review" }]), false));
+    // A request to merge at once would panic the stand-in.
+    let setup = with_pull(waiting, &[none, asked]);
+    assert!(!(&setup.github).request_merge(&id(), &reviewed(9), true).unwrap());
+    assert_eq!(mutations(&setup), 2);
+}
+
+#[test]
+fn a_merge_state_that_github_leaves_out_counts_as_no_request() {
+    for field in ["autoMergeRequest", "mergeQueueEntry"] {
+        let mut waiting = pull(9, "OPEN", None, false);
+        waiting.as_object_mut().unwrap().remove(field);
+        let setup = with_pull(waiting, &[labels_at("c9", label_page(json!([]), false))]);
+        assert!((&setup.github).call_off(&id()).is_err(), "{field}");
+        assert!((&setup.github).merge_requested(&id(), "c9").is_err(), "{field}");
+        assert!((&setup.github).request_merge(&id(), &reviewed(9), true).is_err());
+        assert_eq!(mutations(&setup), 0, "{field}");
+    }
 }
 
 #[test]

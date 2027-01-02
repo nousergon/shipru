@@ -211,8 +211,11 @@ pub trait Hub: Sync + Visibility {
     fn write_verdict(&self, id: &ItemId, head: &str, text: &str, labels: &[String]) -> Result<(), Trouble>;
 
     fn merge_requested(&self, id: &ItemId, head: &str) -> Result<bool, Trouble>;
-    /// For this pull request at this commit, and never for one that took its place.
-    fn request_merge(&self, id: &ItemId, pull: &Pull) -> Result<(), Trouble>;
+    /// Whether the pull request has the review label. An error if GitHub doesn't show all its labels at this commit.
+    fn review_asked(&self, id: &ItemId, head: &str) -> Result<bool, Trouble>;
+    /// For this pull request at this commit, and never for one that took its place. `false` if it is `unreviewed` and
+    /// someone asked for a review just before.
+    fn request_merge(&self, id: &ItemId, pull: &Pull, unreviewed: bool) -> Result<bool, Trouble>;
 
     /// Takes back our request to merge, if GitHub still has one. Without it, whatever is pushed next could merge.
     fn call_off(&self, id: &ItemId) -> Result<(), Trouble>;
@@ -1152,6 +1155,11 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
             }
             return self.answer(id, item);
         }
+        // Before anything else that can fail. If GitHub has merged by now, that is found and recorded below.
+        let mut asked = Ok(false);
+        if item.asked || item.pending == Some(Action::Merge) {
+            self.look_for_review(id, item, &mut asked)?;
+        }
         let mut issue = self.hub.issue(id)?;
         if missing && issue.open && issue.label.is_some() {
             // Labelled just after the list. Let it take its usual turn.
@@ -1187,8 +1195,11 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
         // A crash hid whether GitHub got our request to merge. That decides later who merged it.
         let settled;
         let item = if item.pending == Some(Action::Merge) {
-            let done = self.hub.merge_requested(id, item.head.as_deref().unwrap_or_default())?;
-            settled = self.settle(id, Action::Merge, done, None)?;
+            let done = self.hub.merge_requested(id, item.head.as_deref().unwrap_or_default());
+            if !self.look_for_review(id, item, &mut asked)? {
+                return Ok(Next::Again);
+            }
+            settled = self.settle(id, Action::Merge, done? && matches!(asked, Ok(false)), None)?;
             &settled
         } else {
             item
@@ -1409,7 +1420,7 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                         return self.stop_with_refusal(id, item, head, pull.number, &reason);
                     }
                 }
-                self.once(
+                let verdict = self.once(
                     id,
                     Action::WriteVerdict,
                     || self.hub.has_verdict(id, head),
@@ -1417,9 +1428,23 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                         let text = self.reviewed(item, &self.writers(id, item)?);
                         self.hub.write_verdict(id, head, &text, &issue.labels).map(|()| true)
                     },
-                )?;
-                let held = held.map_err(|failure| Interrupted::Failed(failure, None))?;
-                let blocked = self.blocked(id, head)?.filter(|why| *why != Blocked::Pending);
+                );
+                let free = wait == Some(false);
+                let looked = verdict.and_then(|_| {
+                    let held = held.map_err(|failure| Interrupted::Failed(failure, None))?;
+                    let blocked = self.blocked(id, head)?.filter(|why| *why != Blocked::Pending);
+                    let requested = free && blocked.is_none() && self.hub.merge_requested(id, head)?;
+                    Ok((held, blocked, requested))
+                });
+                // The verdict may have copied the label, and a person may add it at any time. So this comes last, and
+                // whatever failed on the way.
+                if free && !self.look_for_review(id, item, &mut asked)? {
+                    return Ok(Next::Again);
+                }
+                let (held, blocked, requested) = looked?;
+                if free && asked? {
+                    return Ok(Next::Later);
+                }
                 // What comes next is another commit, and GitHub would merge that one before anyone reviewed it.
                 if blocked.is_some() && !self.let_go(id, item)? {
                     return Ok(Next::Again);
@@ -1429,10 +1454,10 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                         let fault = Fault::Draft(what);
                         return Err(Interrupted::Failed(Failure { fault, detail }, None));
                     }
-                    Some(Blocked::Behind) if land && held.is_empty() => {
+                    Some(Blocked::Behind) if free => {
                         return self.catch_up(id, item, head);
                     }
-                    Some(Blocked::TakenOver) if land && held.is_empty() => {
+                    Some(Blocked::TakenOver) if free => {
                         return self.stop(id, item, StopReason::TakenOver);
                     }
                     _ => {}
@@ -1459,8 +1484,8 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                     self.once(
                         id,
                         Action::Merge,
-                        || self.hub.merge_requested(id, head),
-                        || self.hub.request_merge(id, &pull).map(|()| true),
+                        || Ok(requested),
+                        || self.hub.request_merge(id, &pull, unreviewed(item)),
                     )?;
                 }
                 Ok(Next::Later)
@@ -1469,6 +1494,19 @@ impl<H: Hub, W: Workshop> Engine<H, W> {
                 Ok(Next::Finished)
             }
         }
+    }
+
+    /// Looks for the review label on our own change, which holds it if an issue's label excused the review. Labels that
+    /// can't be read hold it too. What `asked` says then stays so for the rest of this step. `false` as in `let_go`.
+    fn look_for_review(&self, id: &ItemId, item: &Item, asked: &mut Result<bool, Trouble>) -> Result<bool, Trouble> {
+        if item.stage != Stage::Landing || !unreviewed(item) || !matches!(asked, Ok(false)) {
+            return Ok(true);
+        }
+        *asked = self.hub.review_asked(id, item.head.as_deref().unwrap_or_default());
+        if matches!(asked, Ok(false)) {
+            return Ok(true);
+        }
+        self.let_go(id, item)
     }
 
     fn blocked(&self, id: &ItemId, head: &str) -> Result<Option<Blocked>, Trouble> {
@@ -2339,6 +2377,10 @@ fn refused(reason: &str) -> &str {
 
 fn digest(title: &str, body: &str) -> [u8; 32] {
     Sha256::digest(shipru_core::spec::words(title, body)).into()
+}
+
+fn unreviewed(item: &Item) -> bool {
+    item.review == Some(Review::Skipped(Unreviewed::Label))
 }
 
 fn wants_round(item: &Item, label: &str) -> bool {
