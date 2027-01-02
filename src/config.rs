@@ -615,7 +615,7 @@ impl Config {
         self.folder.join("compare")
     }
 
-    /// Each agent and its model, as the record of its work names it.
+    /// Each agent and its model in the settings, for comparing writers.
     pub fn models(&self) -> BTreeMap<String, String> {
         let model = |(name, agent): (&String, &AgentSettings)| (name.clone(), agent.model(name));
         self.agents.iter().map(model).collect()
@@ -856,6 +856,7 @@ impl Config {
             command: vec![],
             ready_command: agent.ready_command.clone(),
             model: agent.model(name),
+            model_from_settings: agent.model.is_some(),
             family: agent.family.clone(),
             write_mode: None,
             review_mode: None,

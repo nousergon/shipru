@@ -16,7 +16,8 @@ use agent_client_protocol::{
         schema::{
             ContentBlock, InitializeRequest, NewSessionRequest, PermissionOption, PermissionOptionKind, PromptRequest,
             RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
-            SessionNotification, SessionUpdate, SetSessionModeRequest, StopReason,
+            SessionConfigKind, SessionConfigOptionCategory, SessionNotification, SessionUpdate, SetSessionModeRequest,
+            StopReason,
         },
     },
 };
@@ -71,6 +72,7 @@ pub struct Heard {
     pub(crate) ended: bool,
     /// The agent's own name and version.
     pub program: Option<String>,
+    pub model: Option<String>,
     /// A tool call clears the message, but the model has still answered.
     pub(crate) wrote: bool,
     /// The last message of its work.
@@ -212,8 +214,17 @@ async fn talk(sandbox: &Sandbox<'_>, ask: &Ask<'_>, heard: &Arc<Mutex<Heard>>) -
                 let session = agent
                     .send_request(NewSessionRequest::new(sandbox.code))
                     .block_task()
-                    .await?
-                    .session_id;
+                    .await?;
+                lock(heard).model = session.config_options.iter().flatten().find_map(|option| {
+                    let (Some(SessionConfigOptionCategory::Model), SessionConfigKind::Select(choice)) =
+                        (&option.category, &option.kind)
+                    else {
+                        return None;
+                    };
+                    let model = choice.current_value.0.trim();
+                    (!model.is_empty()).then(|| model.to_owned())
+                });
+                let session = session.session_id;
                 if let Some(mode) = ask.mode {
                     let mode = SetSessionModeRequest::new(session.clone(), mode.to_owned());
                     agent.send_request(mode).block_task().await?;

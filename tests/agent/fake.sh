@@ -12,7 +12,7 @@ while read -r line; do
     reply '"result":{"protocolVersion":1,"agentInfo":{"name":"fake","version":"1.0"}}' ;;
   *'"method":"session/new"'*)
     [ -z "$REFUSE" ] || { reply '"error":{"code":-32000,"message":"Sign in first"}'; continue; }
-    reply '"result":{"sessionId":"s"}' ;;
+    reply '"result":{"sessionId":"s","configOptions":'"${CONFIG_OPTIONS:-[]}"'}' ;;
   *'"method":"session/prompt"'*)
     [ -z "$UNPAID" ] || { reply "\"error\":$UNPAID"; continue; }
     printf '%s' "$line" > "$HOME/prompt"

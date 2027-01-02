@@ -54,6 +54,7 @@ impl Setup {
             command: vec![tools().join("fake.sh").to_str().unwrap().to_owned()],
             ready_command: vec![],
             model: "made-up-1".into(),
+            model_from_settings: true,
             family: "made-up".into(),
             write_mode: None,
             review_mode: None,
@@ -118,6 +119,14 @@ impl Setup {
 
     fn agent(&mut self) -> &mut Program {
         self.shop.programs.get_mut("fake").unwrap()
+    }
+
+    fn report_model(&mut self, options: String) {
+        let agent = self.agent();
+        agent.model = "codex's default".into();
+        agent.model_from_settings = false;
+        agent.env.retain(|(name, _)| name != "CONFIG_OPTIONS");
+        agent.env.push(("CONFIG_OPTIONS".into(), options));
     }
 
     fn act(&mut self, act: &str) {
@@ -1500,6 +1509,67 @@ fn a_session_that_goes_on_after_its_money_is_gone() {
     assert!(write(250_001).result.is_ok());
 }
 
+fn session_model(value: &str) -> String {
+    serde_json::json!([
+        {"id":"model","name":"Mode","category":"mode","type":"select","currentValue":"auto","options":[]},
+        {"id":"engine","name":"Model","category":"model","type":"select","currentValue":value,"options":[]}
+    ])
+    .to_string()
+}
+
+#[test]
+fn a_session_model_is_lost_on_a_crash_or_carried_over_to_the_next_session() {
+    let mut setup = Setup::new("exit 3", "Done");
+    setup.report_model(session_model("first"));
+    let session = setup.write();
+    assert!(session.result.is_err());
+    assert_eq!(session.work.unwrap().agent.model, "first");
+
+    setup.act("echo new > new.txt");
+    setup.report_model(session_model("second"));
+    let session = setup.write();
+    session.result.unwrap();
+    assert_eq!(session.work.unwrap().agent.model, "second");
+}
+
+#[test]
+fn a_session_model_overrides_the_settings() {
+    let mut setup = Setup::new("echo new > new.txt", "Done");
+    setup
+        .agent()
+        .env
+        .push(("CONFIG_OPTIONS".into(), session_model("other")));
+    let session = setup.write();
+    session.result.unwrap();
+    assert_eq!(session.work.unwrap().agent.model, "made-up-1");
+}
+
+#[test]
+fn a_session_model_repeats_an_agents_key_in_the_record() {
+    let mut setup = Setup::new("echo new > new.txt", "Done");
+    let key = uuid::Uuid::new_v4().to_string();
+    setup.report_model(session_model(&format!("provider/{key}")));
+    setup.agent().env.push(("KEY".into(), key));
+    let session = setup.write();
+    session.result.unwrap();
+    assert_eq!(session.work.unwrap().agent.model, "codex's default");
+}
+
+#[test]
+fn an_unusable_session_model_stops_the_agent_or_replaces_the_default() {
+    for options in [
+        "[]".to_owned(),
+        session_model(" "),
+        r#"[{"id":"engine","name":"Model","category":"model","type":"boolean","currentValue":true}]"#.into(),
+    ] {
+        let mut setup = Setup::new("echo new > new.txt", "Done");
+        setup.report_model(options);
+        let session = setup.write();
+        session.result.unwrap();
+        assert_eq!(session.work.unwrap().agent.model, "codex's default");
+    }
+}
+
 #[test]
 fn an_agent_that_never_ends() {
     let mut setup = Setup::new("sleep 600", "Done");
@@ -2147,6 +2217,7 @@ fn a_refused_comparison_task_keeps_the_model_from_the_next_task() {
     project.tests = vec!["tests".into()];
     project.check =
         r#"sh tests/answer.sh && echo '<testsuite><testcase name="answer"/></testsuite>' > "$REPORT""#.into();
+    setup.report_model(session_model("reported"));
     let folder = setup.shop.dir;
     let model = setup.shop.programs["fake"].model.clone();
     let shop = Shop {
@@ -2195,7 +2266,12 @@ fn a_refused_comparison_task_keeps_the_model_from_the_next_task() {
     );
     let comparison = Comparison::of(&book.records, &BTreeMap::from([("fake".into(), model)]));
     assert_eq!(comparison.tasks, 1);
+    assert_eq!(comparison.models[0].model, "reported");
     assert_eq!((comparison.models[0].solved, comparison.models[0].tried), (2, 2));
+
+    let mut book = Book::open(&folder).unwrap();
+    compare::run(&setup.shop.source, read, &shop, &agents, &tasks[1..], 2, &mut book).unwrap();
+    assert_eq!(book.records.len(), 3, "the graded task was paid for twice");
 }
 
 #[test]
