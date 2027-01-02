@@ -38,6 +38,23 @@ fn refusal(text: &str) -> String {
 }
 
 #[test]
+fn sampling_changes_unconfigured_reviews() {
+    let frequency = |text: &str| Config::read(text).unwrap().settings().unwrap().second_review_one_in;
+    assert_eq!(frequency(WHOLE), None);
+    let with = |value: &str| {
+        WHOLE.replace(
+            "# second_review_one_in = 10",
+            &format!("second_review_one_in = {value}"),
+        )
+    };
+    assert_eq!(frequency(&with("10")).unwrap().get(), 10);
+    for bad in ["0", "-1", "1.5", "'private-value'"] {
+        let said = refusal(&with(bad));
+        assert!(said.contains("second_review_one_in") && !said.contains("private-value"));
+    }
+}
+
+#[test]
 fn a_label_command_is_lost_or_has_no_program() {
     let command = |text: &str| Config::read(text).unwrap().settings().unwrap().label_command;
     assert_eq!(command(WHOLE), None);

@@ -151,6 +151,8 @@ daily_usd = 5.0
 [roles]
 write = ["deepseek", "codex"]
 review = ["codex", "deepseek"]
+# Ask another family to review one in this many passes after push. Omit to keep sampling off.
+# second_review_one_in = 10
 # For every repository, run this trusted program outside the sandbox with the title and body on stdin.
 # Each name:value line replaces issue labels with that name for Shipru alone.
 # label_command = ["./size.sh"]

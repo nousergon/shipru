@@ -66,6 +66,8 @@ pub enum Event {
     CheckPassed { head: String },
     /// The issue changed before review. The writer may confirm this version without a new commit.
     IssueChanged,
+    /// A second family is to review this commit independently.
+    PassedOnce { head: String, by: String },
     /// A reviewer passed this commit.
     Approved { head: String, by: String },
     /// The user's settings ask for no review of this commit.
