@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, TimeZone};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 use shipru_core::{Role, Stage};
 
@@ -15,27 +15,19 @@ const HOUR: u64 = 3_600_000;
 #[derive(Debug, Default)]
 pub struct Levels(BTreeMap<String, u8>);
 
-#[derive(Deserialize)]
-struct Rated {
-    repo: String,
-    number: u64,
-    level: u8,
-}
-
 impl Levels {
-    /// Reads `{"rows": [{"repo": "owner/name", "number": 12, "level": 3}]}`. A row in another form rates nothing.
-    pub fn parse(text: &str) -> Result<Self, serde_json::Error> {
-        #[derive(Deserialize)]
-        struct File {
-            rows: Vec<Value>,
-        }
-        let rated = serde_json::from_str::<File>(text)?.rows.into_iter().filter_map(|row| {
-            let Rated { repo, number, level } = serde_json::from_value(row).ok()?;
-            (1..=5)
-                .contains(&level)
-                .then(|| (format!("{repo}#{number}").to_ascii_lowercase(), level))
+    /// Reads `{"rows": [{"repo": "owner/name", "number": 12, "level": 3}]}`. A row in another form rates nothing, and a
+    /// file in another form is `None`: an error of the reader could quote the file.
+    pub fn parse(text: &str) -> Option<Self> {
+        let file: Value = serde_json::from_str(text).ok()?;
+        let rated = file.get("rows")?.as_array()?.iter().filter_map(|row| {
+            let (repo, number) = (row.get("repo")?.as_str()?, row.get("number")?.as_u64()?);
+            let level = u8::try_from(row.get("level")?.as_u64()?)
+                .ok()
+                .filter(|level| (1..=5).contains(level))?;
+            Some((format!("{repo}#{number}").to_ascii_lowercase(), level))
         });
-        Ok(Self(rated.collect()))
+        Some(Self(rated.collect()))
     }
 }
 
@@ -304,7 +296,7 @@ mod tests {
                 },
             ),
         ];
-        let levels = r#"{"rows": [{"repo": "ada/Plans", "number": 7, "level": 4}, {"repo": "ada/plans", "number": 7, "level": 9}, 3]}"#;
+        let levels = r#"{"rows": [{"repo": "ada/Plans", "number": 7, "level": 4}, {"repo": "ada/plans", "number": 7, "level": 9}, ["ada/plans", 7, 3], 3]}"#;
         let zone = FixedOffset::west_opt(8 * 3600).unwrap();
         let days = days(&rounds(events), &Levels::parse(levels).unwrap(), &zone);
         let some: Vec<_> = days

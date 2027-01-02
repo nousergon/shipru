@@ -269,7 +269,9 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
             metrics.switches = config.who_works()?;
             if *json {
                 let levels = match levels {
-                    Some(file) => Levels::parse(&fs::read_to_string(file)?)?,
+                    Some(file) => {
+                        Levels::parse(&fs::read_to_string(file)?).ok_or("the file of levels holds no list of rows")?
+                    }
                     None => Levels::default(),
                 };
                 metrics.days = days::days(&metrics.rounds, &levels, &chrono::Local);
