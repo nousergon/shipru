@@ -70,6 +70,20 @@ To change who works without a restart, name a file under `[switches]` in the set
 
 To work on Shipru itself, `make check` runs what CI runs and `make fix` repairs format and simple findings.
 
+## Troubleshooting
+
+Start with `shipru status` before restarting anything.
+
+- `Paused.` means Shipru takes no new issues. It can appear alongside any health result.
+- A warning that an agent keeps failing, for example with `AgentStopped`, does not by itself make the command fail. Other agents can keep working.
+- With no heartbeat, the command reports `Shipru is not running`. A stale heartbeat means Shipru has stopped listing issues. The command reports `Shipru is stuck`. Both give a nonzero exit status.
+
+For one stopped issue, run `shipru log 'owner/repo#12'`. For a valid issue identifier, `was never taken` means the ledger has no entries for it. If the log shows a stop, see [how to retry a stopped issue](docs/github.md#retry-a-stopped-issue).
+
+For failures across issues, run `shipru metrics --json`. Check [`faults`](METRICS.md#faults) for counts by cause, then look in [`rounds`](METRICS.md#rounds). Compare `what` and `agent` in `failures` across issues. `why` explains a stop.
+
+All three commands read existing records. You can rerun them without changing the queue.
+
 ## Prepare a Rust check without a system C compiler
 
 On Linux x86_64, run this from the directory with `Cargo.toml`, `Cargo.lock` and `rust-toolchain.toml`. Use the Python environment where you installed the Shipru wheel. You need Python 3.12 with venv and pip, curl, GNU coreutils, a writable `HOME` and network access for the downloads. Run one preparation at a time per home.
