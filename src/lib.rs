@@ -4,6 +4,7 @@ pub mod alone;
 pub mod compare;
 pub mod config;
 pub mod dashboard;
+pub mod days;
 pub mod engine;
 pub mod git;
 pub mod github;

@@ -123,6 +123,25 @@ Missing reports are excluded. Even a zero sum cannot tell you what unreported wo
 - `sessions` records when each session ended (`at`), the time of its ledger entry in milliseconds since 1970 UTC. It lists each `role`, `agent` (`name`, `program`, `model`, `family`), `instructions` hash and reported `tokens` and `cost` as above. When recorded, the session’s `ended` flag says whether it ended by itself. `took` measures session duration in seconds. `findings` counts defects. Optional `notes` give `file`, `line` number, `problem` and `rule`.
 - `reviews` lists verdict times (`at`), `writer` or outside families, `reviewer` and the verdict. `added` counts lines inserted in the reviewed draft (unknown for outside requests). `first` flags the item’s first verdict across rounds. `refused` flags rejection, and `findings` then holds what the review said: one line each, with file, line and problem. `began` is when the draft's writer began, and `answers` its sanitized handover including any rule answers, both unknown for outside requests.
 
+## `days`
+
+One row for each date, model, role, complexity and repository, for a database that keeps the days. A row holds all of its counts, so it can replace an older one. With `--days`, the first date may be incomplete.
+
+- `date` is the day where this computer's clock is, which `TZ` can set. A session counts on the day it ended, a verdict on the day it was given, and an issue on the day it ended.
+- `model` is null if unknown. `role` is `writer` or `reviewer`. `repository` is the one that changes.
+- `complexity` is the issue's level from 1 to 5 in the file that `--levels` names, or `none`.
+- `sessions`, `seconds`, `findings`, `tokens_in`, `tokens_cached`, `tokens_out` and `cost_microusd` sum the sessions as in `used`. `unknown_cost_sessions` and `unknown_token_sessions` count those that reported none.
+- `verdicts_pass` and `verdicts_fail` count verdicts, for the reviewer who gave them and for the writer who got them. `first_review_passed` and `first_review_failed` count only each item's first. A writer of an outside pull request gets no row.
+
+The rest counts issues for the last writer of each.
+
+- `attempts` counts all that ended. `merged`, `stopped` and `withdrawn` say how, and `redone` is as above.
+- `retries_ours` sums failures of ours.
+- `repaired_7d` counts those repaired within seven days. `merged_unreviewed` and `repaired_7d_unreviewed` count those that no review passed.
+- `lines_added` and `lines_removed` sum the lines of merged drafts.
+- `aged_count` counts merged issues after the two-week check. `aged_kept_lines` and `aged_added_lines` sum its `kept` and `added`.
+- `seconds_count` counts merged issues with a known duration. `landed_under_1h`, `landed_1_4h`, `landed_4_24h` and `landed_over_24h` split them by it.
+
 ## Writer handover rollout
 
 When the new writer starts serving drafts, run `(set -C; date -u +%s%3N > activation)` in a
