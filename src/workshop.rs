@@ -778,7 +778,8 @@ impl<S: Source> Workshop for Shop<S> {
             };
             let mut command = Command::new(program);
             command.args(args);
-            if let Err(why) = self.confine(id, command, &sandbox)? {
+            let output = sandbox.run(command, self.limits.check)?;
+            if let Err(why) = self.judge(id, &output) {
                 held.push(why.trim().replace('`', "'"));
             }
         }

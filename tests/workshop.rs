@@ -2167,6 +2167,26 @@ fn an_agent_that_asks_for_more_is_ended_instead_of_told_no() {
 }
 
 #[test]
+fn a_hold_command_waits_for_a_check() {
+    let mut setup = Setup::new("", "");
+    let head = git(&setup.dir.path().join("origin"), &["rev-parse", "HEAD"]);
+    setup.shop.projects.get_mut("o/r").unwrap().hold_command =
+        vec!["/bin/sh".into(), "-c".into(), "echo wait; exit 1".into()];
+    setup.shop.one_check = Some(Mutex::default());
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let turn = setup.shop.one_check.as_ref().unwrap().lock().unwrap();
+        scope.spawn(|| {
+            let held = setup.shop.held(&setup.id, &Issue::default(), head.trim());
+            send.send(held).unwrap();
+        });
+        let held = receive.recv_timeout(Duration::from_secs(5));
+        drop(turn);
+        assert_eq!(held.unwrap().unwrap(), ["wait"]);
+    });
+}
+
+#[test]
 fn two_checks_at_once_on_a_machine_that_has_room_for_one() {
     let mut setup = Setup::new("", "");
     setup.shop.projects.get_mut("o/r").unwrap().check = "sleep 1".into();
